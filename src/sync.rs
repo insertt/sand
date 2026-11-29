@@ -433,7 +433,7 @@ if [ -f "$STATE/manifest" ]; then
   rm -f "$STATE/old.sorted" "$STATE/new.sorted"
 fi
 if [ -d "$SRC/home" ]; then
-  cp -RL "$SRC/home/." "$DEST/" || exit 1
+  cp -RLf "$SRC/home/." "$DEST/" || exit 1
 fi
 cp "$SRC/manifest" "$STATE/manifest"
 "#

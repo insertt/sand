@@ -928,7 +928,7 @@ fn host_configuration_is_copied_without_credentials() {
     assert!(has(&log, "exec codex-proj sh /home/agent/.sand/apply.sh"));
     assert!(stderr(&out).contains("credentials are never copied"));
     let apply = fs::read_to_string(env.sandbox_dir("codex-proj").join("runtime/apply.sh")).unwrap();
-    assert!(apply.contains("cp -RL \"$SRC/home/.\" \"$DEST/\""));
+    assert!(apply.contains("cp -RLf \"$SRC/home/.\" \"$DEST/\""));
 }
 
 #[test]
