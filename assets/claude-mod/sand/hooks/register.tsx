@@ -8,6 +8,11 @@
 //   ~/.sand-requests/<id>.json        this mod: { host, approval, option } or { kind: 'mount', path, mode, reason }
 //   ~/.sand-policy/pending.json       sand: the sbx approvals waiting for this sandbox
 //   ~/.sand-policy/results/<id>.json  sand: { ok, allowed, message }
+//
+// Its tern_ls and tern_capture tools read the panes of the Tern window sand runs
+// in on the host. They wait for sand's answer (the person is asked before a pane
+// is read), longer than a hook may run, so the MCP server sand ships beside the
+// mod files the request and waits: `node sand.mjs call <tool> <arguments>`.
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, ToolCallResult } from 'claude-code'
 
@@ -53,6 +58,31 @@ const MOUNT_SCHEMA = {
   },
   required: ['path'],
 }
+const LS_TOOL = 'mcp__sand__tern_ls'
+const CAPTURE_TOOL = 'mcp__sand__tern_capture'
+const LS_DESCRIPTION =
+  'List the panes of the Tern terminal window the user runs this sandbox from, on their own computer (the host): ' +
+  'id, title, session, the program each runs and its directory. Use it to find a pane to read with tern_capture, ' +
+  'such as a server log, a build or a test run the user has open. Lists names only; it reads no pane.'
+const CAPTURE_DESCRIPTION =
+  "Read the text a pane of the user's Tern terminal window shows, on the host: a server's log, a build, a test run. " +
+  'Take the id from tern_ls. The user is asked on the host before a pane is read the first time, so this can ' +
+  'take a while; once allowed, the same pane can be read again without asking for the rest of the session. ' +
+  'Without scrollback it returns what the pane shows now; with it, the earlier output too (the last 256 KiB).'
+const CAPTURE_SCHEMA = {
+  type: 'object',
+  properties: {
+    block: { type: 'string', description: 'The pane id, as tern_ls lists it.' },
+    scrollback: { type: 'boolean', description: 'Include the scrollback, not only the visible screen (default false).' },
+    reason: { type: 'string', description: 'One short sentence on why, shown to the user when they are asked.' },
+  },
+  required: ['block'],
+}
+/** Where sand copies its MCP server, relative to the sandbox home. */
+const MCP_SERVER = '.local/share/sand/mcp/sand.mjs'
+/** Longer than the host dialog waits (five minutes). */
+const WAIT_MS = 330_000
+
 const mountChoices = (mode: 'ro' | 'rw'): Choice[] => {
   const rw = { id: 'rw', label: 'Mount read-write', isDeny: false }
   const ro = { id: 'ro', label: 'Mount read-only', isDeny: false }
@@ -129,6 +159,21 @@ const choose = async ($: EngineInterface, block: Block, choice: Choice) => {
   await update($, blocks, list => list.map(b => (b.id === block.id ? { ...b, status: 'sent' } : b)))
 }
 
+/** Runs a Tern tool through sand's MCP server, which waits for sand's answer. */
+const ternTool = async ($: EngineInterface, name: string, args: Record<string, unknown>) => {
+  const server = `${await home($)}/${MCP_SERVER}`
+  const ran = await $.process.run(['node', server, 'call', name, JSON.stringify(args)], { timeoutMs: WAIT_MS })
+  let answer: { content?: { text?: string }[]; isError?: boolean } | undefined
+  try {
+    answer = JSON.parse(ran.stdout)
+  } catch {
+    answer = undefined
+  }
+  const text = answer?.content?.map(c => c.text ?? '').join('') ?? ''
+  if (answer === undefined || ran.exitCode !== 0) return { deny: `sand could not be asked: ${ran.stderr.trim() || 'no answer'}` }
+  return answer.isError ? { deny: text || 'sand refused the request' } : { result: text }
+}
+
 /** Picks up the approvals sand lists and the results it wrote back. */
 const poll = async ($: EngineInterface) => {
   const dir = await bridgeDir($)
@@ -187,6 +232,12 @@ export const register: Register = on => {
     await $.tool
       .register({ name: 'request_mount', description: MOUNT_DESCRIPTION, inputSchema: MOUNT_SCHEMA, isDeferred: false })
       .catch(() => undefined)
+    for (const tool of [
+      { name: 'tern_ls', description: LS_DESCRIPTION, inputSchema: { type: 'object', properties: {} } },
+      { name: 'tern_capture', description: CAPTURE_DESCRIPTION, inputSchema: CAPTURE_SCHEMA },
+    ]) {
+      await $.tool.register({ ...tool, isDeferred: false, isReadOnly: true }).catch(() => undefined)
+    }
     let isBusy = false
     $.clock.every(1500, () => {
       if (isBusy) return
@@ -221,6 +272,17 @@ export const register: Register = on => {
         'a later message says whether it was mounted.',
     )
   }).catch(() => ({ deny: 'sand could not ask the user.' }))
+
+  on('tool.call', { tool: LS_TOOL }, $ => ternTool($, 'tern_ls', {})).catch(() => ({
+    deny: 'sand could not be asked.',
+  }))
+
+  on('tool.call', { tool: CAPTURE_TOOL }, ($, e) => {
+    const block = typeof e.block === 'string' || typeof e.block === 'number' ? String(e.block).trim() : ''
+    if (!/^\d+$/.test(block)) return { deny: 'Give the pane id from tern_ls as `block`.' }
+    const reason = typeof e.reason === 'string' ? e.reason.slice(0, 300) : undefined
+    return ternTool($, 'tern_capture', { block, scrollback: e.scrollback === true, reason })
+  }).catch(() => ({ deny: 'sand could not be asked.' }))
 
   on('tool.call', async ($, e, next) => {
     const ran = await next(e)

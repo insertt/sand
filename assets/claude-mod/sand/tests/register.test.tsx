@@ -116,7 +116,7 @@ test('the agent asks to mount a directory, the user picks read-only, and the res
   })
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
-  expect(registered).toEqual(['request_mount'])
+  expect(registered).toEqual(['request_mount', 'tern_ls', 'tern_capture'])
 
   // The command line's syntax: the suffix names the mode.
   const ran = await $.tool.call({ tool: 'mcp__sand__request_mount', path: '~/notes:ro', reason: 'the user asked' })
@@ -146,4 +146,38 @@ test('the agent asks to mount a directory, the user picks read-only, and the res
   const note = JSON.stringify(session.appended().at(-1)?.message)
   expect(note).toMatch(/sand mounted \/Users\/me\/notes \(ro\) at \/Users\/me\/notes; it is available/)
   await ui.unmount()
+})
+
+test("Tern panes are read through sand's MCP server, which waits for the answer", async ($, on) => {
+  bridge(on, {})
+  const runs: { argv: readonly string[]; timeoutMs?: number }[] = []
+  let answer = { content: [{ type: 'text', text: 'line 1\nline 2' }], isError: false }
+  on('process.run', (_, e) => {
+    runs.push({ argv: e.argv, timeoutMs: e.init?.timeoutMs })
+    return { value: { exitCode: 0, stdout: `${JSON.stringify(answer)}\n`, stderr: '' } }
+  })
+
+  const read = await $.tool.call({ tool: 'mcp__sand__tern_capture', block: '43', scrollback: true, reason: 'the log' })
+  expect(read.result).toBe('line 1\nline 2')
+  expect(runs[0]?.argv).toEqual([
+    'node',
+    '/home/agent/.local/share/sand/mcp/sand.mjs',
+    'call',
+    'tern_capture',
+    JSON.stringify({ block: '43', scrollback: true, reason: 'the log' }),
+  ])
+  expect(runs[0]?.timeoutMs).toBeGreaterThan(300_000)
+
+  answer = { content: [{ type: 'text', text: 'reading pane 43: declined on the host' }], isError: false }
+  const declined = await $.tool.call({ tool: 'mcp__sand__tern_capture', block: 43 })
+  expect(declined.result).toBe('reading pane 43: declined on the host')
+
+  answer = { content: [{ type: 'text', text: 'sand does not run in a Tern pane' }], isError: true }
+  const listed = await $.tool.call({ tool: 'mcp__sand__tern_ls' })
+  expect(listed.deny).toBe('sand does not run in a Tern pane')
+  expect(runs.at(-1)?.argv.slice(2)).toEqual(['call', 'tern_ls', '{}'])
+
+  const bad = await $.tool.call({ tool: 'mcp__sand__tern_capture', block: 'eko-logs/tail' })
+  expect(bad.deny).toBe('Give the pane id from tern_ls as `block`.')
+  expect(runs).toHaveLength(3)
 })

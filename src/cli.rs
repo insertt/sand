@@ -60,6 +60,16 @@ pub enum Command {
     Mount(MountArgs),
     /// Unmount directories from an existing sandbox, also while a session runs
     Umount(MountArgs),
+    /// Ask a question of sand's in this Tern pane (sand runs it itself)
+    #[command(hide = true)]
+    TernDialog {
+        /// Where the answer (allow, deny or unsupported) is written
+        #[arg(long)]
+        answer: std::path::PathBuf,
+        /// The question
+        #[arg(last = true)]
+        question: Vec<String>,
+    },
 }
 
 #[derive(Debug, Subcommand)]

@@ -11,6 +11,7 @@ mod mcp;
 mod mounts;
 mod native;
 mod network;
+mod panes;
 mod paths;
 mod policy;
 mod registry;
@@ -37,6 +38,10 @@ use paths::Dirs;
 use sbx::Sbx;
 
 fn dispatch(cli: Cli) -> Result<i32> {
+    // Needs nothing of sand's own: it only asks and writes the answer.
+    if let Some(Command::TernDialog { answer, question }) = &cli.command {
+        return panes::dialog(&question.join(" "), answer);
+    }
     let dirs = Dirs::discover()?;
     // Before the config is loaded, so that a broken one can still be fixed.
     if cli.command.is_none() && cli.run.open_config {
@@ -50,6 +55,7 @@ fn dispatch(cli: Cli) -> Result<i32> {
         Some(Command::Allow(args)) => policy::allow(args, &dirs, &config),
         Some(Command::Mount(args)) => session::change_mounts(args, true, &dirs, &config),
         Some(Command::Umount(args)) => session::change_mounts(args, false, &dirs, &config),
+        Some(Command::TernDialog { .. }) => unreachable!("answered before the config is loaded"),
         Some(Command::Template { action }) => {
             // `template ls` reads sand's own records and needs no sbx.
             let sbx = || Sbx::connect(true);

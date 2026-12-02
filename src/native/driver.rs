@@ -1645,19 +1645,22 @@ mod tests {
         d.msg(Msg::AllowHost("pypi.org".into()));
         assert_eq!(answered.recv().unwrap(), Answered::Allow("pypi.org".into()));
         assert!(d.t.blocked[0].sent);
-        let allowed = Outcome { ok: true, allowed: true, message: "pypi.org: allowed for this sandbox".into() };
+        let allowed =
+            Outcome { ok: true, allowed: true, message: "pypi.org: allowed for this sandbox".into(), text: None };
         d.command(Command::Told(Asked::Host("pypi.org".into()), allowed));
         assert!(d.t.blocked.is_empty());
         assert!(matches!(d.t.entries.last(), Some(Entry::Notice(t)) if t.contains("allowed for this sandbox")));
         assert!(d.agent_notes[0].contains("allowed pypi.org"), "the agent hears with the next message");
-        let failed = Outcome { ok: false, allowed: false, message: "evil.test: sbx refused: no".into() };
+        let failed = Outcome { ok: false, allowed: false, message: "evil.test: sbx refused: no".into(), text: None };
         d.command(Command::Told(Asked::Host("evil.test".into()), failed));
         assert!(matches!(d.t.entries.last(), Some(Entry::Error { .. })));
         assert_eq!(d.agent_notes.len(), 1, "a host that stays blocked needs no word to the agent");
 
-        let mounted = Outcome { ok: true, allowed: true, message: "mounted /h/notes (ro) at /h/notes".into() };
+        let mounted =
+            Outcome { ok: true, allowed: true, message: "mounted /h/notes (ro) at /h/notes".into(), text: None };
         d.command(Command::Told(Asked::Mount("~/notes".into()), mounted));
-        let declined = Outcome { ok: true, allowed: false, message: "mounting /h/x: declined on the host".into() };
+        let declined =
+            Outcome { ok: true, allowed: false, message: "mounting /h/x: declined on the host".into(), text: None };
         d.command(Command::Told(Asked::Mount("~/x".into()), declined));
         assert!(d.agent_notes[1].contains("sand mounted /h/notes (ro)"));
 

@@ -23,6 +23,8 @@ What it gives you on top of `sbx run`:
 - blocked network access and mounts can be granted while the agent works,
   from a second terminal, from a prompt inside Claude Code, or from
   [Tern](#tern);
+- in Tern, the agent can read the other panes of your window (a server log, a
+  build) once you allow it, see [Reading Tern panes](#reading-tern-panes);
 - ACP for [editors](#editors) (Zed, JetBrains, Tern), with Google Vertex AI as
   an [authentication](#authentication) option.
 
@@ -397,8 +399,9 @@ and sets `TERM_PROGRAM` from `TERM` for Ghostty and kitty reached over SSH.
 
 Choosing an option in Claude Code only files a request. `sand` answers it on
 the host while the session runs: allowing anything first needs your
-confirmation in a native dialog (`osascript` on macOS, `zenity` or `kdialog`
-on Linux, a message box on Windows), which the agent cannot answer, and only
+confirmation in a native dialog (in a [Tern](#tern) pane, a card floating over
+sand's pane; elsewhere `osascript` on macOS, `zenity` or `kdialog` on Linux, a
+message box on Windows), which the agent cannot answer, and only
 then does `sand` run `sbx policy approval respond` or
 `sbx policy allow network --sandbox <name>`. Refusing an approval needs no
 confirmation. Requests for wildcards, lists of hosts or approvals of other
@@ -621,6 +624,30 @@ terminal UI (with a warning) elsewhere.
 the agent uses its own file and terminal tools, which run inside the sandbox,
 rather than Tern's, which would run on the host.
 
+When sand runs in a Tern pane but does not draw the session itself (the
+terminal UI, or ACP), its questions (a host to allow, a directory to mount, a
+pane to read) come up in Tern too: a small block floats over sand's pane with
+the question and Allow and Deny buttons, drawn by `sand tern-dialog`, and Esc
+or closing it denies. Its answer comes back through a file only the host can
+reach. When Tern cannot show it, the system dialog asks instead;
+`SAND_TERN_DIALOG=0` always uses the system dialog.
+
+### Reading Tern panes
+
+When sand runs in a Tern pane, the agent gets two more tools, from the mod in
+Claude Code's own UI and from sand's MCP server over ACP: `tern_ls` lists the
+panes of that Tern window (id, title, session, program and directory), and
+`tern_capture` reads the text one of them shows, with its scrollback if asked
+(the last 256 KiB). Neither `tern` nor Tern's socket is in the sandbox: the
+request goes through the bridge directory, and sand runs `tern ls` or
+`tern capture` on the host. Listing is not asked about, as it shows names
+alone. Reading a pane is: the first time the agent asks for one, sand asks you
+which pane it is and what it runs, and the agent may read that pane again for
+the rest of the session without asking. A declined pane is not asked about
+again for a moment, panes are named by id alone (never a title or program,
+which could match another pane than the question showed), and what a pane
+showed is kept out of `network-prompts.log`. Outside Tern both tools say so.
+
 With native drawing turned off, in a Tern pane that opens agent commands as
 ACP chats (Settings › Agents), `sand <harness>` then sets the sandbox up as usual and opens the session in
 Tern's chat (`tern acp sand-<harness>`) instead of the agent's terminal UI.
@@ -694,7 +721,9 @@ Environment variables:
 | `SAND_SBX` | The `sbx` binary to run. |
 | `SAND_REGISTRY` | Base URL of the registry asked about nightly images (a mirror). |
 | `SAND_TERN_NATIVE` | `0` or `1`: draw sessions natively in Tern or not, over `tern_native`; `--native` and `--no-native` win. `TERN_TSP=0` turns it off too. |
-| `SAND_CONFIRM` | A command that replaces the native dialog that confirms a mount or an allowed host: it is run with the question as its last argument, and exit status 0 approves. |
+| `SAND_CONFIRM` | A command that replaces the native dialog that confirms a mount, an allowed host or a pane to read: it is run with the question as its last argument, and exit status 0 approves. |
+| `SAND_TERN_DIALOG` | `0`: in a Tern pane, ask in the system dialog rather than in a block floating over sand's pane. |
+| `SAND_TERN` | The `tern` command sand runs on the host for the agent's pane requests and its dialogs (default `tern`). |
 | `SAND_VERSION`, `SAND_INSTALL_DIR` | Read by the install scripts only. |
 
 ## Development
@@ -714,4 +743,8 @@ Windows; a published release builds and attaches the executables.
 
 The Claude Code mod that `sand` ships into sandboxes lives in
 `assets/claude-mod/sand`, and the MCP server that gives ACP agents
-`request_mount` in `assets/mcp/sand.mjs`; both are compiled into the binary.
+`request_mount`, `tern_ls` and `tern_capture` in `assets/mcp/sand.mjs`; both
+are compiled into the binary. The mod's Tern tools run that server's
+`call` mode (`node sand.mjs call <tool> <arguments>`), since a hook may not
+wait minutes for the answer. Run the mod's tests with
+`claude plugin test assets/claude-mod/sand`.
