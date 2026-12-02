@@ -8,8 +8,12 @@
 //   ~/.sand-requests/<id>.json        this mod: { host, approval, option } or { kind: 'mount', path, mode, reason }
 //   ~/.sand-policy/pending.json       sand: the sbx approvals waiting for this sandbox
 //   ~/.sand-policy/results/<id>.json  sand: { ok, allowed, message }
+//   ~/.sand-policy/question.json      sand: { id, question, yes, no }, answered with
+//                                     ~/.sand-requests/<id>.json { kind: 'answer', question, said: 'yes' | 'no' }
 //
-// When sand cannot ask on the host at all (no dialog there), the row stays with what to run.
+// question.json is a question that is not about access (whether to update to a
+// newer image), which sand asks here when it cannot show a Tern card. When sand
+// cannot ask on the host at all (no dialog there), the row stays with what to run.
 //
 // Its tern_ls and tern_capture tools read the panes of the Tern window sand runs
 // in on the host, and tern_run runs a command there in a new pane. They wait for sand's answer (the person is asked before a pane
@@ -18,9 +22,10 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, ToolCallResult } from 'claude-code'
 
-import type { Block, Choice } from '../types'
+import type { Block, Choice, Question } from '../types'
 
 const blocks = atom({ plugin: 'sand', key: 'blocks' } as const, [], { shape: 'blocks-1' })
+const question = atom({ plugin: 'sand', key: 'question' } as const, null as Question | null, { shape: 'question-1' })
 
 const HOST = '([A-Za-z0-9][A-Za-z0-9.-]*(?::\\d+)?)'
 const NEEDS_APPROVAL = new RegExp(`Approval required for ${HOST}`, 'g')
@@ -234,6 +239,37 @@ const choose = async ($: EngineInterface, block: Block, choice: Choice) => {
   await update($, blocks, list => list.map(b => (b.id === block.id ? { ...b, status: 'sent' } : b)))
 }
 
+/** Answers sand's question: the request names it, so that a late press cannot answer the next one. */
+const reply = async ($: EngineInterface, asked: Question, said: 'yes' | 'no') => {
+  try {
+    await $.fs.write(`${await requestsDir($)}/${crypto.randomUUID()}.json`, JSON.stringify({ kind: 'answer', question: asked.id, said }))
+  } catch (err) {
+    $.ui.toast(`Could not answer sand: ${String(err)}`)
+    return
+  }
+  await update($, question, q => (q?.id === asked.id ? { ...q, status: 'sent' } : q))
+}
+
+/** Shows the question sand asks in this UI, and takes it down once sand has its answer. */
+const pollQuestion = async ($: EngineInterface, dir: string) => {
+  const put = await readJson<Partial<Question>>($, `${dir}/question.json`)
+  const valid =
+    put !== undefined &&
+    [put.id, put.question, put.yes, put.no].every(v => typeof v === 'string' && v !== '')
+      ? (put as Question)
+      : undefined
+  const shown = await read($, question)
+  if (valid === undefined) {
+    if (shown !== null) await update($, question, () => null)
+    return
+  }
+  if (shown?.id === valid.id) return
+  await update($, question, () => ({ id: valid.id, question: valid.question, yes: valid.yes, no: valid.no, status: 'open' }))
+  const title = valid.question.split('\n')[0] ?? ''
+  $.ui.toast(`sand asks: ${title}. Answer it above the prompt`, { timeoutMs: 8000 })
+  await $.ui.notify(`sand asks: ${title}. Answer in Claude Code.`).catch(() => undefined)
+}
+
 /** Runs a Tern tool through sand's MCP server, which waits for sand's answer. */
 const ternTool = async ($: EngineInterface, name: string, args: Record<string, unknown>) => {
   const server = `${await home($)}/${MCP_SERVER}`
@@ -252,6 +288,7 @@ const ternTool = async ($: EngineInterface, name: string, args: Record<string, u
 /** Picks up the approvals sand lists and the results it wrote back. */
 const poll = async ($: EngineInterface) => {
   const dir = await bridgeDir($)
+  await pollQuestion($, dir)
   const pending = await readJson<{ approvals?: Pending[] }>($, `${dir}/pending.json`)
   if (pending?.approvals) {
     const approvals = pending.approvals.filter(
@@ -412,11 +449,27 @@ export const register: Register = on => {
 
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
     const list = await read($, blocks)
-    if (e.props.hasSurvey || list.length === 0) return next(e)
+    const asked = await read($, question)
+    if (e.props.hasSurvey || (list.length === 0 && asked === null)) return next(e)
 
     const { Box, Button, Text } = $.ui.resolve(e)
+    const [title, ...rest] = asked?.question.split('\n') ?? []
+    const body = rest.map(line => line.trim()).filter(Boolean).join(' ')
     return (
       <Box flexDirection="column">
+        {asked !== null && (
+          <Box flexWrap="wrap" columnGap={1}>
+            <Text color="cyan">⬆</Text>
+            <Text bold>{title}</Text>
+            {asked.status === 'sent' ? <Text dimColor>answered…</Text> : body !== '' && <Text dimColor>{body}</Text>}
+            {asked.status === 'open' && (
+              <Button label={asked.yes} variant="primary" onPress={() => void reply($, asked, 'yes')} />
+            )}
+            {asked.status === 'open' && (
+              <Button label={asked.no} variant="secondary" onPress={() => void reply($, asked, 'no')} />
+            )}
+          </Box>
+        )}
         {list.slice(0, SHOWN).map(block => (
           <Box key={block.id} flexWrap="wrap" columnGap={1}>
             <Text color={block.mount ? 'yellow' : 'red'}>{block.mount ? '📁' : '⛔'}</Text>

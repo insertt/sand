@@ -16,7 +16,13 @@
 //!                                 or {"kind": "mount", "path": ..., "mode": ..., "reason": ...}
 //! ~/.sand-policy/pending.json     sand: the sbx approvals waiting for this sandbox
 //! ~/.sand-policy/results/<id>.json  sand: {"ok": ..., "allowed": ..., "message": ...}
+//! ~/.sand-policy/question.json    sand: {"id": ..., "question": ..., "yes": ..., "no": ...},
+//!                                 answered by the mod with {"kind": "answer", "question": id, "said": "yes"|"no"}
 //! ```
+//!
+//! `question.json` is for questions that are not about access (the nightly
+//! update), asked in the agent's UI when no Tern card can: the sandbox can
+//! forge that answer, so nothing it decides may widen what the agent reaches.
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
@@ -175,6 +181,11 @@ struct Request {
     beside: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     corner: Option<String>,
+    /// For an answer to sand's question in the agent's UI: its id, and "yes" or "no".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    question: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    said: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -427,6 +438,81 @@ fn native_dialog(question: &str) -> Answer {
     }
 }
 
+/// Where sand puts the question it asks in the agent's UI, in the policy directory.
+const QUESTION_FILE: &str = "question.json";
+
+/// A yes-or-no question asked in the agent's own UI, in the mod's row above
+/// the prompt, when sand runs in a terminal other than Tern. The sandbox can
+/// write that answer itself, so only questions whose answer gives the agent
+/// nothing come here (whether to update to a newer image), never access.
+#[derive(Clone)]
+pub struct Inline(Arc<InlineState>);
+
+struct InlineState {
+    file: PathBuf,
+    /// The question asked now and, once given, its answer.
+    asked: Mutex<(Option<String>, Option<bool>)>,
+    closed: AtomicBool,
+}
+
+impl Inline {
+    /// Asks in the sandbox whose policy directory is `policy_dir`.
+    pub fn new(policy_dir: PathBuf) -> Self {
+        let _ = fs::create_dir_all(&policy_dir);
+        let file = policy_dir.join(QUESTION_FILE);
+        // One left by a session that ended while it asked.
+        let _ = fs::remove_file(&file);
+        Self(Arc::new(InlineState { file, asked: Mutex::new((None, None)), closed: AtomicBool::new(false) }))
+    }
+
+    /// Asks `question` with buttons that say `yes` and `no` and waits for the
+    /// answer: `Some(true)` for yes, `None` when the session ended first or
+    /// the question could not be put.
+    pub fn ask(&self, question: &str, yes: &str, no: &str) -> Option<bool> {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        if self.0.closed.load(Ordering::Relaxed) {
+            return None;
+        }
+        let stamp = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_millis());
+        let id = format!("q{stamp}-{}", NEXT.fetch_add(1, Ordering::Relaxed));
+        *self.lock() = (Some(id.clone()), None);
+        let put = write_json(&self.0.file, &json!({ "id": id, "question": question, "yes": yes, "no": no }));
+        let said = put.ok().and_then(|()| {
+            loop {
+                if self.0.closed.load(Ordering::Relaxed) {
+                    break None;
+                }
+                if let Some(said) = self.lock().1 {
+                    break Some(said);
+                }
+                thread::sleep(Duration::from_millis(250));
+            }
+        });
+        *self.lock() = (None, None);
+        let _ = fs::remove_file(&self.0.file);
+        said
+    }
+
+    /// Takes the mod's answer to question `id`; false when that is not the one asked now.
+    fn answer(&self, id: &str, said: bool) -> bool {
+        let mut asked = self.lock();
+        if asked.0.as_deref() != Some(id) || asked.1.is_some() {
+            return false;
+        }
+        asked.1 = Some(said);
+        true
+    }
+
+    /// Stops asking: the session ended.
+    pub fn close(&self) {
+        self.0.closed.store(true, Ordering::Relaxed);
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, (Option<String>, Option<bool>)> {
+        self.0.asked.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
 /// What a session's bridge did, for the summary when the session ends.
 #[derive(Default)]
 pub struct Summary {
@@ -485,15 +571,21 @@ pub struct Hooks {
 pub struct Bridge {
     stop: Arc<AtomicBool>,
     summary: Arc<Mutex<Summary>>,
+    inline: Option<Inline>,
 }
 
 impl Bridge {
-    pub fn start(sbx: Sbx, dirs: Dirs, sandbox: String) -> Self {
-        Self::start_with(sbx, dirs, sandbox, None)
+    /// Answers the mod's requests, and its answers to `inline`'s questions when given.
+    pub fn start(sbx: Sbx, dirs: Dirs, sandbox: String, inline: Option<Inline>) -> Self {
+        Self::start_full(sbx, dirs, sandbox, None, inline)
     }
 
     /// Like `start`, asking and showing through `hooks` when given.
     pub fn start_with(sbx: Sbx, dirs: Dirs, sandbox: String, hooks: Option<Hooks>) -> Self {
+        Self::start_full(sbx, dirs, sandbox, hooks, None)
+    }
+
+    fn start_full(sbx: Sbx, dirs: Dirs, sandbox: String, hooks: Option<Hooks>, inline: Option<Inline>) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let summary = Arc::new(Mutex::new(Summary::default()));
         let mounter: Mounter = {
@@ -525,6 +617,7 @@ impl Bridge {
             own_pane: panes::own_pane(),
             readable: HashSet::new(),
             started: HashSet::new(),
+            inline: inline.clone(),
         };
         if let Some(hooks) = hooks {
             worker.confirm = hooks.confirm;
@@ -541,12 +634,15 @@ impl Bridge {
                 thread::sleep(POLL);
             }
         });
-        Self { stop, summary }
+        Self { stop, summary, inline }
     }
 
     /// Stops answering and says what was allowed.
     pub fn finish(self) -> Summary {
         self.stop.store(true, Ordering::Relaxed);
+        if let Some(inline) = &self.inline {
+            inline.close();
+        }
         std::mem::take(&mut *self.summary.lock().unwrap_or_else(PoisonError::into_inner))
     }
 }
@@ -581,6 +677,8 @@ struct Worker {
     readable: HashSet<(u64, bool)>,
     /// Panes the agent's commands opened, which later ones may be placed beside.
     started: HashSet<u64>,
+    /// The question asked in the agent's UI, which the mod answers.
+    inline: Option<Inline>,
 }
 
 impl Worker {
@@ -706,6 +804,18 @@ impl Worker {
                 return self.answer_mount(path, request.mode.as_deref(), request.reason.as_deref(), false);
             }
             Some("tern_ls") => return self.answer_tern_ls(),
+            Some("answer") => {
+                let said = match request.said.as_deref() {
+                    Some("yes") => true,
+                    Some("no") => false,
+                    _ => return Outcome::failed("an answer says yes or no".into()),
+                };
+                let id = request.question.as_deref().unwrap_or_default();
+                return match &self.inline {
+                    Some(inline) if inline.answer(id, said) => Outcome::done("answered".into()),
+                    _ => Outcome::failed("sand no longer asks that question".into()),
+                };
+            }
             Some("tern_capture") => {
                 let block = request.block.as_deref().unwrap_or_default();
                 return self.answer_tern_capture(block, request);
@@ -1391,6 +1501,7 @@ mod tests {
             own_pane: None,
             readable: HashSet::new(),
             started: HashSet::new(),
+            inline: None,
         };
         worker.reset();
         (worker, asked)
@@ -1513,6 +1624,57 @@ mod tests {
         fs::write(worker.inbox.join(format!("{id}.json")), request.to_string()).unwrap();
         worker.round(&AtomicBool::new(false));
         serde_json::from_str(&fs::read_to_string(worker.dir.join(format!("results/{id}.json"))).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn the_mod_answers_the_question_asked_in_the_agents_ui() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut worker, _) = worker(tmp.path(), Answer::Deny);
+        let inline = Inline::new(worker.dir.clone());
+        worker.inline = Some(inline.clone());
+        let question = worker.dir.join(QUESTION_FILE);
+
+        let asking = {
+            let inline = inline.clone();
+            thread::spawn(move || inline.ask("Restart sand on it now?", "Restart now", "Later"))
+        };
+        let start = Instant::now();
+        while !question.exists() {
+            assert!(start.elapsed() < Duration::from_secs(5), "the question was not put");
+            thread::sleep(Duration::from_millis(10));
+        }
+        let put: Value = serde_json::from_str(&fs::read_to_string(&question).unwrap()).unwrap();
+        assert_eq!(
+            (put["question"].as_str(), put["yes"].as_str(), put["no"].as_str()),
+            (Some("Restart sand on it now?"), Some("Restart now"), Some("Later"))
+        );
+        let id = put["id"].as_str().unwrap().to_string();
+
+        let stale = file(&mut worker, "a0", json!({"kind": "answer", "question": "q-old", "said": "yes"}));
+        assert_eq!(stale["ok"], false, "only the question asked now is answered");
+        let odd = file(&mut worker, "a1", json!({"kind": "answer", "question": id, "said": "maybe"}));
+        assert_eq!(odd["ok"], false);
+        let said = file(&mut worker, "a2", json!({"kind": "answer", "question": id, "said": "no"}));
+        assert_eq!(said["ok"], true);
+        assert_eq!(asking.join().unwrap(), Some(false));
+        assert!(!question.exists(), "an answered question is taken down");
+        let again = file(&mut worker, "a3", json!({"kind": "answer", "question": id, "said": "yes"}));
+        assert_eq!(again["ok"], false, "a question is answered once");
+    }
+
+    #[test]
+    fn a_question_in_the_agents_ui_ends_with_the_session() {
+        let tmp = tempfile::tempdir().unwrap();
+        let inline = Inline::new(tmp.path().join("policy"));
+        let asking = {
+            let inline = inline.clone();
+            thread::spawn(move || inline.ask("Download it?", "Download", "Skip this build"))
+        };
+        thread::sleep(Duration::from_millis(100));
+        inline.close();
+        assert_eq!(asking.join().unwrap(), None);
+        assert!(!tmp.path().join("policy").join(QUESTION_FILE).exists());
+        assert_eq!(inline.ask("Again?", "Yes", "No"), None, "nothing is asked once the session ended");
     }
 
     #[test]

@@ -250,6 +250,42 @@ test('outside Tern the agent is not told about the host tools', async ($, on) =>
   expect(composed.sections.map(s => s.id)).toEqual(['intro'])
 })
 
+test("sand's question about a newer image is asked above the prompt, and the answer names it", async ($, on) => {
+  const clock = mock.clock(on)
+  const toasts: string[] = []
+  const notes: string[] = []
+  const asked = {
+    id: 'q1',
+    question: "A newer nightly image is available for sandbox 'claude-proj'\n\nThe sandbox runs an older build.",
+    yes: 'Download',
+    no: 'Skip this build',
+  }
+  const files = bridge(on, { [`${DIR}/question.json`]: JSON.stringify(asked) }, toasts, notes)
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await clock.advance(1600)
+  await clock.settle()
+
+  expect(toasts.at(-1)).toMatch(/sand asks: A newer nightly image is available/)
+  expect(notes.at(-1)).toMatch(/Answer in Claude Code/)
+  const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  expect(await ui.find({ type: 'Text', text: /The sandbox runs an older build/ })).toBeDefined()
+  const buttons = await ui.findAll({ type: 'Button' })
+  expect(buttons.map(b => b.props.label)).toEqual(['Download', 'Skip this build'])
+  await ui.press({ key: buttons[1]?.key as string })
+
+  const request = Object.entries(files).find(([p]) => p.startsWith(`${REQUESTS}/`))?.[1]
+  expect(JSON.parse(request as string)).toEqual({ kind: 'answer', question: 'q1', said: 'no' })
+  expect(await ui.find({ type: 'Text', text: /answered/ })).toBeDefined()
+
+  // sand takes the question down once it has the answer.
+  delete files[`${DIR}/question.json`]
+  await clock.advance(1600)
+  await clock.settle()
+  expect(await ui.find({ type: 'Text', text: /newer nightly image/ })).toBeUndefined()
+  await ui.unmount()
+})
+
 test('when sand cannot ask on the host, the row stays with what to run there', async ($, on) => {
   const clock = mock.clock(on)
   const files = bridge(on, {})

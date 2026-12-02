@@ -1677,8 +1677,10 @@ fn attach(
         let (acp, prompts, end) = (args.acp, profile.network_prompts, Arc::clone(&end));
         lock::Leadership::start(dirs, &state.name, move || {
             let refresher = (!acp).then(|| Refresher::start(sbx.clone(), dirs2.runtime_dir(&name), mcp)).flatten();
-            let bridge = prompts.then(|| Bridge::start(sbx, dirs2, name));
-            let updater = watch.and_then(|watch| update::start(watch, update::terminal_ui(end)));
+            // The mod asks sand's questions that are not about access in the agent's UI, outside Tern.
+            let inline = (prompts && !acp).then(|| network::Inline::new(dirs2.policy_dir(&name)));
+            let bridge = prompts.then(|| Bridge::start(sbx, dirs2, name, inline.clone()));
+            let updater = watch.and_then(|watch| update::start(watch, update::terminal_ui(end, inline)));
             Helpers { refresher, bridge, updater }
         })
     };

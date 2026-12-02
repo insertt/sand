@@ -562,8 +562,10 @@ session asks again (the image is already downloaded by then). **Skip this
 build** on the download card is remembered until a newer build comes out.
 
 The cards are the session's own: in a native Tern session they show in the
-pane; with the agent's terminal UI they show at the top of sand's Tern pane,
-or in the system dialog outside Tern. `--acp`, `--no-attach` and shell
+pane; with the agent's terminal UI they show at the top of sand's Tern pane.
+In another terminal Claude Code asks them in a row above its prompt (the
+answer can only update the image or not, so it needs no confirmation on the
+host); other agents' terminal UIs, or `SAND_CONFIRM`, use the system dialog. `--acp`, `--no-attach` and shell
 sessions do not look for newer images.
 
 ## Editors
