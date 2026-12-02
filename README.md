@@ -445,8 +445,10 @@ confirmation. Requests for wildcards, lists of hosts or approvals of other
 sandboxes are refused without asking, a burst of retries for a host you just
 declined does not ask again, and every request is recorded in
 `network-prompts.log` in the sandbox's data directory. Where no dialog can be
-shown (a host without a graphical session), the request fails with a pointer
-to `sand allow`.
+shown (a host without a graphical session, or `zenity` and `kdialog` missing),
+the request fails, and its row in Claude Code stays until dismissed, with the
+command to run on the host instead (`sand allow --name <name> --host <host>`,
+or `sand mount --name <name> <dir>`).
 
 A host you refused before stays blocked by the deny rule that refusal left,
 which wins over any allow. The mod offers to lift it, the dialog says so, and
@@ -560,8 +562,10 @@ session asks again (the image is already downloaded by then). **Skip this
 build** on the download card is remembered until a newer build comes out.
 
 The cards are the session's own: in a native Tern session they show in the
-pane; with the agent's terminal UI they show at the top of sand's Tern pane,
-or in the system dialog outside Tern. `--acp`, `--no-attach` and shell
+pane; with the agent's terminal UI they show at the top of sand's Tern pane.
+In another terminal Claude Code asks them in a row above its prompt (the
+answer can only update the image or not, so it needs no confirmation on the
+host); other agents' terminal UIs, or `SAND_CONFIRM`, use the system dialog. `--acp`, `--no-attach` and shell
 sessions do not look for newer images.
 
 ## Editors
@@ -712,12 +716,19 @@ their row. When the card cannot be drawn, the system dialog asks instead;
 
 When sand runs in a Tern pane, the agent gets two more tools, from the mod in
 Claude Code's own UI and from sand's MCP server over ACP: `tern_ls` lists the
-panes of that Tern window (id, title, session, program and directory), and
-`tern_capture` reads the text one of them shows, with its scrollback if asked
-(the last 256 KiB). Neither `tern` nor Tern's socket is in the sandbox: the
+panes of that Tern window (id, title, session, program and directory), tab by
+tab as they are laid out: each split (side by side or one above the other, and
+how it divides), each pane's size in cells, which panes float over which, and
+which ones `tern_run` opened and can place new panes beside. The agent plans a
+layout from it. And
+`tern_capture` reads the text one of them shows, with its scrollback if asked.
+So that a long log does not fill the agent's context, only the lines it asks
+for come back: `lines` of the last ones (with scrollback, 200 unless it says),
+ending `offset` lines before the last to page back, under a note on which
+lines they are and how many there are (at most 256 KiB either way). Neither `tern` nor Tern's socket is in the sandbox: the
 request goes through the bridge directory, and sand runs `tern ls` or
 `tern capture` on the host. Listing is not asked about, as it shows names
-alone. Reading a pane is: the first time the agent asks for one, sand asks you
+and layout alone. Reading a pane is: the first time the agent asks for one, sand asks you
 which pane it is and what it runs, and the agent may read that pane again for
 the rest of the session without asking. A declined pane is not asked about
 again for a moment, panes are named by id alone (never a title or program,
@@ -744,9 +755,24 @@ such as `docker compose logs -f`, the user's local servers or tools only
 installed on the host. Each command is asked about in the card, which shows
 it whole with its directory and the agent's reason and says it runs on your
 computer, outside the sandbox; nothing is remembered between commands. On
-Allow it runs through your login shell in a new Tern pane floating over
-sand's (picture in picture), which stays open after it ends, and the agent gets that pane's id: it reads
-the output with `tern_capture`, without a second question for that pane.
+Allow it runs through your login shell in a new Tern pane split below
+sand's, or to its right with `layout: "right"`; with `layout: "float"`
+it floats over sand's pane instead (picture in picture), and `corner`
+(`tl`, `tr`, `bl`, `br`) picks where it sits. With `beside` the agent splits
+or floats over a pane an earlier `tern_run` opened instead of sand's, to lay
+out several panes; your other panes are never used. The card says where it
+opens. The agent is told to float a command whose output only it needs, such
+as a test run it reads the logs of, and to split for one you will watch or go
+on in, such as a dev server or commands it runs to help you. Once the command
+ends, always, your login shell starts in the pane, in
+the same directory, so you can look into what the agent ran and go on there;
+the pane closes when you exit that shell. A float an earlier `tern_run`
+opened, never one of yours, is reused for the next float over the same pane
+(and in the same corner, when one is asked for) once its command has
+ended: the command is typed into the login shell waiting there, as a script in sand's own directory that goes to its
+directory, shows it and runs it, and the card names that pane instead of a
+new one. A float still running, or a split, is never reused. The agent gets the pane's id: it
+reads the output with `tern_capture`, without a second question for that pane.
 The directory defaults to the primary workspace; `~/…` and paths relative to
 the workspace work as for mounts. A command must be one line of at most 300
 characters, without control, invisible or direction-changing characters, so

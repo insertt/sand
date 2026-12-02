@@ -10,15 +10,15 @@
 	display: block !important;
 }
 
-/* The card (or, minimized, its icon) is all that takes the pointer: the rest
+/* The cards (or, minimized, their icons) are all that takes the pointer: the rest
    of the pane is the program's, through the surface. */
 .tv.covered:has([data-surface="sand.ask"]) .tv-cover,
 .tv.covered:has([data-surface="sand.ask"]) .tv-cover * {
 	pointer-events: none !important;
 }
-.tv.covered:has([data-surface="sand.ask"]) [data-id="sa-ask"],
-.tv.covered:has([data-surface="sand.ask"]) [data-id="sa-ask"] *,
-.tv.covered:has([data-surface="sand.ask"]) [data-id="sa-pill"],
-.tv.covered:has([data-surface="sand.ask"]) [data-id="sa-pill"] * {
+.tv.covered:has([data-surface="sand.ask"]) [data-id^="sa-ask"],
+.tv.covered:has([data-surface="sand.ask"]) [data-id^="sa-ask"] *,
+.tv.covered:has([data-surface="sand.ask"]) [data-id^="sa-pill"],
+.tv.covered:has([data-surface="sand.ask"]) [data-id^="sa-pill"] * {
 	pointer-events: auto !important;
 }

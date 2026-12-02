@@ -11,15 +11,23 @@ export type Block = {
   host: string
   approval?: string
   choices: Choice[]
-  status: 'open' | 'sent'
+  /** `failed`: sand could not do it (no dialog on the host, say), and `message` says why and what to run there. */
+  status: 'open' | 'sent' | 'failed'
+  message?: string
   /** A deny rule blocks it, which allowing lifts for this sandbox. */
   isRuled?: boolean
   /** A mount the agent asked for, with its words on why. */
   mount?: { reason?: string }
 }
 
+/**
+ * A question sand asks in this UI instead of a Tern card, one whose answer
+ * gives the agent nothing (whether to update to a newer image), never access.
+ */
+export type Question = { id: string; question: string; yes: string; no: string; status: 'open' | 'sent' }
+
 declare module 'claude-code' {
   interface PluginState {
-    'sand': { blocks: Shaped<Block[]> }
+    'sand': { blocks: Shaped<Block[]>; question: Shaped<Question | null> }
   }
 }

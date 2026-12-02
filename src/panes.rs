@@ -10,11 +10,13 @@
 //! are asked in Tern itself when it can: a card at the top of sand's own
 //! pane, which sand draws and its Tern plugin (installed by sand) answers.
 
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -74,6 +76,60 @@ pub struct Pane {
     pub live: bool,
     /// Its program has ended (Tern keeps a block whose program failed open to read).
     pub exited: bool,
+    /// Its size in cells, columns by rows.
+    pub size: Option<(u64, u64)>,
+    /// When it floats as a picture in picture: the pane it floats over, and the corner.
+    pub pip: Option<(u64, String)>,
+}
+
+/// One tab of the window and how its split panes are laid out (floating panes
+/// are not in `layout`; their `pip` says what they float over).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Tab {
+    pub session: String,
+    pub number: u64,
+    pub shown: bool,
+    pub zoomed: bool,
+    pub panes: Vec<u64>,
+    pub layout: Option<Layout>,
+}
+
+/// A tab's split tree, as `tern ls --json` gives it: `side_by_side` splits put
+/// `a` left of `b` (what `tern split … right` makes), the others `a` above `b`
+/// (`down`); `ratio` is `a`'s share.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Layout {
+    Pane(u64),
+    Split { side_by_side: bool, ratio: f64, a: Box<Layout>, b: Box<Layout> },
+}
+
+impl Layout {
+    fn parse(v: &Value) -> Option<Self> {
+        if let Some(id) = v.get("Leaf").and_then(Value::as_u64) {
+            return Some(Self::Pane(id));
+        }
+        let split = v.get("Split")?;
+        Some(Self::Split {
+            side_by_side: split.get("axis").and_then(Value::as_str) == Some("Row"),
+            ratio: split.get("ratio").and_then(Value::as_f64).unwrap_or(0.5).clamp(0.0, 1.0),
+            a: Box::new(Self::parse(split.get("a")?)?),
+            b: Box::new(Self::parse(split.get("b")?)?),
+        })
+    }
+
+    fn holds(&self, id: u64) -> bool {
+        match self {
+            Self::Pane(p) => *p == id,
+            Self::Split { a, b, .. } => a.holds(id) || b.holds(id),
+        }
+    }
+}
+
+/// The window as `tern ls --json` lists it: its blocks, and its tabs' layouts.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Window {
+    pub panes: Vec<Pane>,
+    pub tabs: Vec<Tab>,
 }
 
 impl Pane {
@@ -88,17 +144,31 @@ impl Pane {
 /// The blocks of the window's sessions in `tern ls --json`; `None` when it
 /// does not read as such a listing.
 pub fn parse_ls(json: &str) -> Option<Vec<Pane>> {
+    parse_window(json).map(|w| w.panes)
+}
+
+/// The window's blocks and its tabs' layouts in `tern ls --json`; `None` when
+/// it does not read as such a listing.
+pub fn parse_window(json: &str) -> Option<Window> {
     let parsed: Value = serde_json::from_str(json).ok()?;
     let text = |v: &Value, key: &str| v.get(key).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
-    let mut panes = Vec::new();
+    let flag = |v: &Value, key: &str| v.get(key).and_then(Value::as_bool).unwrap_or(false);
+    let mut window = Window::default();
     for session in parsed.get("sessions")?.as_array()? {
         let name =
             text(session, "name").or_else(|| session.get("id").map(|id| id.to_string())).unwrap_or_else(|| "?".into());
         for tab in session.get("tabs").and_then(Value::as_array).into_iter().flatten() {
             let number = tab.get("number").and_then(Value::as_u64).unwrap_or(0);
+            let mut ids = Vec::new();
             for block in tab.get("blocks").and_then(Value::as_array).into_iter().flatten() {
                 let Some(id) = block.get("id").and_then(Value::as_u64) else { continue };
-                panes.push(Pane {
+                ids.push(id);
+                let cells = |key: &str| block.get(key).and_then(Value::as_u64);
+                let pip = block.get("pip").and_then(|p| {
+                    let owner = p.get("owner").and_then(Value::as_u64)?;
+                    Some((owner, text(p, "corner").unwrap_or_default()))
+                });
+                window.panes.push(Pane {
                     id,
                     session: name.clone(),
                     tab: number,
@@ -108,25 +178,53 @@ pub fn parse_ls(json: &str) -> Option<Vec<Pane>> {
                     focused: block.get("focused").and_then(Value::as_bool).unwrap_or(false),
                     live: block.get("live").and_then(Value::as_bool).unwrap_or(true),
                     exited: block.get("exited").is_some_and(|e| !e.is_null()),
+                    size: cells("cols").zip(cells("rows")),
+                    pip,
                 });
             }
+            window.tabs.push(Tab {
+                session: name.clone(),
+                number,
+                shown: flag(tab, "shown"),
+                zoomed: flag(tab, "zoomed"),
+                panes: ids,
+                layout: tab.get("splits").and_then(Layout::parse),
+            });
         }
     }
-    Some(panes)
+    Some(window)
 }
 
-/// The listing the agent reads: one pane a line, its id first.
-pub fn listing(panes: &[Pane], own: Option<&str>) -> String {
-    if panes.is_empty() {
+/// The listing the agent reads: tab by tab, how its panes are laid out, one
+/// pane a line with its id first; `started` are the panes the agent's own
+/// commands opened, which tern_run can place new ones beside.
+pub fn listing(window: &Window, own: Option<&str>, started: &HashSet<u64>) -> String {
+    if window.panes.is_empty() {
         return "Tern shows no panes in this window.".into();
     }
     let mut out = String::from(
-        "Panes of the Tern window sand runs in. Read one with tern_capture and its id; the user is asked first.\n",
+        "Panes of the Tern window sand runs in, tab by tab, laid out as Tern shows them (sizes in columns×rows). \
+         Read one with tern_capture and its id; the user is asked first. tern_run places a new pane beside this \
+         agent's own pane or one marked \"beside\": \"right\" splits it in half side by side, \"down\" in half \
+         one above the other, \"float\" floats over it.\n",
     );
-    for pane in panes {
+    let line = |pane: &Pane| {
         let mut notes = Vec::new();
         if own == Some(pane.id.to_string().as_str()) {
             notes.push("this agent's own pane".to_string());
+        }
+        if started.contains(&pane.id) {
+            notes.push("opened by tern_run, usable as beside".into());
+        }
+        if let Some((owner, corner)) = &pane.pip {
+            let corner = match corner.as_str() {
+                "tl" => " in the top left corner",
+                "tr" => " in the top right corner",
+                "bl" => " in the bottom left corner",
+                "br" => " in the bottom right corner",
+                _ => "",
+            };
+            notes.push(format!("floating over {owner}{corner}"));
         }
         if pane.focused {
             notes.push("focused".into());
@@ -135,18 +233,95 @@ pub fn listing(panes: &[Pane], own: Option<&str>) -> String {
             notes.push("exited".into());
         }
         if let Some(program) = &pane.program {
-            notes.push(format!("runs {}", one_line(program, 80)));
+            // A line break shown as one: tern_run puts the shell after the command on a line of its own.
+            notes.push(format!("runs {}", one_line(&program.replace('\n', " \u{21b5} "), 80)));
         }
         if let Some(cwd) = &pane.cwd {
             notes.push(format!("in {}", one_line(cwd, 120)));
         }
-        out.push_str(&format!("- {}: {}", pane.id, pane.label()));
-        if !notes.is_empty() {
-            out.push_str(&format!(" [{}]", notes.join(", ")));
+        let title = one_line(&pane.title, 120);
+        let mut text = format!("{}: \u{201c}{}\u{201d}", pane.id, if title.is_empty() { "untitled" } else { &title });
+        if let Some((cols, rows)) = pane.size {
+            text.push_str(&format!(" {cols}×{rows}"));
         }
-        out.push('\n');
+        if !notes.is_empty() {
+            text.push_str(&format!(" [{}]", notes.join(", ")));
+        }
+        text
+    };
+    let find = |id: u64| window.panes.iter().find(|p| p.id == id);
+    for tab in &window.tabs {
+        let mut state = Vec::new();
+        if tab.shown {
+            state.push("shown");
+        }
+        if tab.zoomed {
+            state.push("zoomed to its focused pane");
+        }
+        let state = if state.is_empty() { String::new() } else { format!(" ({})", state.join(", ")) };
+        out.push_str(&format!("Session {}, tab {}{state}:\n", one_line(&tab.session, 60), tab.number));
+        if let Some(layout) = &tab.layout {
+            tree(&mut out, layout, 1, &|id| find(id).map(line));
+        }
+        // Floating panes, and any the layout does not hold.
+        for id in tab.panes.iter().filter(|id| !tab.layout.as_ref().is_some_and(|l| l.holds(**id))) {
+            if let Some(pane) = find(*id) {
+                out.push_str(&format!("  - {}\n", line(pane)));
+            }
+        }
     }
     out
+}
+
+/// A layout as an indented list: each split names how it divides, then its two sides.
+fn tree(out: &mut String, layout: &Layout, depth: usize, line: &dyn Fn(u64) -> Option<String>) {
+    let indent = "  ".repeat(depth);
+    match layout {
+        Layout::Pane(id) => {
+            let text = line(*id).unwrap_or_else(|| format!("{id}"));
+            out.push_str(&format!("{indent}- {text}\n"));
+        }
+        Layout::Split { side_by_side, ratio, a, b } => {
+            let a_share = (ratio * 100.0).round() as u32;
+            let how = if *side_by_side {
+                format!("side by side, left {a_share}% | right {}%", 100 - a_share)
+            } else {
+                format!("one above the other, top {a_share}% / bottom {}%", 100 - a_share)
+            };
+            out.push_str(&format!("{indent}- {how}:\n"));
+            tree(out, a, depth + 1, line);
+            tree(out, b, depth + 1, line);
+        }
+    }
+}
+
+/// How many of a pane's last lines a capture of its scrollback returns when
+/// the agent does not say: enough for a test run's end, without its whole log.
+pub const DEFAULT_CAPTURE_LINES: usize = 200;
+
+/// The lines of `text` the agent asked for: `lines` of them (all when `None`)
+/// ending `offset` lines before the last, so that it can page back through a
+/// long log. Trailing blank lines (an empty screen's rest) are not counted.
+/// With a note on which lines these are, when they are not all of them.
+pub fn window(text: &str, lines: Option<usize>, offset: usize) -> (String, Option<String>) {
+    let all: Vec<&str> = text.trim_end().lines().collect();
+    let total = all.len();
+    let end = total.saturating_sub(offset);
+    let start = lines.map_or(0, |n| end.saturating_sub(n));
+    let mut shown = all[start..end].join("\n");
+    if !shown.is_empty() {
+        shown.push('\n');
+    }
+    if start == 0 && end == total {
+        return (shown, None);
+    }
+    let range = if start == end { "no lines".to_string() } else { format!("lines {}-{}", start + 1, end) };
+    let mut note = format!("[{range} of {total}");
+    if start > 0 {
+        note.push_str(&format!("; offset {} reads the ones before", total - start));
+    }
+    note.push(']');
+    (shown, Some(note))
 }
 
 /// The last `max` bytes of `text`, cut at a line start where one is near,
@@ -187,8 +362,14 @@ const ANSWER_SUFFIX: &str = "sand-answer";
 const VIEW_SUFFIX: &str = "sand-view";
 /// The card's own style sheet, scoped to its surface.
 const CARD_CSS: &str = r#"
-[data-id="sa-ask"] {
+/* Every open question: its card, or minimized its icon in the tray above the cards. */
+[data-id="sa-stack"] {
   position: absolute; left: 14px; right: 26px; top: 10px;
+  display: flex; flex-direction: column; gap: 8px;
+}
+[data-id="sa-tray"] { display: flex; flex-direction: row; justify-content: flex-end; gap: 6px; }
+[data-id="sa-tray"]:empty { display: none; }
+[data-id^="sa-ask-"] {
   background: var(--pop-bg); box-shadow: 0 6px 24px rgba(0,0,0,.4);
   animation: sa-appear 2.2s ease-out;
 }
@@ -201,10 +382,10 @@ const CARD_CSS: &str = r#"
   80% { box-shadow: 0 0 0 7px rgb(from var(--warn) r g b / 0%), 0 6px 24px rgba(0,0,0,.4); }
   100% { box-shadow: 0 6px 24px rgba(0,0,0,.4); }
 }
-[data-id="sa-allow"] { background: var(--ok); border-color: var(--ok); color: #fff; }
-[data-id="sa-deny"] { color: var(--bad); box-shadow: inset 0 0 0 1px rgb(from var(--bad) r g b / 45%); }
-[data-id="sa-pill"] {
-  position: absolute; top: 10px; right: 22px; width: 32px; height: 32px; border-radius: 16px;
+[data-id^="sa-allow-"] { background: var(--ok); border-color: var(--ok); color: #fff; }
+[data-id^="sa-deny-"] { color: var(--bad); box-shadow: inset 0 0 0 1px rgb(from var(--bad) r g b / 45%); }
+[data-id^="sa-pill-"] {
+  width: 32px; height: 32px; border-radius: 16px;
   color: var(--warn); background: var(--pop-bg);
   box-shadow: 0 0 0 1px rgb(from var(--warn) r g b / 55%), 0 4px 14px rgba(0,0,0,.35);
   animation: sa-pulse 1.6s ease-in-out infinite;
@@ -322,8 +503,9 @@ impl Card {
         Self { icon, head, meta, body: paragraphs, yes: "Allow".into(), no: "Deny".into() }
     }
 
-    /// The card's node, its buttons links the plugin answers.
-    fn node(&self, link: &dyn Fn(&str) -> String) -> Value {
+    /// The card's node for question `n`, its buttons links the plugin answers.
+    /// Ids carry `n`: several questions can be open at once.
+    fn node(&self, n: u64, link: &dyn Fn(&str) -> String) -> Value {
         let button = |id: &str, text: &str, icon: &str, variant: &str, said: &str| {
             let mut p = json!({ "icon": icon, "variant": variant, "size": "sm", "href": link(said), "actions": { "click": "open" } });
             if text.is_empty() {
@@ -333,13 +515,14 @@ impl Card {
             }
             json!({ "id": id, "k": "button", "p": p })
         };
-        let mut children = vec![json!({ "id": "sa-end", "k": "row", "p": { "gap": "sm" }, "c": [
-            button("sa-min", "", "minimize", "quiet", "hide"),
-            button("sa-deny", &self.no, "x", "quiet", "deny"),
-            button("sa-allow", &self.yes, "check", "primary", "allow"),
+        let end = format!("sa-end-{n}");
+        let mut children = vec![json!({ "id": end, "k": "row", "p": { "gap": "sm" }, "c": [
+            button(&format!("sa-min-{n}"), "", "minimize", "quiet", "hide"),
+            button(&format!("sa-deny-{n}"), &self.no, "x", "quiet", "deny"),
+            button(&format!("sa-allow-{n}"), &self.yes, "check", "primary", "allow"),
         ] })];
         for (i, paragraph) in self.body.iter().enumerate() {
-            let id = format!("sa-p{i}");
+            let id = format!("sa-p{i}-{n}");
             children.push(if let Some(command) = paragraph.strip_prefix("$ ") {
                 json!({ "id": id, "k": "code", "p": { "text": command, "lang": "sh" } })
             } else if let Some(said) = paragraph.strip_prefix("The agent says: ") {
@@ -350,17 +533,17 @@ impl Card {
                 json!({ "id": id, "k": "text", "p": { "text": paragraph } })
             });
         }
-        json!({ "id": "sa-ask", "k": "card", "p": {
-            "icon": self.icon, "tone": "warning", "head": self.head, "meta": self.meta, "end": "sa-end",
+        json!({ "id": format!("sa-ask-{n}"), "k": "card", "p": {
+            "icon": self.icon, "tone": "warning", "head": self.head, "meta": self.meta, "end": end,
             "collapsible": true, "collapsed": false, "preview": 3,
         }, "c": children })
     }
 
-    /// The card minimized: an icon at the pane's top right.
-    fn pill(&self, link: &dyn Fn(&str) -> String) -> Value {
+    /// The card minimized: its icon at the pane's top right, which says what waits.
+    fn pill(&self, n: u64, link: &dyn Fn(&str) -> String) -> Value {
         let title = if self.meta.is_empty() { self.head.to_string() } else { format!("{}: {}", self.meta, self.head) };
-        json!({ "id": "sa-pill", "k": "button", "p": {
-            "icon": "shield-alert", "title": format!("{title} (click to answer)"), "variant": "quiet", "size": "sm",
+        json!({ "id": format!("sa-pill-{n}"), "k": "button", "p": {
+            "icon": self.icon, "title": format!("{title} (click to answer)"), "variant": "quiet", "size": "sm",
             "href": link("show"), "actions": { "click": "open" },
         } })
     }
@@ -411,27 +594,10 @@ pub fn ask_in_tern_with(question: &str, yes: &str, no: &str) -> Option<Option<bo
     let hex: String = ask.to_str()?.bytes().map(|b| format!("{b:02x}")).collect();
     let link = move |said: &str| format!("sand-answer://{said}/{token}/{hex}");
     let card = Card { yes: yes.to_string(), no: no.to_string(), ..Card::of(question) };
-    let sf = format!("sand-ask-{n}");
-    let mut tty = fs::OpenOptions::new().write(true).open("/dev/tty").ok()?;
-    let mut seq = 0u64;
-    let mut frame = |tty: &mut fs::File, ops: Value| {
-        seq += 1;
-        write_all(tty, &apc("f", &json!({ "sf": sf, "s": seq, "ops": ops })))
-    };
-    let opened = write_all(
-        &mut tty,
-        &(apc("o", &json!({ "id": sf, "mode": "screen", "listen": false, "role": "sand.ask" }))
-            + &apc("s", &json!({ "sf": sf, "name": "main", "css": CARD_CSS }))),
-    ) && frame(
-        &mut tty,
-        json!([
-            ["add", "main", sf, null, { "id": "main", "k": "col" }],
-            ["add", "layer", sf, null, { "id": "layer", "k": "col", "c": [card.node(&link)] }],
-        ]),
-    );
+    let opened = board().show(&card.node(n, &link), true);
+    let mut minimized = false;
     let said = opened.then(|| {
         let started = Instant::now();
-        let mut minimized = false;
         loop {
             if let Some(said) = fs::read_to_string(&answer).ok().filter(|s| s.ends_with('\n')) {
                 return Some(said);
@@ -442,18 +608,119 @@ pub fn ask_in_tern_with(question: &str, yes: &str, no: &str) -> Option<Option<bo
             let wanted = fs::read_to_string(&view).is_ok_and(|v| v.trim() == "hide");
             if wanted != minimized {
                 minimized = wanted;
-                let (gone, shown) =
-                    if minimized { ("sa-ask", card.pill(&link)) } else { ("sa-pill", card.node(&link)) };
-                frame(&mut tty, json!([["del", gone], ["add", shown["id"], "layer", null, shown]]));
+                let (gone, shown) = if minimized {
+                    (format!("sa-ask-{n}"), card.pill(n, &link))
+                } else {
+                    (format!("sa-pill-{n}"), card.node(n, &link))
+                };
+                board().swap(&gone, &shown, !minimized);
             }
             std::thread::sleep(Duration::from_millis(150));
         }
     });
-    let _ = write_all(&mut tty, &apc("x", &json!({ "id": sf, "keep": false })));
+    if opened {
+        board().remove(&format!("sa-{}-{n}", if minimized { "pill" } else { "ask" }));
+    }
     for file in [&ask, &answer, &view] {
         let _ = fs::remove_file(file);
     }
     Some(said?.map(|said| said.trim() == "allow"))
+}
+
+/// The one surface in sand's pane that shows every open question: the cards
+/// in a column, minimized ones as icons in a tray above them. Questions come
+/// from several threads (the network bridge, the updater) and each adds and
+/// removes its own node; the surface opens with the first and closes with the last.
+struct Board {
+    tty: Option<fs::File>,
+    /// Which opening of the surface this is: each gets a fresh id.
+    surface: u64,
+    seq: u64,
+    /// Questions on it.
+    open: usize,
+}
+
+static BOARD: Mutex<Board> = Mutex::new(Board { tty: None, surface: 0, seq: 0, open: 0 });
+
+fn board() -> MutexGuard<'static, Board> {
+    BOARD.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Board {
+    fn sf(&self) -> String {
+        format!("sand-ask-{}", self.surface)
+    }
+
+    fn frame(&mut self, ops: Value) -> bool {
+        let sf = self.sf();
+        let Some(tty) = self.tty.as_mut() else { return false };
+        self.seq += 1;
+        write_all(tty, &apc("f", &json!({ "sf": sf, "s": self.seq, "ops": ops })))
+    }
+
+    /// Adds a question's node, a card (`card`) or its icon; false when it cannot be drawn.
+    fn show(&mut self, node: &Value, card: bool) -> bool {
+        if self.open == 0 && !self.open_surface() {
+            return false;
+        }
+        if !self.frame(json!([add(node, card)])) {
+            if self.open == 0 {
+                self.close();
+            }
+            return false;
+        }
+        self.open += 1;
+        true
+    }
+
+    /// Replaces node `gone` of a question with `node`: minimized, or back.
+    fn swap(&mut self, gone: &str, node: &Value, card: bool) {
+        self.frame(json!([["del", gone], add(node, card)]));
+    }
+
+    /// Takes a question's node down, and the surface with the last one.
+    fn remove(&mut self, id: &str) {
+        self.frame(json!([["del", id]]));
+        self.open = self.open.saturating_sub(1);
+        if self.open == 0 {
+            self.close();
+        }
+    }
+
+    fn open_surface(&mut self) -> bool {
+        let Ok(mut tty) = fs::OpenOptions::new().write(true).open("/dev/tty") else { return false };
+        self.surface += 1;
+        self.seq = 0;
+        let sf = self.sf();
+        let opened = write_all(
+            &mut tty,
+            &(apc("o", &json!({ "id": sf, "mode": "screen", "listen": false, "role": "sand.ask" }))
+                + &apc("s", &json!({ "sf": sf, "name": "main", "css": CARD_CSS }))),
+        );
+        self.tty = Some(tty);
+        let stack = json!({ "id": "sa-stack", "k": "col", "c": [{ "id": "sa-tray", "k": "row" }] });
+        let drawn = opened
+            && self.frame(json!([
+                ["add", "main", sf, null, { "id": "main", "k": "col" }],
+                ["add", "layer", sf, null, { "id": "layer", "k": "col", "c": [stack] }],
+            ]));
+        if !drawn {
+            self.close();
+        }
+        drawn
+    }
+
+    fn close(&mut self) {
+        let sf = self.sf();
+        if let Some(mut tty) = self.tty.take() {
+            let _ = write_all(&mut tty, &apc("x", &json!({ "id": sf, "keep": false })));
+        }
+    }
+}
+
+/// The op that adds a question's node: a card to the column, an icon to the tray.
+fn add(node: &Value, card: bool) -> Value {
+    json!(["add", node["id"], if card { "sa-stack" } else { "sa-tray" }, null, node])
 }
 
 /// Writes `text` in one call, so that the agent's output never lands inside it.
@@ -496,14 +763,55 @@ mod tests {
 
     #[test]
     fn the_agent_reads_ids_and_names() {
-        let text = listing(&parse_ls(LS).unwrap(), Some("35"));
+        let text = listing(&parse_window(LS).unwrap(), Some("35"), &HashSet::new());
         assert!(
-            text.contains("- 35: \u{201c}me@host:~/w\u{201d} (session Default, tab 1) [this agent's own pane"),
+            text.contains("Session Default, tab 1:\n  - 35: \u{201c}me@host:~/w\u{201d} [this agent's own pane"),
             "{text}"
         );
         assert!(text.contains("- 43: ") && text.contains("focused, runs tail -F eko.log, in /w/logs]"), "{text}");
-        assert!(text.contains("- 7: ") && text.contains("[exited]"), "{text}");
-        assert_eq!(listing(&[], None), "Tern shows no panes in this window.");
+        assert!(text.contains("Session eko-logs, tab 2:\n  - 7: ") && text.contains("[exited]"), "{text}");
+        assert_eq!(listing(&Window::default(), None, &HashSet::new()), "Tern shows no panes in this window.");
+    }
+
+    /// What Tern listed for a window with splits and a floating pane.
+    const LAID_OUT: &str = r#"{"sessions":[{"id":4,"name":"Default","shown":true,"tabs":[
+        {"number":1,"shown":true,"zoomed":false,"blocks":[
+            {"id":10,"title":"Claude Code","cols":140,"rows":81,"focused":true,"live":true},
+            {"id":77,"title":"npm run dev","cols":140,"rows":40,"live":true,"keep_open":true},
+            {"id":78,"title":"logs","cols":140,"rows":40,"live":true,"command":"/bin/zsh -lc 'make\nexec /bin/zsh -l'"},
+            {"id":90,"title":"","cols":70,"rows":40,"live":true,"pip":{"owner":10,"corner":"br","stashed":null}}],
+         "splits":{"Split":{"id":1,"axis":"Row","ratio":0.6,"a":{"Leaf":10},
+            "b":{"Split":{"id":2,"axis":"Column","ratio":0.5,"a":{"Leaf":77},"b":{"Leaf":78}}}}}}]}],"detached":[]}"#;
+
+    #[test]
+    fn the_agent_sees_how_panes_are_laid_out() {
+        let window = parse_window(LAID_OUT).unwrap();
+        assert_eq!(window.panes[0].size, Some((140, 81)));
+        assert_eq!(window.panes[3].pip, Some((10, "br".into())));
+        assert_eq!(window.tabs[0].panes, [10, 77, 78, 90]);
+        let text = listing(&window, Some("10"), &HashSet::from([77, 90]));
+        let tab = text.split_once("Session Default, tab 1 (shown):\n").unwrap().1;
+        let lines: Vec<&str> = tab.lines().collect();
+        assert_eq!(lines[0], "  - side by side, left 60% | right 40%:");
+        assert!(
+            lines[1].starts_with("    - 10: \u{201c}Claude Code\u{201d} 140×81 [this agent's own pane, focused"),
+            "{tab}"
+        );
+        assert_eq!(lines[2], "    - one above the other, top 50% / bottom 50%:");
+        assert!(
+            lines[3]
+                .starts_with("      - 77: \u{201c}npm run dev\u{201d} 140×40 [opened by tern_run, usable as beside")
+        );
+        assert!(lines[4].starts_with("      - 78: \u{201c}logs\u{201d} 140×40"), "{tab}");
+        assert!(!lines[4].contains("beside"), "the user's pane is not offered: {tab}");
+        assert!(lines[4].contains("runs /bin/zsh -lc 'make \u{21b5} exec /bin/zsh -l'"), "{tab}");
+        assert!(
+            lines[5].starts_with(
+                "  - 90: \u{201c}untitled\u{201d} 70×40 [opened by tern_run, usable as beside, \
+                 floating over 10 in the bottom right corner"
+            ),
+            "{tab}"
+        );
     }
 
     #[test]
@@ -523,6 +831,41 @@ mod tests {
         assert!(same_major("1.0.2", "1.0.0") && !same_major("2.0.0", "1.0.0") && !same_major("", "1.0.0"));
     }
 
+    /// Asks two questions at once in the Tern pane it runs in, to see the cards
+    /// stack: `cargo test cards_stack_in_tern -- --ignored --nocapture` in Tern.
+    #[test]
+    #[ignore = "draws in Tern and waits for clicks"]
+    fn cards_stack_in_tern() {
+        let update = std::thread::spawn(|| {
+            ask_in_tern_with(
+                "A newer nightly image is available for sandbox 'claude-test'\n\n\
+                 docker.io/sbx/claude-image:latest has a new build (abc123); the sandbox runs def456.\n\n\
+                 Download it in the background?",
+                "Download",
+                "Skip this build",
+            )
+        });
+        std::thread::sleep(Duration::from_secs(1));
+        let network = ask_in_tern(
+            "Sandbox 'claude-test' asks for network access to pypi.org.\n\n\
+             The agent says: \u{201c}pip install requests\u{201d}\n\nAllow it for this sandbox?",
+        );
+        let update = update.join().unwrap();
+        println!("network: {network:?}, update: {update:?}");
+        assert!(network.is_some() && update.is_some(), "Tern drew no card: is this a Tern pane?");
+    }
+
+    #[test]
+    fn open_questions_stack_without_sharing_ids() {
+        let card = Card::of("Sandbox 'claude-proj' asks for network access to pypi.org.\n\nAllow it?");
+        let (one, two) = (card.node(1, &|s| s.to_string()), card.node(2, &|s| s.to_string()));
+        assert_eq!((one["id"].as_str(), two["id"].as_str()), (Some("sa-ask-1"), Some("sa-ask-2")));
+        assert_eq!(one["p"]["end"], one["c"][0]["id"], "the card's buttons are its own");
+        assert_ne!(one["c"][0]["c"][2]["id"], two["c"][0]["c"][2]["id"]);
+        assert_eq!(add(&one, true)[2], "sa-stack");
+        assert_eq!(add(&card.pill(1, &|s| s.to_string()), false)[2], "sa-tray");
+    }
+
     #[test]
     fn questions_become_cards() {
         let card = Card::of(
@@ -531,19 +874,39 @@ mod tests {
         );
         assert_eq!((card.icon, card.head, card.meta.as_str()), ("globe", "Network access", "claude-proj"));
         assert_eq!(card.body.len(), 3);
-        let node = card.node(&|said| format!("sand-answer://{said}/t/00"));
+        let node = card.node(7, &|said| format!("sand-answer://{said}/t/00"));
         assert_eq!(node["k"], "card");
         assert_eq!((node["p"]["collapsible"].as_bool(), node["p"]["collapsed"].as_bool()), (Some(true), Some(false)));
         let buttons = &node["c"][0]["c"];
         assert_eq!(buttons[2]["p"]["href"], "sand-answer://allow/t/00");
         assert_eq!(buttons[0]["p"]["href"], "sand-answer://hide/t/00");
         assert_eq!(node["c"][2]["p"]["spans"][0]["t"], "The agent says ");
-        assert_eq!(card.pill(&|said| said.to_string())["p"]["href"], "show");
+        let pill = card.pill(7, &|said| format!("sand-answer://{said}/t/00"));
+        assert_eq!(pill["p"]["icon"], "globe", "minimized, the card keeps its icon");
+        assert_eq!(card.pill(7, &|said| said.to_string())["p"]["href"], "show");
 
         let mount = Card::of("Sandbox 'x' asks to mount a directory of this computer:\n\n/tmp\n\n$ ls\n\nMount it?");
         assert_eq!(mount.head, "Mount a directory");
-        assert_eq!(mount.node(&|s| s.to_string())["c"][3]["k"], "code");
+        assert_eq!(mount.node(7, &|s| s.to_string())["c"][3]["k"], "code");
         assert_eq!(Card::of("Sandbox 'x' asks to read a Tern pane:\n\nx").head, "Read a pane");
+    }
+
+    #[test]
+    fn a_capture_returns_the_lines_asked_for_and_says_which() {
+        let text = "1\n2\n3\n4\n5\n\n\n";
+        assert_eq!(window(text, None, 0), ("1\n2\n3\n4\n5\n".into(), None));
+        assert_eq!(window(text, Some(9), 0), ("1\n2\n3\n4\n5\n".into(), None));
+        assert_eq!(
+            window(text, Some(2), 0),
+            ("4\n5\n".into(), Some("[lines 4-5 of 5; offset 2 reads the ones before]".into()))
+        );
+        assert_eq!(
+            window(text, Some(2), 1),
+            ("3\n4\n".into(), Some("[lines 3-4 of 5; offset 3 reads the ones before]".into()))
+        );
+        assert_eq!(window(text, Some(9), 3), ("1\n2\n".into(), Some("[lines 1-2 of 5]".into())));
+        assert_eq!(window(text, Some(2), 7), (String::new(), Some("[no lines of 5]".into())));
+        assert_eq!(window("", Some(2), 0), (String::new(), None));
     }
 
     #[test]

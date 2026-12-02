@@ -8,6 +8,12 @@
 //   ~/.sand-requests/<id>.json        this mod: { host, approval, option } or { kind: 'mount', path, mode, reason }
 //   ~/.sand-policy/pending.json       sand: the sbx approvals waiting for this sandbox
 //   ~/.sand-policy/results/<id>.json  sand: { ok, allowed, message }
+//   ~/.sand-policy/question.json      sand: { id, question, yes, no }, answered with
+//                                     ~/.sand-requests/<id>.json { kind: 'answer', question, said: 'yes' | 'no' }
+//
+// question.json is a question that is not about access (whether to update to a
+// newer image), which sand asks here when it cannot show a Tern card. When sand
+// cannot ask on the host at all (no dialog there), the row stays with what to run.
 //
 // Its tern_ls and tern_capture tools read the panes of the Tern window sand runs
 // in on the host, and tern_run runs a command there in a new pane. They wait for sand's answer (the person is asked before a pane
@@ -16,9 +22,10 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, ToolCallResult } from 'claude-code'
 
-import type { Block, Choice } from '../types'
+import type { Block, Choice, Question } from '../types'
 
 const blocks = atom({ plugin: 'sand', key: 'blocks' } as const, [], { shape: 'blocks-1' })
+const question = atom({ plugin: 'sand', key: 'question' } as const, null as Question | null, { shape: 'question-1' })
 
 const HOST = '([A-Za-z0-9][A-Za-z0-9.-]*(?::\\d+)?)'
 const NEEDS_APPROVAL = new RegExp(`Approval required for ${HOST}`, 'g')
@@ -36,6 +43,7 @@ const RULED: Choice[] = [
   { id: 'allow', label: 'Lift the deny rule and allow', isDeny: false },
   { id: 'dismiss', label: 'Dismiss', isDeny: true },
 ]
+const DISMISS: Choice = { id: 'dismiss', label: 'Dismiss', isDeny: true }
 const SHOWN = 3
 const MOUNT_TOOL = 'mcp__sand__request_mount'
 const MOUNT_DESCRIPTION =
@@ -62,24 +70,38 @@ const LS_TOOL = 'mcp__sand__tern_ls'
 const CAPTURE_TOOL = 'mcp__sand__tern_capture'
 const LS_DESCRIPTION =
   'List the panes of the Tern terminal window the user runs this sandbox from, on their own computer (the host): ' +
-  'id, title, session, the program each runs and its directory. Use it to find a pane to read with tern_capture, ' +
-  'such as a server log, a build or a test run the user has open. Lists names only; it reads no pane.'
+  'id, title, session, the program each runs and its directory, and tab by tab how they are laid out: the splits, ' +
+  "each pane's size, which float, and which tern_run opened (usable as its beside). Use it to find a pane to read with tern_capture, " +
+  'such as a server log, a build or a test run the user has open, or to plan where tern_run puts a pane. It reads no pane.'
 const CAPTURE_DESCRIPTION =
   "Read the text a pane of the user's Tern terminal window shows, on the host: a server's log, a build, a test run. " +
   'Take the id from tern_ls. The user is asked on the host before a pane is read the first time, so this can ' +
   'take a while; once allowed, the same pane can be read again without asking for the rest of the session. ' +
-  'Without scrollback it returns what the pane shows now; with it, the earlier output too (the last 256 KiB).'
+  'Without scrollback it returns what the pane shows now; with it, the earlier output too, by default its last 200 lines. ' +
+  'Ask for only as much as you need with lines and page back with offset; a note before the text says which lines came back.'
 const CAPTURE_SCHEMA = {
   type: 'object',
   properties: {
     block: { type: 'string', description: 'The pane id, as tern_ls lists it.' },
     scrollback: { type: 'boolean', description: 'Include the scrollback, not only the visible screen (default false).' },
+    lines: {
+      type: 'integer',
+      minimum: 1,
+      description:
+        'How many of the last lines to return (default: all of the screen; 200 with scrollback). Keep it small, such as 50 ' +
+        'for the end of a test run, and ask for more only when they do not show what you need.',
+    },
+    offset: {
+      type: 'integer',
+      minimum: 0,
+      description: 'How many lines before the last the returned ones end (default 0), to page back through a long log.',
+    },
     reason: { type: 'string', description: 'One short sentence on why, shown to the user when they are asked.' },
   },
   required: ['block'],
 }
 const RUN_TOOL = 'mcp__sand__tern_run'
-const RUN_DESCRIPTION = "Run a command on the user's own computer (the host), outside this sandbox, in a new floating pane of their Tern terminal, over this session. Use it when the work needs something the sandbox does not have: docker or podman (compose up, logs, ps), the user's local servers and their logs, host-only tools, or the user's own environment. The user approves each command in a card in their terminal; it then keeps running there, and the tool returns the pane's id, whose output tern_capture reads (scrollback true for all of it). One plain line, at most 300 characters; prefer commands that observe (logs -f, ps, status) over ones that change things, and say why in reason."
+const RUN_DESCRIPTION = "Run a command on the user's own computer (the host), outside this sandbox, in a new pane of their Tern terminal, split below this session (or floating over it), or beside a pane an earlier tern_run opened (layout, beside), to build a layout of panes. Once the command ends, the user's login shell always starts in its pane, so they can look into what it did and go on there. Use it when the work needs something the sandbox does not have: docker or podman (compose up, logs, ps), the user's local servers and their logs, host-only tools, or the user's own environment. The user approves each command in a card in their terminal; it then keeps running there, and the tool returns the pane's id, whose output tern_capture reads (scrollback true for what scrolled away, lines for how much). One plain line, at most 300 characters; prefer commands that observe (logs -f, ps, status) over ones that change things, and say why in reason."
 const RUN_SCHEMA = {
   type: 'object',
   properties: {
@@ -90,17 +112,42 @@ const RUN_SCHEMA = {
         "The directory on the host to run it in: absolute, ~/... for the host user's home, or relative to this " +
         "sandbox's primary workspace (the default). Host paths of mounted directories are the same as in the sandbox.",
     },
+    layout: {
+      type: 'string',
+      enum: ['float', 'right', 'down'],
+      description:
+        "Where the pane opens: 'down' (the default) or 'right' splits the pane in beside, so it stays next to the " +
+        "conversation; 'float' floats it picture-in-picture over that pane. Float a command whose output only you need " +
+        "and the user will not work in, such as running the tests (mvn test) to read the logs; split for one the user " +
+        "will want to watch or go on in, such as a dev server or commands you run to help them. " +
+        'Splitting panes earlier commands opened builds a layout. A float an earlier tern_run opened over the same pane, ' +
+        "once its command has ended, is reused for the next float rather than opening another (the earlier output stays above).",
+    },
+    beside: {
+      type: 'string',
+      description:
+        'The pane to split or float over: this session (the default) or the id of a pane an earlier tern_run opened. ' +
+        "The user's other panes cannot be used.",
+    },
+    corner: {
+      type: 'string',
+      enum: ['tl', 'tr', 'bl', 'br'],
+      description: 'For a floating pane only: the corner it floats in (Tern picks one by default).',
+    },
     reason: { type: 'string', description: 'One short sentence on why, shown to the user when they are asked.' },
   },
   required: ['command'],
 }
 /** What the agent is told about the Tern tools, when sand asks in Tern. */
-const HOST_CONTEXT = "# Commands on the user's computer (sand)\n\nYou run inside a sandbox. Commands that need the user's own computer, such as docker or podman (compose up, logs, ps), the user's local servers and their logs, or tools only installed on the host, do not work here. When the work needs one, do not give up and do not ask the user to run it by hand: propose it with the tern_run tool. The user approves each command in a card in their terminal; it then runs on their computer in a new pane floating over this session, and tern_capture with the pane id tern_run returns reads its output.\n\nThe user may already have such things open: tern_ls lists the panes of their terminal window (servers, logs, builds), and tern_capture reads one after the user allows it once.\n\nKeep tern_run commands to one plain line, prefer ones that observe over ones that change things, and give the reason in a sentence. Do not use these tools to get around a network access or a mount the user declined."
+const HOST_CONTEXT = "# Commands on the user's computer (sand)\n\nYou run inside a sandbox. Commands that need the user's own computer, such as docker or podman (compose up, logs, ps), the user's local servers and their logs, or tools only installed on the host, do not work here. When the work needs one, do not give up and do not ask the user to run it by hand: propose it with the tern_run tool. The user approves each command in a card in their terminal; it then runs on their computer in a new pane split below this session (split panes it opened to lay out several; tern_ls shows the current layout and sizes), with the user's login shell left open there once it ends, and tern_capture with the pane id tern_run returns reads its output. When only you need the output and the user will not work in the pane, such as running the tests to read their logs, float it over this session instead (layout float); split it when the user will want to watch it or go on in it, such as a dev server or commands you run to help them.\n\nThe user may already have such things open: tern_ls lists the panes of their terminal window (servers, logs, builds), and tern_capture reads one after the user allows it once.\n\nKeep tern_run commands to one plain line, prefer ones that observe over ones that change things, and give the reason in a sentence. Do not use these tools to get around a network access or a mount the user declined."
 
 /** Where sand copies its MCP server, relative to the sandbox home. */
 const MCP_SERVER = '.local/share/sand/mcp/sand.mjs'
 /** Longer than the host dialog waits (five minutes). */
 const WAIT_MS = 330_000
+/** How long a tool's result waits for sand to say which hosts sbx really blocked, and how often it looks. */
+const CHECK_MS = 6000
+const CHECK_EVERY_MS = 250
 
 const mountChoices = (mode: 'ro' | 'rw'): Choice[] => {
   const rw = { id: 'rw', label: 'Mount read-write', isDeny: false }
@@ -184,8 +231,39 @@ const report = async ($: EngineInterface, hosts: string[], ruled: string[]) => {
   return added
 }
 
+/**
+ * Of `hosts`, which a tool's output says the policy blocked, those sbx logged
+ * blocked: text that only names a host (a file, a web page, sand's own source)
+ * is no request to it. When sand does not answer in time (it is not running,
+ * or waits on a dialog) every host is kept: allowing one checks the log again.
+ */
+const reallyBlocked = async ($: EngineInterface, hosts: string[]) => {
+  const id = crypto.randomUUID()
+  try {
+    await $.fs.write(`${await requestsDir($)}/${id}.json`, JSON.stringify({ kind: 'blocked', hosts }))
+  } catch {
+    return hosts
+  }
+  const path = `${await bridgeDir($)}/results/${id}.json`
+  for (let tries = CHECK_MS / CHECK_EVERY_MS; ; tries--) {
+    const result = await readJson<Result & { text?: string }>($, path)
+    if (result !== undefined) {
+      if (!result.ok || typeof result.text !== 'string') return hosts
+      let listed: unknown
+      try {
+        listed = JSON.parse(result.text)
+      } catch {
+        return hosts
+      }
+      return Array.isArray(listed) ? hosts.filter(host => listed.includes(host)) : hosts
+    }
+    if (tries <= 0) return hosts
+    await $.clock.sleep(CHECK_EVERY_MS)
+  }
+}
+
 const choose = async ($: EngineInterface, block: Block, choice: Choice) => {
-  if (choice.isDeny && block.approval === undefined) {
+  if (block.status === 'failed' || (choice.isDeny && block.approval === undefined)) {
     await update($, blocks, list => list.filter(b => b.id !== block.id))
     return
   }
@@ -194,6 +272,37 @@ const choose = async ($: EngineInterface, block: Block, choice: Choice) => {
     : { host: block.host, approval: block.approval ?? null, option: block.approval ? choice.id : null }
   if (!(await file($, block, request))) return
   await update($, blocks, list => list.map(b => (b.id === block.id ? { ...b, status: 'sent' } : b)))
+}
+
+/** Answers sand's question: the request names it, so that a late press cannot answer the next one. */
+const reply = async ($: EngineInterface, asked: Question, said: 'yes' | 'no') => {
+  try {
+    await $.fs.write(`${await requestsDir($)}/${crypto.randomUUID()}.json`, JSON.stringify({ kind: 'answer', question: asked.id, said }))
+  } catch (err) {
+    $.ui.toast(`Could not answer sand: ${String(err)}`)
+    return
+  }
+  await update($, question, q => (q?.id === asked.id ? { ...q, status: 'sent' } : q))
+}
+
+/** Shows the question sand asks in this UI, and takes it down once sand has its answer. */
+const pollQuestion = async ($: EngineInterface, dir: string) => {
+  const put = await readJson<Partial<Question>>($, `${dir}/question.json`)
+  const valid =
+    put !== undefined &&
+    [put.id, put.question, put.yes, put.no].every(v => typeof v === 'string' && v !== '')
+      ? (put as Question)
+      : undefined
+  const shown = await read($, question)
+  if (valid === undefined) {
+    if (shown !== null) await update($, question, () => null)
+    return
+  }
+  if (shown?.id === valid.id) return
+  await update($, question, () => ({ id: valid.id, question: valid.question, yes: valid.yes, no: valid.no, status: 'open' }))
+  const title = valid.question.split('\n')[0] ?? ''
+  $.ui.toast(`sand asks: ${title}. Answer it above the prompt`, { timeoutMs: 8000 })
+  await $.ui.notify(`sand asks: ${title}. Answer in Claude Code.`).catch(() => undefined)
 }
 
 /** Runs a Tern tool through sand's MCP server, which waits for sand's answer. */
@@ -214,6 +323,7 @@ const ternTool = async ($: EngineInterface, name: string, args: Record<string, u
 /** Picks up the approvals sand lists and the results it wrote back. */
 const poll = async ($: EngineInterface) => {
   const dir = await bridgeDir($)
+  await pollQuestion($, dir)
   const pending = await readJson<{ approvals?: Pending[] }>($, `${dir}/pending.json`)
   if (pending?.approvals) {
     const approvals = pending.approvals.filter(
@@ -248,7 +358,12 @@ const poll = async ($: EngineInterface) => {
     const result = await readJson<Result>($, `${dir}/results/${block.id}.json`)
     if (result === undefined) continue
     if (block.approval !== undefined) answered.add(block.approval)
-    await update($, blocks, list => list.filter(b => b.id !== block.id))
+    // A failure stays in its row, with what to run on the host, until dismissed: a toast is gone too soon.
+    await update($, blocks, list =>
+      result.ok
+        ? list.filter(b => b.id !== block.id)
+        : list.map(b => (b.id === block.id ? { ...b, status: 'failed', message: result.message || 'failed' } : b)),
+    )
     $.ui.toast(result.message || (result.ok ? `${block.host}: done` : `${block.host}: failed`), { timeoutMs: 6000 })
     if (result.ok && result.allowed) {
       const text = block.mount
@@ -327,15 +442,19 @@ export const register: Register = on => {
     const block = typeof e.block === 'string' || typeof e.block === 'number' ? String(e.block).trim() : ''
     if (!/^\d+$/.test(block)) return { deny: 'Give the pane id from tern_ls as `block`.' }
     const reason = typeof e.reason === 'string' ? e.reason.slice(0, 300) : undefined
-    return ternTool($, 'tern_capture', { block, scrollback: e.scrollback === true, reason })
+    const count = (v: unknown) => (typeof v === 'number' && Number.isInteger(v) && v >= 0 ? v : undefined)
+    const [lines, offset] = [count(e.lines), count(e.offset)]
+    return ternTool($, 'tern_capture', { block, scrollback: e.scrollback === true, lines, offset, reason })
   }).catch(() => ({ deny: 'sand could not be asked.' }))
 
   on('tool.call', { tool: RUN_TOOL }, ($, e) => {
     const command = typeof e.command === 'string' ? e.command.trim() : ''
     if (command === '') return { deny: 'Give the command to run as `command`.' }
     const cwd = typeof e.cwd === 'string' && e.cwd.trim() !== '' ? e.cwd.trim() : undefined
+    const word = (v: unknown) => (typeof v === 'string' || typeof v === 'number') && String(v).trim() !== '' ? String(v).trim() : undefined
+    const [layout, beside, corner] = [word(e.layout), word(e.beside), word(e.corner)]
     const reason = typeof e.reason === 'string' ? e.reason.slice(0, 300) : undefined
-    return ternTool($, 'tern_run', { command, cwd, reason })
+    return ternTool($, 'tern_run', { command, cwd, layout, beside, corner, reason })
   }).catch(() => ({ deny: 'sand could not be asked.' }))
 
   // The agent hears when to use the Tern tools, while sand can ask in Tern.
@@ -354,7 +473,12 @@ export const register: Register = on => {
       $.ui.toast("A request was blocked by your organization's policy; ask your IT team if you need access")
     }
     const blocked = [...hostsIn(text, NEEDS_APPROVAL), ...hostsIn(text, DEFAULT_DENY)]
-    const added = await report($, blocked, hostsIn(text, LOCAL_RULE))
+    const ruled = hostsIn(text, LOCAL_RULE)
+    const known = new Set((await read($, blocks)).map(b => b.host))
+    const named = [...new Set([...blocked, ...ruled])].filter(host => !known.has(host))
+    if (named.length === 0) return ran
+    const real = new Set(await reallyBlocked($, named))
+    const added = await report($, blocked.filter(host => real.has(host)), ruled.filter(host => real.has(host)))
     if (added.length === 0) return ran
 
     const note =
@@ -365,16 +489,34 @@ export const register: Register = on => {
 
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
     const list = await read($, blocks)
-    if (e.props.hasSurvey || list.length === 0) return next(e)
+    const asked = await read($, question)
+    if (e.props.hasSurvey || (list.length === 0 && asked === null)) return next(e)
 
     const { Box, Button, Text } = $.ui.resolve(e)
+    const [title, ...rest] = asked?.question.split('\n') ?? []
+    const body = rest.map(line => line.trim()).filter(Boolean).join(' ')
     return (
       <Box flexDirection="column">
+        {asked !== null && (
+          <Box flexWrap="wrap" columnGap={1}>
+            <Text color="cyan">⬆</Text>
+            <Text bold>{title}</Text>
+            {asked.status === 'sent' ? <Text dimColor>answered…</Text> : body !== '' && <Text dimColor>{body}</Text>}
+            {asked.status === 'open' && (
+              <Button label={asked.yes} variant="primary" onPress={() => void reply($, asked, 'yes')} />
+            )}
+            {asked.status === 'open' && (
+              <Button label={asked.no} variant="secondary" onPress={() => void reply($, asked, 'no')} />
+            )}
+          </Box>
+        )}
         {list.slice(0, SHOWN).map(block => (
           <Box key={block.id} flexWrap="wrap" columnGap={1}>
             <Text color={block.mount ? 'yellow' : 'red'}>{block.mount ? '📁' : '⛔'}</Text>
             <Text bold>{block.host}</Text>
-            {block.status === 'sent' ? (
+            {block.status === 'failed' ? (
+              <Text color="yellow">{block.message}</Text>
+            ) : block.status === 'sent' ? (
               <Text dimColor>waiting for your answer in sand's dialog…</Text>
             ) : (
               <Text dimColor>
@@ -396,6 +538,9 @@ export const register: Register = on => {
                   onPress={() => void choose($, block, choice)}
                 />
               ))}
+            {block.status === 'failed' && (
+              <Button label="Dismiss" variant="secondary" onPress={() => void choose($, block, DISMISS)} />
+            )}
           </Box>
         ))}
         {list.length > SHOWN && <Text dimColor>{list.length - SHOWN} more waiting</Text>}

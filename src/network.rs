@@ -13,10 +13,17 @@
 //!
 //! ```text
 //! ~/.sand-requests/<id>.json      the mod: {"host": ..., "approval": ..., "option": ...},
-//!                                 or {"kind": "mount", "path": ..., "mode": ..., "reason": ...}
+//!                                 or {"kind": "mount", "path": ..., "mode": ..., "reason": ...},
+//!                                 or {"kind": "blocked", "hosts": [...]}: which of these sbx blocked
 //! ~/.sand-policy/pending.json     sand: the sbx approvals waiting for this sandbox
-//! ~/.sand-policy/results/<id>.json  sand: {"ok": ..., "allowed": ..., "message": ...}
+//! ~/.sand-policy/results/<id>.json  sand: {"ok": ..., "allowed": ..., "message": ..., "text": ...}
+//! ~/.sand-policy/question.json    sand: {"id": ..., "question": ..., "yes": ..., "no": ...},
+//!                                 answered by the mod with {"kind": "answer", "question": id, "said": "yes"|"no"}
 //! ```
+//!
+//! `question.json` is for questions that are not about access (the nightly
+//! update), asked in the agent's UI when no Tern card can: the sandbox can
+//! forge that answer, so nothing it decides may widen what the agent reaches.
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
@@ -118,6 +125,16 @@ const RESULT_TTL: Duration = Duration::from_secs(600);
 const DECLINE_COOLDOWN: Duration = Duration::from_secs(10);
 /// Requests answered per round, so that a flood cannot keep the loop from stopping.
 const PER_ROUND: usize = 10;
+/// How long ago sbx may have logged a block that a tool's output reports.
+const BLOCKED_WITHIN: Duration = Duration::from_secs(30 * 60);
+/// How long the policy log may lag the 403 the proxy answered, before a host
+/// a tool's output names is taken as never blocked.
+#[cfg(not(test))]
+const LOG_LAG: Duration = Duration::from_secs(1);
+#[cfg(test)]
+const LOG_LAG: Duration = Duration::ZERO;
+/// Hosts one check looks up; a tool's output may name any number.
+const MAX_CHECKED: usize = 20;
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Choice {
@@ -133,7 +150,7 @@ pub struct Approval {
     pub options: Vec<Choice>,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Default, Deserialize, Serialize)]
 struct Request {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     kind: Option<String>,
@@ -157,9 +174,32 @@ struct Request {
     block: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     scrollback: Option<bool>,
+    /// For a Tern capture: how many of the pane's last lines to return, and how
+    /// many lines before the last they end, to page back through a long log.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    lines: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    offset: Option<u64>,
     /// For a command to run in a Tern pane on the host (`path` is its directory).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     command: Option<String>,
+    /// For a command: where its pane opens, "down" (a split, the default),
+    /// "right" (a split) or "float" (picture in picture); beside which pane (sand's
+    /// own, or one an earlier command opened); and a float's corner (tl, tr, bl, br).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    layout: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    beside: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    corner: Option<String>,
+    /// For an answer to sand's question in the agent's UI: its id, and "yes" or "no".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    question: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    said: Option<String>,
+    /// For a check: the hosts a tool's output says the policy blocked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    hosts: Option<Vec<String>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -412,6 +452,81 @@ fn native_dialog(question: &str) -> Answer {
     }
 }
 
+/// Where sand puts the question it asks in the agent's UI, in the policy directory.
+const QUESTION_FILE: &str = "question.json";
+
+/// A yes-or-no question asked in the agent's own UI, in the mod's row above
+/// the prompt, when sand runs in a terminal other than Tern. The sandbox can
+/// write that answer itself, so only questions whose answer gives the agent
+/// nothing come here (whether to update to a newer image), never access.
+#[derive(Clone)]
+pub struct Inline(Arc<InlineState>);
+
+struct InlineState {
+    file: PathBuf,
+    /// The question asked now and, once given, its answer.
+    asked: Mutex<(Option<String>, Option<bool>)>,
+    closed: AtomicBool,
+}
+
+impl Inline {
+    /// Asks in the sandbox whose policy directory is `policy_dir`.
+    pub fn new(policy_dir: PathBuf) -> Self {
+        let _ = fs::create_dir_all(&policy_dir);
+        let file = policy_dir.join(QUESTION_FILE);
+        // One left by a session that ended while it asked.
+        let _ = fs::remove_file(&file);
+        Self(Arc::new(InlineState { file, asked: Mutex::new((None, None)), closed: AtomicBool::new(false) }))
+    }
+
+    /// Asks `question` with buttons that say `yes` and `no` and waits for the
+    /// answer: `Some(true)` for yes, `None` when the session ended first or
+    /// the question could not be put.
+    pub fn ask(&self, question: &str, yes: &str, no: &str) -> Option<bool> {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        if self.0.closed.load(Ordering::Relaxed) {
+            return None;
+        }
+        let stamp = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_millis());
+        let id = format!("q{stamp}-{}", NEXT.fetch_add(1, Ordering::Relaxed));
+        *self.lock() = (Some(id.clone()), None);
+        let put = write_json(&self.0.file, &json!({ "id": id, "question": question, "yes": yes, "no": no }));
+        let said = put.ok().and_then(|()| {
+            loop {
+                if self.0.closed.load(Ordering::Relaxed) {
+                    break None;
+                }
+                if let Some(said) = self.lock().1 {
+                    break Some(said);
+                }
+                thread::sleep(Duration::from_millis(250));
+            }
+        });
+        *self.lock() = (None, None);
+        let _ = fs::remove_file(&self.0.file);
+        said
+    }
+
+    /// Takes the mod's answer to question `id`; false when that is not the one asked now.
+    fn answer(&self, id: &str, said: bool) -> bool {
+        let mut asked = self.lock();
+        if asked.0.as_deref() != Some(id) || asked.1.is_some() {
+            return false;
+        }
+        asked.1 = Some(said);
+        true
+    }
+
+    /// Stops asking: the session ended.
+    pub fn close(&self) {
+        self.0.closed.store(true, Ordering::Relaxed);
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, (Option<String>, Option<bool>)> {
+        self.0.asked.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
 /// What a session's bridge did, for the summary when the session ends.
 #[derive(Default)]
 pub struct Summary {
@@ -424,6 +539,9 @@ type Mounter = Box<dyn Fn(&Mount) -> anyhow::Result<bool> + Send>;
 
 /// Whether sbx logged a host blocked for the sandbox.
 type Seen = Box<dyn Fn(&str) -> anyhow::Result<bool> + Send>;
+
+/// Of the hosts given, those sbx logged blocked for the sandbox lately.
+type Lately = Box<dyn Fn(&[String]) -> anyhow::Result<Vec<String>> + Send>;
 
 /// Asks the person on the host whether to allow something.
 pub type Confirm = Box<dyn Fn(&str) -> Answer + Send>;
@@ -438,6 +556,8 @@ pub enum Asked {
     Host(String),
     /// A host directory the agent asked to mount, as it wrote it.
     Mount(String),
+    /// The hosts a tool's output named, and of those the ones sbx really blocked.
+    Blocked { asked: Vec<String>, blocked: Vec<String> },
 }
 
 /// Told how an answer given in the session's own UI, or a mount the agent
@@ -453,6 +573,9 @@ pub enum Answered {
     Allow(String),
     /// A host directory to mount (`DIR`, `DIR:ro` or `DIR:rw`), asked for by the person.
     Mount(String),
+    /// Hosts a tool's output says the policy blocked, to check with sbx before
+    /// they are offered: answered with `Asked::Blocked`.
+    Check(Vec<String>),
 }
 
 /// How a session that draws its own UI takes part: it asks the questions in
@@ -470,15 +593,21 @@ pub struct Hooks {
 pub struct Bridge {
     stop: Arc<AtomicBool>,
     summary: Arc<Mutex<Summary>>,
+    inline: Option<Inline>,
 }
 
 impl Bridge {
-    pub fn start(sbx: Sbx, dirs: Dirs, sandbox: String) -> Self {
-        Self::start_with(sbx, dirs, sandbox, None)
+    /// Answers the mod's requests, and its answers to `inline`'s questions when given.
+    pub fn start(sbx: Sbx, dirs: Dirs, sandbox: String, inline: Option<Inline>) -> Self {
+        Self::start_full(sbx, dirs, sandbox, None, inline)
     }
 
     /// Like `start`, asking and showing through `hooks` when given.
     pub fn start_with(sbx: Sbx, dirs: Dirs, sandbox: String, hooks: Option<Hooks>) -> Self {
+        Self::start_full(sbx, dirs, sandbox, hooks, None)
+    }
+
+    fn start_full(sbx: Sbx, dirs: Dirs, sandbox: String, hooks: Option<Hooks>, inline: Option<Inline>) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let summary = Arc::new(Mutex::new(Summary::default()));
         let mounter: Mounter = {
@@ -489,9 +618,14 @@ impl Bridge {
             let (sbx, sandbox) = (sbx.clone(), sandbox.clone());
             Box::new(move |host| crate::policy::was_blocked(&sbx, &sandbox, host))
         };
+        let lately: Lately = {
+            let (sbx, sandbox) = (sbx.clone(), sandbox.clone());
+            Box::new(move |hosts| crate::policy::blocked_lately(&sbx, &sandbox, hosts, BLOCKED_WITHIN))
+        };
         let mut worker = Worker {
             sbx,
             seen,
+            lately,
             dir: dirs.policy_dir(&sandbox),
             inbox: dirs.requests_dir(&sandbox),
             log: dirs.sandbox_dir(&sandbox).join("network-prompts.log"),
@@ -509,6 +643,10 @@ impl Bridge {
             tern: panes::host_tern(),
             own_pane: panes::own_pane(),
             readable: HashSet::new(),
+            started: HashSet::new(),
+            floats: HashMap::new(),
+            runs: 0,
+            inline: inline.clone(),
         };
         if let Some(hooks) = hooks {
             worker.confirm = hooks.confirm;
@@ -525,12 +663,15 @@ impl Bridge {
                 thread::sleep(POLL);
             }
         });
-        Self { stop, summary }
+        Self { stop, summary, inline }
     }
 
     /// Stops answering and says what was allowed.
     pub fn finish(self) -> Summary {
         self.stop.store(true, Ordering::Relaxed);
+        if let Some(inline) = &self.inline {
+            inline.close();
+        }
         std::mem::take(&mut *self.summary.lock().unwrap_or_else(PoisonError::into_inner))
     }
 }
@@ -540,6 +681,8 @@ struct Worker {
     /// Hosts come from text the agent controls (the mod's request, a tool's
     /// output); only one sbx really blocked is offered.
     seen: Seen,
+    /// The same, for hosts a tool's output names before they are shown at all.
+    lately: Lately,
     dirs: Dirs,
     sandbox: String,
     /// What sand writes back; read-only in the sandbox.
@@ -563,6 +706,26 @@ struct Worker {
     own_pane: Option<String>,
     /// Panes the person let the agent read this session: (id, with scrollback).
     readable: HashSet<(u64, bool)>,
+    /// Panes the agent's commands opened, which later ones may be placed beside.
+    started: HashSet<u64>,
+    /// Of those, the panes that float, which a later floating command may reuse
+    /// once theirs has ended; and how many commands sand ran, to name their files.
+    floats: HashMap<u64, Float>,
+    runs: u64,
+    /// The question asked in the agent's UI, which the mod answers.
+    inline: Option<Inline>,
+}
+
+/// A floating pane an agent's command opened.
+struct Float {
+    /// The pane it floats over.
+    over: String,
+    /// The file its script writes once the command has ended, in sand's own
+    /// directory for the sandbox, which the sandbox cannot reach: an agent
+    /// cannot make a busy pane look idle.
+    done: PathBuf,
+    /// When its last command ran, among sand's: the latest idle one is reused.
+    run: u64,
 }
 
 impl Worker {
@@ -589,46 +752,28 @@ impl Worker {
                         host: host.clone(),
                         approval: Some(id),
                         option: Some(option),
-                        path: None,
-                        mode: None,
-                        reason: None,
-                        block: None,
-                        scrollback: None,
-                        command: None,
+                        ..Request::default()
                     };
                     (Asked::Host(host), outcome, request)
                 }
                 Answered::Allow(host) => {
                     let outcome = self.answer_allow(&host, true);
-                    let request = Request {
-                        kind: None,
-                        host: host.clone(),
-                        approval: None,
-                        option: None,
-                        path: None,
-                        mode: None,
-                        reason: None,
-                        block: None,
-                        scrollback: None,
-                        command: None,
-                    };
+                    let request = Request { host: host.clone(), ..Request::default() };
                     (Asked::Host(host), outcome, request)
                 }
                 Answered::Mount(path) => {
                     let outcome = self.answer_mount(&path, None, None, true);
-                    let request = Request {
-                        kind: Some("mount".into()),
-                        host: String::new(),
-                        approval: None,
-                        option: None,
-                        path: Some(path.clone()),
-                        mode: None,
-                        reason: None,
-                        block: None,
-                        scrollback: None,
-                        command: None,
-                    };
+                    let request =
+                        Request { kind: Some("mount".into()), path: Some(path.clone()), ..Request::default() };
                     (Asked::Mount(path), outcome, request)
+                }
+                // Only a look at the log: nothing to record.
+                Answered::Check(hosts) => {
+                    let blocked = self.check_blocked(&hosts);
+                    if let Some(told) = &self.told {
+                        told(&Asked::Blocked { asked: hosts, blocked }, &Outcome::done("checked".into()));
+                    }
+                    continue;
                 }
             };
             self.record(&request, &outcome);
@@ -699,7 +844,10 @@ impl Worker {
         };
         let _ = fs::remove_file(path);
         let outcome = self.answer(&request);
-        self.record(&request, &outcome);
+        // A check asks nothing of the person and changes nothing.
+        if request.kind.as_deref() != Some("blocked") {
+            self.record(&request, &outcome);
+        }
         // No mod reads the result back in a session sand draws: it tells the agent.
         if let Some(told) = self.told.as_ref().filter(|_| request.kind.as_deref() == Some("mount")) {
             told(&Asked::Mount(request.path.clone().unwrap_or_default()), &outcome);
@@ -714,13 +862,29 @@ impl Worker {
                 return self.answer_mount(path, request.mode.as_deref(), request.reason.as_deref(), false);
             }
             Some("tern_ls") => return self.answer_tern_ls(),
+            Some("answer") => {
+                let said = match request.said.as_deref() {
+                    Some("yes") => true,
+                    Some("no") => false,
+                    _ => return Outcome::failed("an answer says yes or no".into()),
+                };
+                let id = request.question.as_deref().unwrap_or_default();
+                return match &self.inline {
+                    Some(inline) if inline.answer(id, said) => Outcome::done("answered".into()),
+                    _ => Outcome::failed("sand no longer asks that question".into()),
+                };
+            }
             Some("tern_capture") => {
                 let block = request.block.as_deref().unwrap_or_default();
-                return self.answer_tern_capture(block, request.scrollback.unwrap_or(false), request.reason.as_deref());
+                return self.answer_tern_capture(block, request);
             }
             Some("tern_run") => {
-                let command = request.command.as_deref().unwrap_or_default();
-                return self.answer_tern_run(command, request.path.as_deref(), request.reason.as_deref());
+                return self.answer_tern_run(request);
+            }
+            Some("blocked") => {
+                let confirmed = self.check_blocked(request.hosts.as_deref().unwrap_or_default());
+                let text = serde_json::to_string(&confirmed).unwrap_or_else(|_| "[]".into());
+                return Outcome::read(format!("{} of the hosts were blocked", confirmed.len()), text);
             }
             _ => {}
         }
@@ -798,7 +962,9 @@ impl Worker {
             }
             Answer::Unavailable(why) => {
                 return Outcome::failed(format!(
-                    "sand could not ask on the host ({why}); mount it there with `sand mount {shown}`"
+                    "sand could not ask on the host ({why}); to mount it, run on the host: `sand mount --name {} {}`",
+                    crate::sbx::shell_quote(&self.sandbox),
+                    crate::sbx::shell_quote(&format!("{shown}:{mode}"))
                 ));
             }
         }
@@ -821,25 +987,69 @@ impl Worker {
     fn answer_tern_ls(&mut self) -> Outcome {
         let Some(tern) = &self.tern else { return not_in_tern() };
         match tern(&["ls", "--json"]) {
-            Ok(json) => match panes::parse_ls(&json) {
-                Some(found) => {
-                    Outcome::read(format!("{} panes", found.len()), panes::listing(&found, self.own_pane.as_deref()))
-                }
+            Ok(json) => match panes::parse_window(&json) {
+                Some(found) => Outcome::read(
+                    format!("{} panes", found.panes.len()),
+                    panes::listing(&found, self.own_pane.as_deref(), &self.started),
+                ),
                 None => Outcome::failed("sand could not read what `tern ls` listed".into()),
             },
             Err(err) => Outcome::failed(format!("tern ls failed: {err}")),
         }
     }
 
-    /// Runs `command` on the host, outside the sandbox, in a new Tern pane
-    /// beside sand's, once the person allowed it: every command is asked about,
-    /// and the agent may then read the pane it runs in.
-    fn answer_tern_run(&mut self, command: &str, dir: Option<&str>, reason: Option<&str>) -> Outcome {
+    /// Runs a command on the host, outside the sandbox, in a new Tern pane split
+    /// beside sand's or floating over it (or beside a pane an earlier command
+    /// opened, so the agent can build a layout), once the person allowed it: every
+    /// command is asked about, and the agent may then read the pane it runs in.
+    /// The user's login shell always follows the command in its pane, so they can
+    /// look into what it did and go on there.
+    fn answer_tern_run(&mut self, request: &Request) -> Outcome {
         let (Some(_), Some(own)) = (&self.tern, self.own_pane.clone()) else { return not_in_tern() };
-        let command = command.trim();
+        let command = request.command.as_deref().unwrap_or_default().trim();
+        let (dir, reason) = (request.path.as_deref(), request.reason.as_deref());
         if let Err(why) = runnable(command) {
             return Outcome::failed(format!("sand does not run that command: {why}"));
         }
+        let given = |v: &Option<String>| v.as_deref().map(str::trim).filter(|v| !v.is_empty()).map(str::to_string);
+        // A split unless the agent asks for a float: the pane stays beside the conversation.
+        let direction = match given(&request.layout).as_deref() {
+            None | Some("down") => Some("down".to_string()),
+            Some("float") => None,
+            Some("right") => Some("right".to_string()),
+            Some(other) => {
+                return Outcome::failed(format!("'{}' is not a pane layout (float, right or down)", one_line(other)));
+            }
+        };
+        let corner = match (given(&request.corner), &direction) {
+            (None, _) => None,
+            (Some(_), Some(_)) => return Outcome::failed("only a floating pane has a corner".into()),
+            (Some(c), None) if ["tl", "tr", "bl", "br"].contains(&c.as_str()) => Some(c),
+            (Some(c), None) => {
+                return Outcome::failed(format!("'{}' is not a corner (tl, tr, bl or br)", one_line(&c)));
+            }
+        };
+        // Only sand's pane or one the agent's own commands opened: the user's other panes are left alone.
+        let target = match given(&request.beside) {
+            None => own.clone(),
+            Some(b) if b == own => own.clone(),
+            Some(b) => match b.parse::<u64>() {
+                Ok(id) if self.started.contains(&id) => b,
+                _ => {
+                    return Outcome::failed(format!(
+                        "'{}' is not a pane sand can place a command beside: give sand's own, the default, \
+                         or one an earlier tern_run opened",
+                        one_line(&b)
+                    ));
+                }
+            },
+        };
+        let whose = if target == own { "sand's".to_string() } else { format!("pane {target}") };
+        let placed = match &direction {
+            None => format!("floating over {whose}"),
+            Some(d) if d == "right" => format!("split to the right of {whose}"),
+            Some(_) => format!("split below {whose}"),
+        };
         // Relative directories are taken from the primary workspace, as mounts are.
         let state = crate::state::load(&self.dirs, &self.sandbox).ok().flatten();
         let workspace = state.as_ref().and_then(|s| s.mounts.primary.as_ref()).map(|m| m.path.clone());
@@ -863,9 +1073,18 @@ impl Worker {
         if self.declined.get(&key).is_some_and(|at| at.elapsed() < DECLINE_COOLDOWN) {
             return Outcome::done(format!("running `{command}`: declined on the host a moment ago"));
         }
+        // A float an earlier command opened over the same pane, once that command
+        // has ended, takes this one rather than a new float piling up over it.
+        let reuse = if direction.is_none() { self.idle_float(&target, corner.as_deref()) } else { None };
+        let place = match reuse {
+            None => format!("in a new pane {placed}, then leaves your login shell open there"),
+            Some(id) => {
+                format!("in pane {id}, floating over {whose}, where an earlier command of the agent's has ended")
+            }
+        };
         let mut question = format!(
             "Sandbox '{}' asks to run a command on this computer, outside the sandbox:\n\n$ {command}\n\n\
-             in {shown}, in a new pane floating over sand's; the agent can read its output.",
+             in {shown}, {place}; the agent can read its output.",
             self.sandbox
         );
         if let Some(reason) = reason.map(one_line).filter(|r| !r.is_empty()) {
@@ -885,8 +1104,32 @@ impl Worker {
         let Some(tern) = &self.tern else { return not_in_tern() };
         // The user's login shell, so that what they run in their own panes (docker, podman, …) is found.
         let shell = std::env::var("SHELL").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "/bin/sh".into());
-        let split =
-            tern(&["split", &own, "right", "--json", "--keep-open", "--cwd", &shown, "--", &shell, "-lc", command]);
+        let q = |p: &Path| crate::sbx::shell_quote(&p.display().to_string());
+        // Where a float's script says that its command has ended.
+        let runs = self.dirs.sandbox_dir(&self.sandbox).join("runs");
+        self.runs += 1;
+        let done = runs.join(format!("{}-{}.done", std::process::id(), self.runs));
+        let marked = fs::create_dir_all(&runs).is_ok();
+        if let Some(id) = reuse {
+            return self.run_in_float(id, command, &shown, &done, &own, &whose);
+        }
+        let side = direction.as_deref().unwrap_or("right");
+        // A login shell after the command, always, on a line of its own so that
+        // nothing in the command (a comment, a `;`) can keep it from starting: a
+        // command that ends at once still leaves the user a shell to look into what
+        // it did. The pane closes when the user exits that shell.
+        // Ctrl+C reaches the whole foreground process group, this shell with the
+        // command: without a trap the shell dies with it, the login shell never
+        // starts and the pane closes. A handler (not an ignore, which the command
+        // would inherit) lets the command be interrupted as usual and the script go on.
+        // A float's says when the command has ended, so that a later one may reuse it.
+        let mark = match direction {
+            None if marked => format!(": > {}\n", q(&done)),
+            _ => String::new(),
+        };
+        let script = format!("trap true INT\n{command}\n{mark}exec {} -l", crate::sbx::shell_quote(&shell));
+        let args = ["split", &target, side, "--json", "--cwd", &shown, "--", &shell, "-lc", &script];
+        let split = tern(&args);
         let block = match split {
             Ok(json) => serde_json::from_str::<Value>(&json).ok().and_then(|v| v["block"].as_u64()),
             Err(err) => return Outcome::failed(format!("tern split failed: {err}")),
@@ -894,26 +1137,127 @@ impl Worker {
         let Some(block) = block else {
             return Outcome::failed("sand could not read which pane Tern opened".into());
         };
-        // Floating over sand's pane rather than taking half of it, with the keys
-        // left where they were. Tern opens new panes as splits; this floats it.
-        let id = block.to_string();
-        let _ = tern(&["pip", &id, "--over", &own]);
+        // Tern opens new panes as splits; floating takes none of the pane beside it.
+        // Either way the keys are left where they were.
+        if direction.is_none() {
+            let id = block.to_string();
+            let mut pip = vec!["pip", &id, "--over", &target];
+            if let Some(corner) = &corner {
+                pip.extend(["--corner", corner]);
+            }
+            let _ = tern(&pip);
+            if marked {
+                self.floats.insert(block, Float { over: target.clone(), done, run: self.runs });
+            }
+        }
         let _ = tern(&["focus", &own]);
         // The person let it run there: reading what it prints needs no second question.
         self.readable.insert((block, true));
+        self.started.insert(block);
+        let after = "When the command ends, the user's login shell stays open in the pane for them to go on there.";
+        // Its size, for the agent to plan the next pane by.
+        let size = tern(&["ls", "--json"])
+            .ok()
+            .and_then(|json| panes::parse_ls(&json))
+            .and_then(|found| found.into_iter().find(|p| p.id == block)?.size)
+            .map(|(cols, rows)| format!(" ({cols}×{rows})"))
+            .unwrap_or_default();
         Outcome::read(
             format!("started `{command}` in pane {block}"),
             format!(
-                "Started `{command}` in {shown}, in Tern pane {block} floating over sand's, on the user's computer. \
+                "Started `{command}` in {shown}, in Tern pane {block}{size} {placed}, on the user's computer. \
                  It keeps running there; read its output with tern_capture and block \"{block}\" \
-                 (scrollback true for all of it). The pane stays open after the command ends."
+                 (scrollback true for all of it). {after} \
+                 A later tern_run can place a pane beside it (beside \"{block}\"); tern_ls shows the layout."
+            ),
+        )
+    }
+
+    /// The latest float an agent's command opened over pane `over` (in `corner`,
+    /// when given) whose command has ended: only those, never a pane of the
+    /// user's. Forgets floats that closed.
+    fn idle_float(&mut self, over: &str, corner: Option<&str>) -> Option<u64> {
+        let tern = self.tern.as_ref()?;
+        let listed = tern(&["ls", "--json"]).ok().and_then(|json| panes::parse_ls(&json))?;
+        self.floats.retain(|id, float| {
+            let open = listed.iter().any(|p| p.id == *id);
+            if !open {
+                let _ = fs::remove_file(&float.done);
+                let _ = fs::remove_file(float.done.with_extension("sh"));
+            }
+            open
+        });
+        let owner = over.parse::<u64>().ok()?;
+        let floats_there = |id: u64| {
+            listed.iter().any(|p| {
+                p.id == id
+                    && !p.exited
+                    && p.pip.as_ref().is_some_and(|(o, c)| *o == owner && corner.is_none_or(|want| want == c))
+            })
+        };
+        self.floats
+            .iter()
+            .filter(|(id, float)| float.over == over && float.done.is_file() && floats_there(**id))
+            .max_by_key(|(_, float)| float.run)
+            .map(|(id, _)| *id)
+    }
+
+    /// Runs an allowed command in float `id`, whose earlier command has ended:
+    /// typed into the login shell waiting there, as a script in sand's own
+    /// directory that goes to `dir`, shows the command, runs it and marks `done`.
+    fn run_in_float(&mut self, id: u64, command: &str, dir: &str, done: &Path, own: &str, whose: &str) -> Outcome {
+        let Some(tern) = &self.tern else { return not_in_tern() };
+        let q = |s: &str| crate::sbx::shell_quote(s);
+        let shell = std::env::var("SHELL").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "/bin/sh".into());
+        let script = done.with_extension("sh");
+        let body = format!(
+            "trap true INT\ncd {} || exit 1\nprintf '%s\\n' {}\n{command}\n: > {}\n",
+            q(dir),
+            q(&format!("$ {command}")),
+            q(&done.display().to_string())
+        );
+        if let Err(err) = fs::write(&script, body) {
+            return Outcome::failed(format!("sand could not write the command's script: {err}"));
+        }
+        // Busy from now on, until this command ends.
+        let float = self.floats.get_mut(&id).expect("an idle float is one sand keeps");
+        let _ = fs::remove_file(&float.done);
+        let _ = fs::remove_file(float.done.with_extension("sh"));
+        float.done = done.to_path_buf();
+        float.run = self.runs;
+        let line = format!("{} {}", q(&shell), q(&script.display().to_string()));
+        if let Err(err) = tern(&["run", &id.to_string(), &line]) {
+            return Outcome::failed(format!("tern run failed: {err}"));
+        }
+        let _ = tern(&["focus", own]);
+        Outcome::read(
+            format!("started `{command}` in pane {id}"),
+            format!(
+                "Started `{command}` in {dir}, in Tern pane {id} floating over {whose}, on the user's computer: \
+                 the float an earlier tern_run opened, reused as its command had ended. \
+                 It keeps running there; read its output with tern_capture and block \"{id}\" \
+                 (scrollback true for all of it; the earlier command's output is above). \
+                 When the command ends, the user's login shell is back at its prompt in the pane."
             ),
         )
     }
 
     /// The text pane `block` shows, once the person allowed this agent to
     /// read it; asked once per pane for the session.
-    fn answer_tern_capture(&mut self, block: &str, scrollback: bool, reason: Option<&str>) -> Outcome {
+    /// Only the lines the agent asks for come back (`lines`, `offset`), so that a
+    /// long log does not fill its context.
+    fn answer_tern_capture(&mut self, block: &str, request: &Request) -> Outcome {
+        let (scrollback, reason) = (request.scrollback.unwrap_or(false), request.reason.as_deref());
+        if request.lines == Some(0) {
+            return Outcome::failed("lines is how many lines to read: 1 or more".into());
+        }
+        // The scrollback's end by default; the visible screen is short enough whole.
+        let lines = match (request.lines, scrollback) {
+            (Some(n), _) => Some(usize::try_from(n).unwrap_or(usize::MAX)),
+            (None, true) => Some(panes::DEFAULT_CAPTURE_LINES),
+            (None, false) => None,
+        };
+        let offset = request.offset.map_or(0, |n| usize::try_from(n).unwrap_or(usize::MAX));
         let Some(tern) = &self.tern else { return not_in_tern() };
         // An id alone: a title or program name could name another pane than the dialog showed.
         let Some(id) = block.trim().parse::<u64>().ok() else {
@@ -966,9 +1310,14 @@ impl Worker {
         }
         match tern(&args) {
             Ok(text) => {
-                let (shown, cut) = panes::tail(&text, panes::MAX_CAPTURE);
+                let (picked, which) = panes::window(&text, lines, offset);
+                let (shown, cut) = panes::tail(&picked, panes::MAX_CAPTURE);
                 let note = if cut { format!(" (its last {} KiB)", panes::MAX_CAPTURE / 1024) } else { String::new() };
-                Outcome::read(format!("read pane {label}{note}"), shown.to_string())
+                let text = match which {
+                    Some(which) => format!("{which}\n{shown}"),
+                    None => shown.to_string(),
+                };
+                Outcome::read(format!("read pane {label}{note}"), text)
             }
             Err(err) => Outcome::failed(format!("tern capture failed: {err}")),
         }
@@ -998,7 +1347,7 @@ impl Worker {
             match (self.confirm)(&question) {
                 Answer::Allow => {}
                 Answer::Deny => return Outcome::done(format!("{host}: declined on the host")),
-                Answer::Unavailable(why) => return unavailable(&why, host),
+                Answer::Unavailable(why) => return unavailable(&why, &self.sandbox, host),
             }
         }
         let respond = args!["policy", "approval", "respond", &approval.id, "--option", &choice.id];
@@ -1016,6 +1365,30 @@ impl Worker {
             }
             Err(err) => Outcome::failed(format!("{host}: sbx refused: {err}")),
         }
+    }
+
+    /// Of `hosts`, which a tool's output says the policy blocked, those sbx
+    /// logged blocked lately: text that only names a host (a file, a web page,
+    /// sand's own source) is no request to it. A host the log does not hold
+    /// yet is looked up once more, in case the log lags the proxy's answer.
+    /// When the log cannot be read every host is kept: allowing one checks again.
+    fn check_blocked(&self, hosts: &[String]) -> Vec<String> {
+        let mut asked: Vec<String> = Vec::new();
+        for host in hosts.iter().map(|h| h.trim().to_ascii_lowercase()) {
+            if valid_host(&host) && !asked.contains(&host) && asked.len() < MAX_CHECKED {
+                asked.push(host);
+            }
+        }
+        if asked.is_empty() {
+            return asked;
+        }
+        let Ok(mut confirmed) = (self.lately)(&asked) else { return asked };
+        let missing: Vec<String> = asked.iter().filter(|h| !confirmed.contains(h)).cloned().collect();
+        if !missing.is_empty() {
+            thread::sleep(LOG_LAG);
+            confirmed.extend((self.lately)(&missing).unwrap_or_default());
+        }
+        asked.into_iter().filter(|h| confirmed.contains(h)).collect()
     }
 
     /// Allows `host` for this sandbox; `confirmed` when the person chose it in
@@ -1061,7 +1434,7 @@ impl Worker {
                 self.declined.insert(host.to_string(), Instant::now());
                 return Outcome::done(format!("{host}: declined on the host"));
             }
-            Answer::Unavailable(why) => return unavailable(&why, host),
+            Answer::Unavailable(why) => return unavailable(&why, &self.sandbox, host),
         }
         if let Some(id) = &deny {
             let remove = args!["policy", "rm", "network", "--sandbox", &self.sandbox, "--id", id, "--force"];
@@ -1177,9 +1550,11 @@ fn not_in_tern() -> Outcome {
     Outcome::failed("sand does not run in a Tern pane on the host, so it cannot reach Tern's panes".into())
 }
 
-fn unavailable(why: &str, host: &str) -> Outcome {
+fn unavailable(why: &str, sandbox: &str, host: &str) -> Outcome {
     Outcome::failed(format!(
-        "sand could not ask on the host ({why}); allow {host} there with `sand allow` or `sbx policy`"
+        "sand could not ask on the host ({why}); to allow {host}, run on the host: `sand allow --name {} --host {}`",
+        crate::sbx::shell_quote(sandbox),
+        crate::sbx::shell_quote(host)
     ))
 }
 
@@ -1286,6 +1661,12 @@ mod tests {
         let worker = Worker {
             sbx: Sbx::with_bin("/nonexistent/sbx"),
             seen: Box::new(|host| Ok(host != "never.example")),
+            lately: Box::new(|hosts| {
+                if hosts.iter().any(|h| h == "unreadable.example") {
+                    anyhow::bail!("no log");
+                }
+                Ok(hosts.iter().filter(|h| !h.starts_with("never.")).cloned().collect())
+            }),
             dirs,
             mounter: Box::new(|mount| Ok(!mount.path.ends_with("already"))),
             sandbox: "claude-proj".into(),
@@ -1306,6 +1687,10 @@ mod tests {
             tern: None,
             own_pane: None,
             readable: HashSet::new(),
+            started: HashSet::new(),
+            floats: HashMap::new(),
+            runs: 0,
+            inline: None,
         };
         worker.reset();
         (worker, asked)
@@ -1411,10 +1796,12 @@ mod tests {
             match args {
                 ["ls", "--json"] => Ok(r#"{"sessions":[{"id":1,"name":"eko-logs","tabs":[{"number":1,"blocks":[
                     {"id":11,"title":"Claude Code","program":"/bin/zsh"},
-                    {"id":42,"title":"eko2web/eko.log","command":"tail -F eko.log"}]}]}]}"#
+                    {"id":42,"title":"eko2web/eko.log","command":"tail -F eko.log"},
+                    {"id":78,"title":"logs","cols":140,"rows":40}]}]}]}"#
                     .into()),
                 ["capture", "42", ..] => Ok(text.into()),
-                ["split", "11", "right", ..] => Ok(r#"{"session": 1, "tab": 2, "block": 77}"#.into()),
+                ["split", "11", "right" | "down", ..] => Ok(r#"{"session": 1, "tab": 2, "block": 77}"#.into()),
+                ["split", "77", "down", ..] => Ok(r#"{"session": 1, "tab": 2, "block": 78}"#.into()),
                 ["pip", "77", "--over", "11"] | ["focus", "11"] => Ok(String::new()),
                 _ => Err(format!("unexpected tern {}", args.join(" "))),
             }
@@ -1426,6 +1813,77 @@ mod tests {
         fs::write(worker.inbox.join(format!("{id}.json")), request.to_string()).unwrap();
         worker.round(&AtomicBool::new(false));
         serde_json::from_str(&fs::read_to_string(worker.dir.join(format!("results/{id}.json"))).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn the_mod_answers_the_question_asked_in_the_agents_ui() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut worker, _) = worker(tmp.path(), Answer::Deny);
+        let inline = Inline::new(worker.dir.clone());
+        worker.inline = Some(inline.clone());
+        let question = worker.dir.join(QUESTION_FILE);
+
+        let asking = {
+            let inline = inline.clone();
+            thread::spawn(move || inline.ask("Restart sand on it now?", "Restart now", "Later"))
+        };
+        let start = Instant::now();
+        while !question.exists() {
+            assert!(start.elapsed() < Duration::from_secs(5), "the question was not put");
+            thread::sleep(Duration::from_millis(10));
+        }
+        let put: Value = serde_json::from_str(&fs::read_to_string(&question).unwrap()).unwrap();
+        assert_eq!(
+            (put["question"].as_str(), put["yes"].as_str(), put["no"].as_str()),
+            (Some("Restart sand on it now?"), Some("Restart now"), Some("Later"))
+        );
+        let id = put["id"].as_str().unwrap().to_string();
+
+        let stale = file(&mut worker, "a0", json!({"kind": "answer", "question": "q-old", "said": "yes"}));
+        assert_eq!(stale["ok"], false, "only the question asked now is answered");
+        let odd = file(&mut worker, "a1", json!({"kind": "answer", "question": id, "said": "maybe"}));
+        assert_eq!(odd["ok"], false);
+        let said = file(&mut worker, "a2", json!({"kind": "answer", "question": id, "said": "no"}));
+        assert_eq!(said["ok"], true);
+        assert_eq!(asking.join().unwrap(), Some(false));
+        assert!(!question.exists(), "an answered question is taken down");
+        let again = file(&mut worker, "a3", json!({"kind": "answer", "question": id, "said": "yes"}));
+        assert_eq!(again["ok"], false, "a question is answered once");
+    }
+
+    #[test]
+    fn a_question_in_the_agents_ui_ends_with_the_session() {
+        let tmp = tempfile::tempdir().unwrap();
+        let inline = Inline::new(tmp.path().join("policy"));
+        let asking = {
+            let inline = inline.clone();
+            thread::spawn(move || inline.ask("Download it?", "Download", "Skip this build"))
+        };
+        thread::sleep(Duration::from_millis(100));
+        inline.close();
+        assert_eq!(asking.join().unwrap(), None);
+        assert!(!tmp.path().join("policy").join(QUESTION_FILE).exists());
+        assert_eq!(inline.ask("Again?", "Yes", "No"), None, "nothing is asked once the session ended");
+    }
+
+    #[test]
+    fn without_a_dialog_the_answer_says_what_to_run_on_the_host() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut worker, _) =
+            worker(tmp.path(), Answer::Unavailable("there is no graphical session on the host".into()));
+        let allowed = file(&mut worker, "u1", json!({"host": "api.github.com", "approval": null, "option": null}));
+        assert_eq!(allowed["ok"], false);
+        let message = allowed["message"].as_str().unwrap();
+        assert!(message.contains("no graphical session"), "{message}");
+        assert!(message.contains("`sand allow --name claude-proj --host api.github.com`"), "{message}");
+
+        let dir = tmp.path().join("my notes");
+        fs::create_dir(&dir).unwrap();
+        worker.confirm = Box::new(|_| Answer::Unavailable("zenity: gone".into()));
+        let shown = dunce::canonicalize(&dir).unwrap().display().to_string();
+        let mounted = file(&mut worker, "u2", json!({"kind": "mount", "path": shown, "mode": "ro"}));
+        let message = mounted["message"].as_str().unwrap();
+        assert!(message.contains(&format!("`sand mount --name claude-proj '{shown}:ro'`")), "{message}");
     }
 
     #[test]
@@ -1466,6 +1924,8 @@ mod tests {
         assert_eq!(again["text"], "ERROR boom\n");
         assert_eq!(asked.lock().unwrap().len(), 1);
         assert!(calls.lock().unwrap().contains(&"capture 42".to_string()));
+        let none = file(&mut worker, "c3", json!({"kind": "tern_capture", "block": "42", "lines": 0}));
+        assert_eq!(none["ok"], false, "{none}");
 
         // What the pane showed stays out of the log on the host.
         let log = fs::read_to_string(tmp.path().join("log")).unwrap();
@@ -1509,7 +1969,7 @@ mod tests {
         let ran = file(
             &mut worker,
             "r1",
-            json!({"kind": "tern_run", "command": "docker compose logs -f", "path": "~/proj", "reason": "to see the error"}),
+            json!({"kind": "tern_run", "command": "docker compose logs -f", "path": "~/proj", "reason": "to see the error", "layout": "float"}),
         );
         assert_eq!(ran["ok"], true, "{ran}");
         let text = ran["text"].as_str().unwrap();
@@ -1521,11 +1981,8 @@ mod tests {
         assert!(question.contains("\n\n$ docker compose logs -f\n\n") && question.contains(&dir.display().to_string()));
         assert!(question.contains("\u{201c}to see the error\u{201d}"), "{question}");
         let split = calls.lock().unwrap().iter().find(|c| c.starts_with("split")).cloned().unwrap();
-        assert!(
-            split.starts_with(&format!("split 11 right --json --keep-open --cwd {} -- ", dir.display())),
-            "{split}"
-        );
-        assert!(split.ends_with(" -lc docker compose logs -f"), "{split}");
+        assert!(split.starts_with(&format!("split 11 right --json --cwd {} -- ", dir.display())), "{split}");
+        assert!(question.contains("floating over sand's, then leaves your login shell open there"), "{question}");
         let after: Vec<String> =
             calls.lock().unwrap().iter().skip_while(|c| !c.starts_with("split")).skip(1).cloned().collect();
         assert_eq!(after[..2], ["pip 77 --over 11", "focus 11"], "floated over sand's pane, keys back there");
@@ -1535,6 +1992,155 @@ mod tests {
         assert_eq!(read["ok"], false, "the fake lists no pane 77: {read}");
         assert_eq!(asked.lock().unwrap().len(), 1);
         assert!(worker.readable.contains(&(77, true)));
+    }
+
+    #[test]
+    fn a_floating_command_reuses_an_idle_float_the_agent_opened() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut worker, asked) = worker(tmp.path(), Answer::Allow);
+        fs::create_dir_all(tmp.path().join("home")).unwrap();
+        worker.own_pane = Some("11".into());
+        let calls = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen = calls.clone();
+        let splits = std::sync::atomic::AtomicU64::new(0);
+        // Pane 90 is the user's own float over sand's; 77 the one the agent's command opens.
+        worker.tern = Some(Box::new(move |args: &[&str]| {
+            seen.lock().unwrap().push(args.join(" "));
+            if args[0] == "split" {
+                splits.fetch_add(1, Ordering::Relaxed);
+            }
+            let opened = splits.load(Ordering::Relaxed);
+            match args {
+                ["ls", "--json"] => Ok(format!(
+                    r#"{{"sessions":[{{"id":1,"name":"s","tabs":[{{"number":1,"blocks":[
+                    {{"id":11,"title":"Claude Code","focused":true}},
+                    {{"id":90,"title":"mine","pip":{{"owner":11,"corner":"br"}}}}{}]}}]}}]}}"#,
+                    if opened > 0 { r#",{"id":77,"title":"logs","pip":{"owner":11,"corner":"tr"}}"# } else { "" }
+                )),
+                ["split", "11", "right", ..] => Ok(format!(r#"{{"block": {}}}"#, 76 + opened)),
+                ["pip", ..] | ["focus", "11"] | ["run", "77", _] => Ok(String::new()),
+                _ => Err(format!("unexpected tern {}", args.join(" "))),
+            }
+        }));
+        let float = json!({"kind": "tern_run", "command": "make test", "layout": "float"});
+        let said = asked.clone();
+        worker.confirm = Box::new(move |q| {
+            said.lock().unwrap().push(q.to_string());
+            Answer::Allow
+        });
+
+        // The first opens a float, whose script marks when the command has ended.
+        let first = file(&mut worker, "f1", float.clone());
+        assert_eq!(first["ok"], true, "{first}");
+        let done = worker.floats[&77].done.clone();
+        let split = calls.lock().unwrap().iter().find(|c| c.starts_with("split")).cloned().unwrap();
+        assert!(
+            split
+                .contains(&format!("\nmake test\n: > {}\nexec ", crate::sbx::shell_quote(&done.display().to_string()))),
+            "{split}"
+        );
+        let data = dunce::canonicalize(tmp.path()).unwrap().join("data");
+        assert!(done.starts_with(data), "in sand's own directory, out of the sandbox's reach");
+
+        // While it runs, another float opens beside it; the user's own float is never taken.
+        let busy = file(&mut worker, "f2", float.clone());
+        assert!(busy["text"].as_str().unwrap().contains("Tern pane 78"), "{busy}");
+        assert!(!calls.lock().unwrap().iter().any(|c| c.starts_with("run")));
+
+        // Once its command has ended, the next one runs there.
+        fs::write(&done, "").unwrap();
+        calls.lock().unwrap().clear();
+        let reused = file(&mut worker, "f3", json!({"kind": "tern_run", "command": "make lint", "layout": "float"}));
+        assert_eq!(reused["ok"], true, "{reused}");
+        assert!(reused["text"].as_str().unwrap().contains("Tern pane 77 floating over sand's"), "{reused}");
+        let q3 = asked.lock().unwrap()[2].clone();
+        assert!(q3.contains("in pane 77, floating over sand's, where an earlier command"), "{q3}");
+        let called = calls.lock().unwrap().clone();
+        assert!(!called.iter().any(|c| c.starts_with("split")), "{called:?}");
+        let run = called.iter().find(|c| c.starts_with("run 77 ")).unwrap();
+        let script = worker.floats[&77].done.with_extension("sh");
+        assert!(run.ends_with(&crate::sbx::shell_quote(&script.display().to_string())), "{run}");
+        let body = fs::read_to_string(&script).unwrap();
+        assert!(body.contains("\nmake lint\n: > ") && body.starts_with("trap true INT\ncd "), "{body}");
+        assert!(!done.exists(), "busy again until make lint ends");
+
+        // A split, or a float in another corner, opens a new pane.
+        fs::write(&worker.floats[&77].done, "").unwrap();
+        calls.lock().unwrap().clear();
+        let cornered =
+            file(&mut worker, "f4", json!({"kind": "tern_run", "command": "ls", "layout": "float", "corner": "bl"}));
+        assert_eq!(cornered["ok"], true, "{cornered}");
+        assert!(calls.lock().unwrap().iter().any(|c| c.starts_with("split")));
+    }
+
+    #[test]
+    fn a_command_can_run_split_beside_sands_pane_or_its_own() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut worker, asked) = worker(tmp.path(), Answer::Allow);
+        let (tern, calls) = fake_tern("");
+        worker.tern = Some(tern);
+        worker.own_pane = Some("11".into());
+        fs::create_dir_all(tmp.path().join("home")).unwrap();
+
+        let ran = file(&mut worker, "r1", json!({"kind": "tern_run", "command": "npm run dev", "layout": "right"}));
+        assert_eq!(ran["ok"], true, "{ran}");
+        assert!(ran["text"].as_str().unwrap().contains("Tern pane 77 split to the right of sand's"), "{ran}");
+        assert!(asked.lock().unwrap()[0].contains("in a new pane split to the right of sand's"));
+        let after: Vec<String> =
+            calls.lock().unwrap().iter().skip_while(|c| !c.starts_with("split")).skip(1).cloned().collect();
+        assert_eq!(after, ["focus 11", "ls --json"], "left as a split, keys back in sand's pane");
+
+        // Beside a pane an earlier command opened: a layout of the agent's own panes.
+        calls.lock().unwrap().clear();
+        let seen = asked.clone();
+        worker.confirm = Box::new(move |q| {
+            seen.lock().unwrap().push(q.to_string());
+            Answer::Allow
+        });
+        let below = file(
+            &mut worker,
+            "r2",
+            // No layout given: a split below.
+            json!({"kind": "tern_run", "command": "docker compose logs -f", "beside": "77"}),
+        );
+        assert_eq!(below["ok"], true, "{below}");
+        assert!(asked.lock().unwrap()[1].contains("split below pane 77"));
+        assert!(below["text"].as_str().unwrap().contains("Tern pane 78 (140×40) split below pane 77"), "{below}");
+        assert!(
+            calls.lock().unwrap().iter().any(|c| c.starts_with("split 77 down --json")),
+            "{:?}",
+            calls.lock().unwrap()
+        );
+
+        // A shell always follows the command, on its own line, even one that ends at once.
+        calls.lock().unwrap().clear();
+        let shelled = file(&mut worker, "rs", json!({"kind": "tern_run", "command": "make test # all"}));
+        assert_eq!(shelled["ok"], true, "{shelled}");
+        assert!(asked.lock().unwrap()[2].contains("then leaves your login shell open there"));
+        assert!(shelled["text"].as_str().unwrap().contains("login shell stays open"), "{shelled}");
+        let split = calls.lock().unwrap().iter().find(|c| c.starts_with("split")).cloned().unwrap();
+        assert!(!split.contains("--keep-open"), "{split}");
+        let shell = std::env::var("SHELL").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "/bin/sh".into());
+        assert!(
+            split.ends_with(&format!(
+                " -lc trap true INT\nmake test # all\nexec {} -l",
+                crate::sbx::shell_quote(&shell)
+            )),
+            "{split}"
+        );
+
+        for (id, extra) in [
+            ("r3", json!({"layout": "tab"})),
+            ("r4", json!({"beside": "5"})),
+            ("r5", json!({"layout": "down", "corner": "tl"})),
+            ("r6", json!({"corner": "middle"})),
+        ] {
+            let mut request = json!({"kind": "tern_run", "command": "ls"});
+            request.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            let refused = file(&mut worker, id, request);
+            assert_eq!(refused["ok"], false, "{id}: {refused}");
+        }
+        assert_eq!(asked.lock().unwrap().len(), 3, "refused without asking");
     }
 
     #[test]
@@ -1814,6 +2420,39 @@ mod tests {
         assert_eq!(outcome.message, "a.com: declined on the host");
         assert!(!requests.join("one.json").exists());
         assert!(fs::read_to_string(tmp.path().join("log")).unwrap().contains(r#""host":"a.com""#));
+    }
+
+    #[test]
+    fn only_hosts_sbx_logged_blocked_are_offered() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut worker, asked) = worker(tmp.path(), Answer::Allow);
+        let checked = file(
+            &mut worker,
+            "b1",
+            json!({"kind": "blocked", "hosts": ["PyPI.org", "never.example", "pypi.org", "*.x", "evil.test:8443"]}),
+        );
+        assert_eq!(checked["ok"], true);
+        assert_eq!(checked["allowed"], true, "the mod reads `text` only from an allowed result");
+        let hosts: Vec<String> = serde_json::from_str(checked["text"].as_str().unwrap()).unwrap();
+        assert_eq!(hosts, ["pypi.org", "evil.test:8443"]);
+        assert!(asked.lock().unwrap().is_empty(), "a check asks nothing");
+        assert!(!worker.log.exists(), "nor is it logged");
+        // Unread, every host stays: allowing one checks the log again.
+        assert_eq!(
+            worker.check_blocked(&["a.dev".into(), "unreadable.example".into()]),
+            ["a.dev", "unreadable.example"]
+        );
+        assert!(worker.check_blocked(&[]).is_empty());
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let told = Arc::new(Mutex::new(Vec::new()));
+        let heard = told.clone();
+        worker.answers = Some(rx);
+        worker.told = Some(Box::new(move |asked: &Asked, _: &Outcome| heard.lock().unwrap().push(asked.clone())));
+        tx.send(Answered::Check(vec!["pypi.org".into(), "never.example".into()])).unwrap();
+        worker.round(&AtomicBool::new(false));
+        let asked = vec!["pypi.org".to_string(), "never.example".to_string()];
+        assert_eq!(*told.lock().unwrap(), [Asked::Blocked { asked, blocked: vec!["pypi.org".into()] }]);
     }
 
     #[test]

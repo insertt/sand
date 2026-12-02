@@ -54,12 +54,17 @@ pub struct Ui {
 }
 
 /// The updater's way to the person while the agent's terminal UI owns the
-/// terminal: a card at the top of sand's Tern pane, else the system dialog.
+/// terminal: a card at the top of sand's Tern pane; in another terminal a row
+/// in the agent's own UI (`inline`, when its mod runs), else the system dialog.
+/// `SAND_CONFIRM`, which replaces the system dialog, replaces the row too.
 /// Nothing is printed. A restart sets `end`, which the attached session watches.
-pub fn terminal_ui(end: Arc<AtomicBool>) -> Ui {
+pub fn terminal_ui(end: Arc<AtomicBool>, inline: Option<crate::network::Inline>) -> Ui {
+    let inline = inline.filter(|_| env::var_os("SAND_CONFIRM").is_none_or(|c| c.is_empty()));
     Ui {
-        ask: Box::new(|question, yes, no| match crate::panes::ask_in_tern_with(question, yes, no) {
+        ask: Box::new(move |question, yes, no| match crate::panes::ask_in_tern_with(question, yes, no) {
             Some(said) => said,
+            // Forging this answer gives the agent nothing: an update, or none.
+            None if inline.is_some() => inline.as_ref().and_then(|i| i.ask(question, yes, no)),
             None => match crate::network::confirm(question) {
                 crate::network::Answer::Allow => Some(true),
                 // The dialog's own timeout says Deny too: that is "not now", never "skip".

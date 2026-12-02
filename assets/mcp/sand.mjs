@@ -50,8 +50,9 @@ const LS_TOOL = {
   name: 'tern_ls',
   description:
     'List the panes of the Tern terminal window the user runs this sandbox from, on their own computer (the host): ' +
-    'id, title, session, the program each runs and its directory. Use it to find a pane to read with tern_capture, ' +
-    'such as a server log, a build or a test run the user has open. Lists names only; it reads no pane.',
+    'id, title, session, the program each runs and its directory, and tab by tab how they are laid out: the splits, ' +
+    "each pane's size, which float, and which tern_run opened (usable as its beside). Use it to find a pane to read with tern_capture, " +
+    'such as a server log, a build or a test run the user has open, or to plan where tern_run puts a pane. It reads no pane.',
   inputSchema: { type: 'object', properties: {} },
 }
 
@@ -61,12 +62,25 @@ const CAPTURE_TOOL = {
     "Read the text a pane of the user's Tern terminal window shows, on the host: a server's log, a build, a test run. " +
     'Take the id from tern_ls. The user is asked on the host before a pane is read the first time, so this can ' +
     'take a while; once allowed, the same pane can be read again without asking for the rest of the session. ' +
-    'Without scrollback it returns what the pane shows now; with it, the earlier output too (the last 256 KiB).',
+    'Without scrollback it returns what the pane shows now; with it, the earlier output too, by default its last 200 lines. ' +
+    'Ask for only as much as you need with lines and page back with offset; a note before the text says which lines came back.',
   inputSchema: {
     type: 'object',
     properties: {
       block: { type: 'string', description: 'The pane id, as tern_ls lists it.' },
       scrollback: { type: 'boolean', description: 'Include the scrollback, not only the visible screen (default false).' },
+      lines: {
+        type: 'integer',
+        minimum: 1,
+        description:
+          'How many of the last lines to return (default: all of the screen; 200 with scrollback). Keep it small, such as 50 ' +
+          'for the end of a test run, and ask for more only when they do not show what you need.',
+      },
+      offset: {
+        type: 'integer',
+        minimum: 0,
+        description: 'How many lines before the last the returned ones end (default 0), to page back through a long log.',
+      },
       reason: { type: 'string', description: 'One short sentence on why, shown to the user when they are asked.' },
     },
     required: ['block'],
@@ -75,7 +89,7 @@ const CAPTURE_TOOL = {
 
 const RUN_TOOL = {
   name: 'tern_run',
-  description: "Run a command on the user's own computer (the host), outside this sandbox, in a new floating pane of their Tern terminal, over this session. Use it when the work needs something the sandbox does not have: docker or podman (compose up, logs, ps), the user's local servers and their logs, host-only tools, or the user's own environment. The user approves each command in a card in their terminal; it then keeps running there, and the tool returns the pane's id, whose output tern_capture reads (scrollback true for all of it). One plain line, at most 300 characters; prefer commands that observe (logs -f, ps, status) over ones that change things, and say why in reason.",
+  description: "Run a command on the user's own computer (the host), outside this sandbox, in a new pane of their Tern terminal, split below this session (or floating over it), or beside a pane an earlier tern_run opened (layout, beside), to build a layout of panes. Once the command ends, the user's login shell always starts in its pane, so they can look into what it did and go on there. Use it when the work needs something the sandbox does not have: docker or podman (compose up, logs, ps), the user's local servers and their logs, host-only tools, or the user's own environment. The user approves each command in a card in their terminal; it then keeps running there, and the tool returns the pane's id, whose output tern_capture reads (scrollback true for what scrolled away, lines for how much). One plain line, at most 300 characters; prefer commands that observe (logs -f, ps, status) over ones that change things, and say why in reason.",
   inputSchema: {
     type: 'object',
     properties: {
@@ -86,6 +100,28 @@ const RUN_TOOL = {
           "The directory on the host to run it in: absolute, ~/... for the host user's home, or relative to this " +
           "sandbox's primary workspace (the default). Host paths of mounted directories are the same as in the sandbox.",
       },
+      layout: {
+        type: 'string',
+        enum: ['float', 'right', 'down'],
+        description:
+          "Where the pane opens: 'down' (the default) or 'right' splits the pane in beside, so it stays next to the " +
+          "conversation; 'float' floats it picture-in-picture over that pane. Float a command whose output only you need " +
+          "and the user will not work in, such as running the tests (mvn test) to read the logs; split for one the user " +
+          "will want to watch or go on in, such as a dev server or commands you run to help them. " +
+          'Splitting panes earlier commands opened builds a layout. A float an earlier tern_run opened over the same pane, ' +
+          "once its command has ended, is reused for the next float rather than opening another (the earlier output stays above).",
+      },
+      beside: {
+        type: 'string',
+        description:
+          'The pane to split or float over: this session (the default) or the id of a pane an earlier tern_run opened. ' +
+          "The user's other panes cannot be used.",
+      },
+      corner: {
+        type: 'string',
+        enum: ['tl', 'tr', 'bl', 'br'],
+        description: 'For a floating pane only: the corner it floats in (Tern picks one by default).',
+      },
       reason: { type: 'string', description: 'One short sentence on why, shown to the user when they are asked.' },
     },
     required: ['command'],
@@ -95,7 +131,7 @@ const RUN_TOOL = {
 const TOOLS = [TOOL, LS_TOOL, CAPTURE_TOOL, RUN_TOOL]
 
 /** What the agent is told about these tools, when sand asks in Tern (SAND_ASK_ON_HOST). */
-const INSTRUCTIONS = "# Commands on the user's computer (sand)\n\nYou run inside a sandbox. Commands that need the user's own computer, such as docker or podman (compose up, logs, ps), the user's local servers and their logs, or tools only installed on the host, do not work here. When the work needs one, do not give up and do not ask the user to run it by hand: propose it with the tern_run tool. The user approves each command in a card in their terminal; it then runs on their computer in a new pane floating over this session, and tern_capture with the pane id tern_run returns reads its output.\n\nThe user may already have such things open: tern_ls lists the panes of their terminal window (servers, logs, builds), and tern_capture reads one after the user allows it once.\n\nKeep tern_run commands to one plain line, prefer ones that observe over ones that change things, and give the reason in a sentence. Do not use these tools to get around a network access or a mount the user declined."
+const INSTRUCTIONS = "# Commands on the user's computer (sand)\n\nYou run inside a sandbox. Commands that need the user's own computer, such as docker or podman (compose up, logs, ps), the user's local servers and their logs, or tools only installed on the host, do not work here. When the work needs one, do not give up and do not ask the user to run it by hand: propose it with the tern_run tool. The user approves each command in a card in their terminal; it then runs on their computer in a new pane split below this session (split panes it opened to lay out several; tern_ls shows the current layout and sizes), with the user's login shell left open there once it ends, and tern_capture with the pane id tern_run returns reads its output. When only you need the output and the user will not work in the pane, such as running the tests to read their logs, float it over this session instead (layout float); split it when the user will want to watch it or go on in it, such as a dev server or commands you run to help them.\n\nThe user may already have such things open: tern_ls lists the panes of their terminal window (servers, logs, builds), and tern_capture reads one after the user allows it once.\n\nKeep tern_run commands to one plain line, prefer ones that observe over ones that change things, and give the reason in a sentence. Do not use these tools to get around a network access or a mount the user declined."
 
 const text = (t, isError = false) => ({ content: [{ type: 'text', text: t }], isError })
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
@@ -131,15 +167,19 @@ function ternRun(args) {
   const command = typeof args?.command === 'string' ? args.command.trim() : ''
   if (command === '') return text('Give the command to run as `command`.', true)
   const cwd = typeof args.cwd === 'string' && args.cwd.trim() !== '' ? args.cwd.trim() : null
+  const word = v => ((typeof v === 'string' || typeof v === 'number') && String(v).trim() !== '' ? String(v).trim() : null)
   const reason = typeof args.reason === 'string' ? args.reason.slice(0, 300) : null
-  return ask({ kind: 'tern_run', command, path: cwd, reason })
+  const [layout, beside, corner] = [word(args.layout), word(args.beside), word(args.corner)]
+  return ask({ kind: 'tern_run', command, path: cwd, layout, beside, corner, reason })
 }
 
 function ternCapture(args) {
   const block = typeof args?.block === 'string' || typeof args?.block === 'number' ? String(args.block).trim() : ''
   if (!/^\d+$/.test(block)) return text('Give the pane id from tern_ls as `block`.', true)
   const reason = typeof args.reason === 'string' ? args.reason.slice(0, 300) : null
-  return ask({ kind: 'tern_capture', block, scrollback: args.scrollback === true, reason })
+  const count = v => (typeof v === 'number' && Number.isInteger(v) && v >= 0 ? v : null)
+  const [lines, offset] = [count(args.lines), count(args.offset)]
+  return ask({ kind: 'tern_capture', block, scrollback: args.scrollback === true, lines, offset, reason })
 }
 
 /** Runs tool `name`; what it answers, as MCP's tools/call result. */

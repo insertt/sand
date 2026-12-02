@@ -154,6 +154,24 @@ pub fn was_blocked(sbx: &Sbx, sandbox: &str, host: &str) -> Result<bool> {
     Ok(read_blocked(sbx, sandbox)?.iter().any(|b| logged_as(&b.host, host)))
 }
 
+/// Of `hosts`, those sbx logged blocked for `sandbox` within `within` of now:
+/// a tool's output naming a host is not a request to it, and a block long ago
+/// is not what the output reports.
+pub fn blocked_lately(sbx: &Sbx, sandbox: &str, hosts: &[String], within: std::time::Duration) -> Result<Vec<String>> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or_default();
+    Ok(lately(&read_blocked(sbx, sandbox)?, hosts, now, within.as_secs() as i64))
+}
+
+/// Of `hosts`, those `blocked` holds as last seen within `within` seconds of
+/// `now`; one whose time does not read is taken as recent.
+fn lately(blocked: &[Blocked], hosts: &[String], now: i64, within: i64) -> Vec<String> {
+    let recent = |b: &Blocked| instant(&b.last_seen).is_none_or(|(secs, _)| now - secs <= within);
+    hosts.iter().filter(|host| blocked.iter().any(|b| recent(b) && logged_as(&b.host, host))).cloned().collect()
+}
+
 fn logged_as(logged: &str, host: &str) -> bool {
     let logged = logged.to_ascii_lowercase();
     logged == host || (!host.contains(':') && logged.split_once(':').is_some_and(|(name, _)| name == host))
@@ -370,6 +388,21 @@ mod tests {
         assert!(!logged_as("pypi.org:443", "pypi.org:80"));
         assert!(!logged_as("evil.pypi.org:443", "pypi.org"));
         assert!(!logged_as("pypi.org.evil:443", "pypi.org"));
+    }
+
+    #[test]
+    fn only_hosts_blocked_lately_are_confirmed() {
+        let blocked = parse(
+            r#"{"blocked_hosts": [
+                {"host": "pypi.org:443", "vm_name": "box", "last_seen": "2026-10-12T12:00:00Z"},
+                {"host": "old.dev:443", "vm_name": "box", "last_seen": "2026-10-12T10:00:00Z"},
+                {"host": "odd.dev:443", "vm_name": "box", "last_seen": "yesterday"}
+            ]}"#,
+        );
+        let now = instant("2026-10-12T12:10:00Z").unwrap().0;
+        let asked: Vec<String> =
+            ["pypi.org", "old.dev", "odd.dev", "never.dev"].iter().map(|h| h.to_string()).collect();
+        assert_eq!(lately(&blocked, &asked, now, 30 * 60), ["pypi.org", "odd.dev"]);
     }
 
     #[test]

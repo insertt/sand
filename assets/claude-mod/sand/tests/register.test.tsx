@@ -10,13 +10,19 @@ const DIR = '/home/agent/.sand-policy'
 const REQUESTS = '/home/agent/.sand-requests'
 const BLOCKED = 'Blocked by network policy: domain example.com:443\n  detail: no matching allow rule'
 
-/** The bridge directory as files in memory; what the mod writes lands there too. */
+/**
+ * The bridge directory as files in memory; what the mod writes lands there too.
+ * sand answers a check of blocked hosts at once, as if sbx logged `logged`
+ * (every host when not given), and takes the request away.
+ */
 const bridge = (
   on: On,
   files: Record<string, string>,
   toasts: string[] = [],
   notes: string[] = [],
   env: Record<string, string> = {},
+  logged?: string[],
+  checks: string[][] = [],
 ) => {
   mock.env(on, { HOME: '/home/agent', SANDBOX_NAME: 'claude-proj', ...env })
   on('ui.notify', (_, e) => {
@@ -36,6 +42,15 @@ const bridge = (
     e.path in files ? { value: files[e.path] as string } : Promise.reject(new Error(`ENOENT: ${e.path}`)),
   )
   on('fs.write', (_, e) => {
+    const request = e.path.startsWith(`${REQUESTS}/`) ? (JSON.parse(e.text) as { kind?: string; hosts?: string[] }) : {}
+    if (request.kind === 'blocked') {
+      const hosts = request.hosts ?? []
+      checks.push(hosts)
+      const blocked = hosts.filter(h => logged === undefined || logged.includes(h))
+      const id = e.path.split('/').pop() as string
+      files[`${DIR}/results/${id}`] = JSON.stringify({ ok: true, allowed: true, message: 'checked', text: JSON.stringify(blocked) })
+      return { value: undefined }
+    }
     files[e.path] = e.text
     return { value: undefined }
   })
@@ -61,6 +76,24 @@ test('a blocked host gets a row, the model is told to wait, and Allow asks sand'
   expect(JSON.parse(request as string)).toEqual({ host: 'example.com:443', approval: null, option: null })
   expect(await ui.find({ type: 'Text', text: /answer in sand's dialog/ })).toBeDefined()
   await ui.unmount()
+})
+
+test('a host the output only names, which sbx never blocked, gets no row', async ($, on) => {
+  const toasts: string[] = []
+  const checks: string[][] = []
+  const files = bridge(on, {}, toasts, [], {}, ['pypi.org'], checks)
+  const text = `${BLOCKED}\nBlocked by network policy: domain pypi.org\nApproval required for example.com:443.`
+  on('tool.call', () => ({ result: {}, text }))
+
+  const ran = await $.tool.call({ tool: 'Bash', command: 'cat src/network.rs' })
+  expect(checks).toEqual([['example.com:443', 'pypi.org']])
+  expect(ran.context?.[0]).toMatch(/being asked whether to allow pypi.org\. /)
+  expect(toasts).toEqual(['Sandbox blocked pypi.org: allow or dismiss it above the prompt'])
+  expect(Object.keys(files).some(p => p.startsWith(`${REQUESTS}/`))).toBe(false)
+
+  // Shown already: not checked again.
+  await $.tool.call({ tool: 'Bash', command: 'cat src/network.rs' })
+  expect(checks).toEqual([['example.com:443', 'pypi.org'], ['example.com:443']])
 })
 
 test('a host an earlier refusal blocks can be allowed again', async ($, on) => {
@@ -163,14 +196,14 @@ test("Tern panes are read through sand's MCP server, which waits for the answer"
     return { value: { exitCode: 0, stdout: `${JSON.stringify(answer)}\n`, stderr: '' } }
   })
 
-  const read = await $.tool.call({ tool: 'mcp__sand__tern_capture', block: '43', scrollback: true, reason: 'the log' })
+  const read = await $.tool.call({ tool: 'mcp__sand__tern_capture', block: '43', scrollback: true, lines: 50, offset: 1.5, reason: 'the log' })
   expect(read.result).toBe('line 1\nline 2')
   expect(runs[0]?.argv).toEqual([
     'node',
     '/home/agent/.local/share/sand/mcp/sand.mjs',
     'call',
     'tern_capture',
-    JSON.stringify({ block: '43', scrollback: true, reason: 'the log' }),
+    JSON.stringify({ block: '43', scrollback: true, lines: 50, reason: 'the log' }),
   ])
   expect(runs[0]?.timeoutMs).toBeGreaterThan(300_000)
 
@@ -233,6 +266,8 @@ test('tern_run goes through sand, and the agent hears about the host tools only 
   const ran = await $.tool.call({ tool: 'mcp__sand__tern_run', command: ' docker compose logs -f ', reason: 'the error' })
   expect(ran.result).toMatch(/Tern pane 77/)
   expect(runs[0]?.slice(2)).toEqual(['call', 'tern_run', JSON.stringify({ command: 'docker compose logs -f', reason: 'the error' })])
+  await $.tool.call({ tool: 'mcp__sand__tern_run', command: 'npm run dev', layout: 'down', beside: 77, corner: ' ' })
+  expect(runs[1]?.slice(3)).toEqual(['tern_run', JSON.stringify({ command: 'npm run dev', layout: 'down', beside: '77' })])
   expect((await $.tool.call({ tool: 'mcp__sand__tern_run', command: '' })).deny).toBe('Give the command to run as `command`.')
 
   const composed = await $.prompt.compose(COMPOSE)
@@ -246,4 +281,67 @@ test('outside Tern the agent is not told about the host tools', async ($, on) =>
   engineSections(on)
   const composed = await $.prompt.compose(COMPOSE)
   expect(composed.sections.map(s => s.id)).toEqual(['intro'])
+})
+
+test("sand's question about a newer image is asked above the prompt, and the answer names it", async ($, on) => {
+  const clock = mock.clock(on)
+  const toasts: string[] = []
+  const notes: string[] = []
+  const asked = {
+    id: 'q1',
+    question: "A newer nightly image is available for sandbox 'claude-proj'\n\nThe sandbox runs an older build.",
+    yes: 'Download',
+    no: 'Skip this build',
+  }
+  const files = bridge(on, { [`${DIR}/question.json`]: JSON.stringify(asked) }, toasts, notes)
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await clock.advance(1600)
+  await clock.settle()
+
+  expect(toasts.at(-1)).toMatch(/sand asks: A newer nightly image is available/)
+  expect(notes.at(-1)).toMatch(/Answer in Claude Code/)
+  const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  expect(await ui.find({ type: 'Text', text: /The sandbox runs an older build/ })).toBeDefined()
+  const buttons = await ui.findAll({ type: 'Button' })
+  expect(buttons.map(b => b.props.label)).toEqual(['Download', 'Skip this build'])
+  await ui.press({ key: buttons[1]?.key as string })
+
+  const request = Object.entries(files).find(([p]) => p.startsWith(`${REQUESTS}/`))?.[1]
+  expect(JSON.parse(request as string)).toEqual({ kind: 'answer', question: 'q1', said: 'no' })
+  expect(await ui.find({ type: 'Text', text: /answered/ })).toBeDefined()
+
+  // sand takes the question down once it has the answer.
+  delete files[`${DIR}/question.json`]
+  await clock.advance(1600)
+  await clock.settle()
+  expect(await ui.find({ type: 'Text', text: /newer nightly image/ })).toBeUndefined()
+  await ui.unmount()
+})
+
+test('when sand cannot ask on the host, the row stays with what to run there', async ($, on) => {
+  const clock = mock.clock(on)
+  const files = bridge(on, {})
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('tool.call', () => ({ result: {}, text: BLOCKED }))
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.tool.call({ tool: 'Bash', command: 'curl https://example.com' })
+
+  const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  const allow = (await ui.findAll({ type: 'Button' })).find(b => b.props.label === 'Allow for this sandbox')
+  await ui.press({ key: allow?.key as string })
+  const path = Object.keys(files).find(p => p.startsWith(`${REQUESTS}/`)) as string
+  const message =
+    'sand could not ask on the host (there is no graphical session on the host); to allow example.com:443, ' +
+    'run on the host: `sand allow --name claude-proj --host example.com:443`'
+  files[`${DIR}/results/${path.split('/').pop()}`] = JSON.stringify({ ok: false, allowed: false, message })
+  await clock.advance(1600)
+  await clock.settle()
+
+  expect((await ui.find({ type: 'Text', text: /sand allow --name claude-proj/ }))?.text).toBe(message)
+  const buttons = await ui.findAll({ type: 'Button' })
+  expect(buttons.map(b => b.props.label)).toEqual(['Dismiss'])
+  await ui.press({ key: buttons[0]?.key as string })
+  expect(await ui.find({ type: 'Text', text: /example.com:443/ })).toBeUndefined()
+  await ui.unmount()
 })
