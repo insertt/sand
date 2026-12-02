@@ -1310,7 +1310,13 @@ fn queue(t: &Transcript) -> Node<Msg> {
 fn confirm_card(index: usize, question: &str) -> Node<Msg> {
     let mut paragraphs = question.split("\n\n");
     let head = paragraphs.next().unwrap_or_default().to_string();
-    let icon = if head.contains("mount") { "folder-plus" } else { "globe" };
+    let icon = if head.contains("mount") {
+        "folder-plus"
+    } else if head.contains("pane") {
+        "terminal"
+    } else {
+        "globe"
+    };
     let body: Vec<&str> = paragraphs.collect();
     let mut card =
         ui::card().key(format!("confirm{index}")).role("agent.request").tone("warning").icon(icon).head(head);

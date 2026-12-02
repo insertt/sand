@@ -8,6 +8,11 @@
 //   ~/.sand-requests/<id>.json        this mod: { host, approval, option } or { kind: 'mount', path, mode, reason }
 //   ~/.sand-policy/pending.json       sand: the sbx approvals waiting for this sandbox
 //   ~/.sand-policy/results/<id>.json  sand: { ok, allowed, message }
+//
+// Its tern_ls and tern_capture tools read the panes of the Tern window sand runs
+// in on the host, and tern_run runs a command there in a new pane. They wait for sand's answer (the person is asked before a pane
+// is read), longer than a hook may run, so the MCP server sand ships beside the
+// mod files the request and waits: `node sand.mjs call <tool> <arguments>`.
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, ToolCallResult } from 'claude-code'
 
@@ -53,6 +58,50 @@ const MOUNT_SCHEMA = {
   },
   required: ['path'],
 }
+const LS_TOOL = 'mcp__sand__tern_ls'
+const CAPTURE_TOOL = 'mcp__sand__tern_capture'
+const LS_DESCRIPTION =
+  'List the panes of the Tern terminal window the user runs this sandbox from, on their own computer (the host): ' +
+  'id, title, session, the program each runs and its directory. Use it to find a pane to read with tern_capture, ' +
+  'such as a server log, a build or a test run the user has open. Lists names only; it reads no pane.'
+const CAPTURE_DESCRIPTION =
+  "Read the text a pane of the user's Tern terminal window shows, on the host: a server's log, a build, a test run. " +
+  'Take the id from tern_ls. The user is asked on the host before a pane is read the first time, so this can ' +
+  'take a while; once allowed, the same pane can be read again without asking for the rest of the session. ' +
+  'Without scrollback it returns what the pane shows now; with it, the earlier output too (the last 256 KiB).'
+const CAPTURE_SCHEMA = {
+  type: 'object',
+  properties: {
+    block: { type: 'string', description: 'The pane id, as tern_ls lists it.' },
+    scrollback: { type: 'boolean', description: 'Include the scrollback, not only the visible screen (default false).' },
+    reason: { type: 'string', description: 'One short sentence on why, shown to the user when they are asked.' },
+  },
+  required: ['block'],
+}
+const RUN_TOOL = 'mcp__sand__tern_run'
+const RUN_DESCRIPTION = "Run a command on the user's own computer (the host), outside this sandbox, in a new floating pane of their Tern terminal, over this session. Use it when the work needs something the sandbox does not have: docker or podman (compose up, logs, ps), the user's local servers and their logs, host-only tools, or the user's own environment. The user approves each command in a card in their terminal; it then keeps running there, and the tool returns the pane's id, whose output tern_capture reads (scrollback true for all of it). One plain line, at most 300 characters; prefer commands that observe (logs -f, ps, status) over ones that change things, and say why in reason."
+const RUN_SCHEMA = {
+  type: 'object',
+  properties: {
+    command: { type: 'string', description: 'The command, one line, as the user would type it in their shell.' },
+    cwd: {
+      type: 'string',
+      description:
+        "The directory on the host to run it in: absolute, ~/... for the host user's home, or relative to this " +
+        "sandbox's primary workspace (the default). Host paths of mounted directories are the same as in the sandbox.",
+    },
+    reason: { type: 'string', description: 'One short sentence on why, shown to the user when they are asked.' },
+  },
+  required: ['command'],
+}
+/** What the agent is told about the Tern tools, when sand asks in Tern. */
+const HOST_CONTEXT = "# Commands on the user's computer (sand)\n\nYou run inside a sandbox. Commands that need the user's own computer, such as docker or podman (compose up, logs, ps), the user's local servers and their logs, or tools only installed on the host, do not work here. When the work needs one, do not give up and do not ask the user to run it by hand: propose it with the tern_run tool. The user approves each command in a card in their terminal; it then runs on their computer in a new pane floating over this session, and tern_capture with the pane id tern_run returns reads its output.\n\nThe user may already have such things open: tern_ls lists the panes of their terminal window (servers, logs, builds), and tern_capture reads one after the user allows it once.\n\nKeep tern_run commands to one plain line, prefer ones that observe over ones that change things, and give the reason in a sentence. Do not use these tools to get around a network access or a mount the user declined."
+
+/** Where sand copies its MCP server, relative to the sandbox home. */
+const MCP_SERVER = '.local/share/sand/mcp/sand.mjs'
+/** Longer than the host dialog waits (five minutes). */
+const WAIT_MS = 330_000
+
 const mountChoices = (mode: 'ro' | 'rw'): Choice[] => {
   const rw = { id: 'rw', label: 'Mount read-write', isDeny: false }
   const ro = { id: 'ro', label: 'Mount read-only', isDeny: false }
@@ -74,6 +123,20 @@ const home = async ($: EngineInterface) => (await $.env.get('HOME')) ?? '/home/a
 const bridgeDir = async ($: EngineInterface) => (await $.env.get('SAND_POLICY_DIR')) ?? `${await home($)}/.sand-policy`
 const requestsDir = async ($: EngineInterface) =>
   (await $.env.get('SAND_REQUESTS_DIR')) ?? `${await home($)}/.sand-requests`
+
+/** sand asks in its Tern dialog: requests are filed at once, with no row to choose in first. */
+const asksOnHost = async ($: EngineInterface) => (await $.env.get('SAND_ASK_ON_HOST')) === '1'
+
+/** Files a request for `block` and marks it sent; false when it could not be filed. */
+const file = async ($: EngineInterface, block: Block, request: Record<string, unknown>) => {
+  try {
+    await $.fs.write(`${await requestsDir($)}/${block.id}.json`, JSON.stringify(request))
+    return true
+  } catch (err) {
+    $.ui.toast(`Could not ask sand: ${String(err)}`)
+    return false
+  }
+}
 
 const readJson = async <T,>($: EngineInterface, path: string): Promise<T | undefined> => {
   const text = await $.fs.read(path).catch(() => undefined)
@@ -100,14 +163,23 @@ const report = async ($: EngineInterface, hosts: string[], ruled: string[]) => {
   const known = new Set((await read($, blocks)).map(b => b.host))
   const added = [...new Set([...hosts, ...ruled])].filter(host => !known.has(host))
   if (added.length === 0) return added
-  await update($, blocks, list => [
-    ...list,
-    ...added.map((host): Block => {
-      const isRuled = ruled.includes(host)
-      return { id: crypto.randomUUID(), host, choices: isRuled ? RULED : SCOPED, status: 'open', isRuled }
-    }),
-  ])
-  $.ui.toast(`Sandbox blocked ${added.join(', ')}: allow or dismiss it above the prompt`, { timeoutMs: 8000 })
+  const onHost = await asksOnHost($)
+  const fresh = added.map((host): Block => {
+    const isRuled = ruled.includes(host)
+    return { id: crypto.randomUUID(), host, choices: isRuled ? RULED : SCOPED, status: 'open', isRuled }
+  })
+  if (onHost) {
+    for (const block of fresh) {
+      if (await file($, block, { host: block.host, approval: null, option: null })) block.status = 'sent'
+    }
+  }
+  await update($, blocks, list => [...list, ...fresh])
+  $.ui.toast(
+    onHost
+      ? `Sandbox blocked ${added.join(', ')}: answer in sand's dialog`
+      : `Sandbox blocked ${added.join(', ')}: allow or dismiss it above the prompt`,
+    { timeoutMs: 8000 },
+  )
   await notify($, added)
   return added
 }
@@ -120,13 +192,23 @@ const choose = async ($: EngineInterface, block: Block, choice: Choice) => {
   const request = block.mount
     ? { kind: 'mount', path: block.host, mode: choice.id, reason: block.mount.reason ?? null }
     : { host: block.host, approval: block.approval ?? null, option: block.approval ? choice.id : null }
-  try {
-    await $.fs.write(`${await requestsDir($)}/${block.id}.json`, JSON.stringify(request))
-  } catch (err) {
-    $.ui.toast(`Could not ask sand to change the policy: ${String(err)}`)
-    return
-  }
+  if (!(await file($, block, request))) return
   await update($, blocks, list => list.map(b => (b.id === block.id ? { ...b, status: 'sent' } : b)))
+}
+
+/** Runs a Tern tool through sand's MCP server, which waits for sand's answer. */
+const ternTool = async ($: EngineInterface, name: string, args: Record<string, unknown>) => {
+  const server = `${await home($)}/${MCP_SERVER}`
+  const ran = await $.process.run(['node', server, 'call', name, JSON.stringify(args)], { timeoutMs: WAIT_MS })
+  let answer: { content?: { text?: string }[]; isError?: boolean } | undefined
+  try {
+    answer = JSON.parse(ran.stdout)
+  } catch {
+    answer = undefined
+  }
+  const text = answer?.content?.map(c => c.text ?? '').join('') ?? ''
+  if (answer === undefined || ran.exitCode !== 0) return { deny: `sand could not be asked: ${ran.stderr.trim() || 'no answer'}` }
+  return answer.isError ? { deny: text || 'sand refused the request' } : { result: text }
 }
 
 /** Picks up the approvals sand lists and the results it wrote back. */
@@ -187,6 +269,16 @@ export const register: Register = on => {
     await $.tool
       .register({ name: 'request_mount', description: MOUNT_DESCRIPTION, inputSchema: MOUNT_SCHEMA, isDeferred: false })
       .catch(() => undefined)
+    for (const tool of [
+      { name: 'tern_ls', description: LS_DESCRIPTION, inputSchema: { type: 'object', properties: {} } },
+      { name: 'tern_capture', description: CAPTURE_DESCRIPTION, inputSchema: CAPTURE_SCHEMA },
+    ]) {
+      await $.tool.register({ ...tool, isDeferred: false, isReadOnly: true }).catch(() => undefined)
+    }
+    // Not read-only: it runs a command on the host, once the user allows it there.
+    await $.tool
+      .register({ name: 'tern_run', description: RUN_DESCRIPTION, inputSchema: RUN_SCHEMA, isDeferred: false })
+      .catch(() => undefined)
     let isBusy = false
     $.clock.every(1500, () => {
       if (isBusy) return
@@ -211,8 +303,13 @@ export const register: Register = on => {
     const known = (await read($, blocks)).some(b => b.mount && b.host === path && b.status === 'open')
     if (!known) {
       const block: Block = { id: crypto.randomUUID(), host: path, choices: mountChoices(mode), status: 'open', mount: { reason } }
+      const onHost = await asksOnHost($)
+      if (onHost && (await file($, block, { kind: 'mount', path, mode, reason: reason ?? null }))) block.status = 'sent'
       await update($, blocks, list => [...list, block])
-      $.ui.toast(`The agent asks to mount ${path}: answer it above the prompt`, { timeoutMs: 8000 })
+      $.ui.toast(
+        onHost ? `The agent asks to mount ${path}: answer in sand's dialog` : `The agent asks to mount ${path}: answer it above the prompt`,
+        { timeoutMs: 8000 },
+      )
       const sandbox = (await $.env.get('SANDBOX_NAME')) ?? 'The sandbox'
       await $.ui.notify(`${sandbox} asks to mount ${path}. Answer in Claude Code.`).catch(() => undefined)
     }
@@ -221,6 +318,32 @@ export const register: Register = on => {
         'a later message says whether it was mounted.',
     )
   }).catch(() => ({ deny: 'sand could not ask the user.' }))
+
+  on('tool.call', { tool: LS_TOOL }, $ => ternTool($, 'tern_ls', {})).catch(() => ({
+    deny: 'sand could not be asked.',
+  }))
+
+  on('tool.call', { tool: CAPTURE_TOOL }, ($, e) => {
+    const block = typeof e.block === 'string' || typeof e.block === 'number' ? String(e.block).trim() : ''
+    if (!/^\d+$/.test(block)) return { deny: 'Give the pane id from tern_ls as `block`.' }
+    const reason = typeof e.reason === 'string' ? e.reason.slice(0, 300) : undefined
+    return ternTool($, 'tern_capture', { block, scrollback: e.scrollback === true, reason })
+  }).catch(() => ({ deny: 'sand could not be asked.' }))
+
+  on('tool.call', { tool: RUN_TOOL }, ($, e) => {
+    const command = typeof e.command === 'string' ? e.command.trim() : ''
+    if (command === '') return { deny: 'Give the command to run as `command`.' }
+    const cwd = typeof e.cwd === 'string' && e.cwd.trim() !== '' ? e.cwd.trim() : undefined
+    const reason = typeof e.reason === 'string' ? e.reason.slice(0, 300) : undefined
+    return ternTool($, 'tern_run', { command, cwd, reason })
+  }).catch(() => ({ deny: 'sand could not be asked.' }))
+
+  // The agent hears when to use the Tern tools, while sand can ask in Tern.
+  on('prompt.compose', async ($, e, next) => {
+    const composed = await next(e)
+    if (!(await asksOnHost($))) return composed
+    return { sections: [...composed.sections, { id: 'sand:host', text: HOST_CONTEXT, scope: 'session' as const }] }
+  }).catch(($, e, next) => next(e))
 
   on('tool.call', async ($, e, next) => {
     const ran = await next(e)
@@ -252,7 +375,7 @@ export const register: Register = on => {
             <Text color={block.mount ? 'yellow' : 'red'}>{block.mount ? '📁' : '⛔'}</Text>
             <Text bold>{block.host}</Text>
             {block.status === 'sent' ? (
-              <Text dimColor>waiting for you to confirm on the host…</Text>
+              <Text dimColor>waiting for your answer in sand's dialog…</Text>
             ) : (
               <Text dimColor>
                 {block.mount

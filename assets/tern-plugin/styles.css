@@ -1,0 +1,24 @@
+/* sand's card: a screen surface (role sand.ask) sand draws in its own pane.
+   Tern hides the terminal under a screen surface; under sand's card it stays,
+   so the program is in sight. */
+.tv.covered:has([data-surface="sand.ask"]) .tv-grid,
+.tv.covered:has([data-surface="sand.ask"]) .tv-grid * {
+	visibility: visible !important;
+	opacity: 1 !important;
+}
+.tv.covered:has([data-surface="sand.ask"]) .tv-grid {
+	display: block !important;
+}
+
+/* The card (or, minimized, its icon) is all that takes the pointer: the rest
+   of the pane is the program's, through the surface. */
+.tv.covered:has([data-surface="sand.ask"]) .tv-cover,
+.tv.covered:has([data-surface="sand.ask"]) .tv-cover * {
+	pointer-events: none !important;
+}
+.tv.covered:has([data-surface="sand.ask"]) [data-id="sa-ask"],
+.tv.covered:has([data-surface="sand.ask"]) [data-id="sa-ask"] *,
+.tv.covered:has([data-surface="sand.ask"]) [data-id="sa-pill"],
+.tv.covered:has([data-surface="sand.ask"]) [data-id="sa-pill"] * {
+	pointer-events: auto !important;
+}

@@ -11,6 +11,7 @@ mod mcp;
 mod mounts;
 mod native;
 mod network;
+mod panes;
 mod paths;
 mod policy;
 mod registry;
