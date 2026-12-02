@@ -1266,7 +1266,12 @@ fn nightly_images_are_downloaded_by_sand_and_updated_in_the_background() {
         .spawn()
         .unwrap();
     let deadline = Instant::now() + Duration::from_secs(30);
-    while digest_of("claude-proj") != Some(build(2).1) {
+    // sand forgets the sandbox's record while it recreates it, so it may be missing for a moment.
+    let polled = || {
+        let text = fs::read_to_string(env.sandbox_dir("claude-proj").join("state.json")).ok()?;
+        serde_json::from_str::<serde_json::Value>(&text).ok()?["image_digest"].as_str().map(str::to_string)
+    };
+    while polled() != Some(build(2).1) {
         assert!(Instant::now() < deadline, "the sandbox was not switched to the new build");
         thread::sleep(Duration::from_millis(50));
     }
