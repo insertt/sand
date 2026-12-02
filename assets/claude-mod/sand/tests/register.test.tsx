@@ -10,13 +10,19 @@ const DIR = '/home/agent/.sand-policy'
 const REQUESTS = '/home/agent/.sand-requests'
 const BLOCKED = 'Blocked by network policy: domain example.com:443\n  detail: no matching allow rule'
 
-/** The bridge directory as files in memory; what the mod writes lands there too. */
+/**
+ * The bridge directory as files in memory; what the mod writes lands there too.
+ * sand answers a check of blocked hosts at once, as if sbx logged `logged`
+ * (every host when not given), and takes the request away.
+ */
 const bridge = (
   on: On,
   files: Record<string, string>,
   toasts: string[] = [],
   notes: string[] = [],
   env: Record<string, string> = {},
+  logged?: string[],
+  checks: string[][] = [],
 ) => {
   mock.env(on, { HOME: '/home/agent', SANDBOX_NAME: 'claude-proj', ...env })
   on('ui.notify', (_, e) => {
@@ -36,6 +42,15 @@ const bridge = (
     e.path in files ? { value: files[e.path] as string } : Promise.reject(new Error(`ENOENT: ${e.path}`)),
   )
   on('fs.write', (_, e) => {
+    const request = e.path.startsWith(`${REQUESTS}/`) ? (JSON.parse(e.text) as { kind?: string; hosts?: string[] }) : {}
+    if (request.kind === 'blocked') {
+      const hosts = request.hosts ?? []
+      checks.push(hosts)
+      const blocked = hosts.filter(h => logged === undefined || logged.includes(h))
+      const id = e.path.split('/').pop() as string
+      files[`${DIR}/results/${id}`] = JSON.stringify({ ok: true, allowed: true, message: 'checked', text: JSON.stringify(blocked) })
+      return { value: undefined }
+    }
     files[e.path] = e.text
     return { value: undefined }
   })
@@ -61,6 +76,24 @@ test('a blocked host gets a row, the model is told to wait, and Allow asks sand'
   expect(JSON.parse(request as string)).toEqual({ host: 'example.com:443', approval: null, option: null })
   expect(await ui.find({ type: 'Text', text: /answer in sand's dialog/ })).toBeDefined()
   await ui.unmount()
+})
+
+test('a host the output only names, which sbx never blocked, gets no row', async ($, on) => {
+  const toasts: string[] = []
+  const checks: string[][] = []
+  const files = bridge(on, {}, toasts, [], {}, ['pypi.org'], checks)
+  const text = `${BLOCKED}\nBlocked by network policy: domain pypi.org\nApproval required for example.com:443.`
+  on('tool.call', () => ({ result: {}, text }))
+
+  const ran = await $.tool.call({ tool: 'Bash', command: 'cat src/network.rs' })
+  expect(checks).toEqual([['example.com:443', 'pypi.org']])
+  expect(ran.context?.[0]).toMatch(/being asked whether to allow pypi.org\. /)
+  expect(toasts).toEqual(['Sandbox blocked pypi.org: allow or dismiss it above the prompt'])
+  expect(Object.keys(files).some(p => p.startsWith(`${REQUESTS}/`))).toBe(false)
+
+  // Shown already: not checked again.
+  await $.tool.call({ tool: 'Bash', command: 'cat src/network.rs' })
+  expect(checks).toEqual([['example.com:443', 'pypi.org'], ['example.com:443']])
 })
 
 test('a host an earlier refusal blocks can be allowed again', async ($, on) => {

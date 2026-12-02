@@ -290,7 +290,21 @@ impl Driver {
             self.incoming(message);
             changed = true;
         }
+        self.send_checks();
         changed
+    }
+
+    /// Asks the bridge which of the hosts tools' output named sbx really
+    /// blocked. Without one nothing can be checked, nor allowed: each is shown.
+    fn send_checks(&mut self) {
+        if self.t.checks.is_empty() {
+            return;
+        }
+        let hosts = std::mem::take(&mut self.t.checks);
+        match &self.approvals {
+            Some(answers) if answers.send(Answered::Check(hosts.clone())).is_ok() => {}
+            _ => self.t.confirm_blocked(&hosts, &hosts),
+        }
     }
 
     /// Tern's own events: the pane hidden or shown, the surface gone, an
@@ -776,6 +790,10 @@ impl Driver {
     /// turned out: the person hears, and the agent with the next message.
     fn told(&mut self, asked: Asked, outcome: Outcome) {
         let note = match &asked {
+            Asked::Blocked { asked, blocked } => {
+                self.t.confirm_blocked(asked, blocked);
+                return;
+            }
             Asked::Host(host) => {
                 self.t.blocked.retain(|b| b.host != *host);
                 (outcome.allowed && !host.is_empty()).then(|| {
@@ -1635,12 +1653,27 @@ mod tests {
         let blocked = "HTTP 403\nBlocked by network policy: domain pypi.org\n  detail: no matching allow rule";
         d.t.apply(&output("t1", blocked), Instant::now());
         d.t.apply(&output("t1", blocked), Instant::now());
-        d.t.apply(&output("t2", "Blocked by local rule for evil.test"), Instant::now());
+        d.t.apply(
+            &output("t2", "Blocked by local rule for evil.test\nBlocked by local rule for named.test"),
+            Instant::now(),
+        );
+        d.send_checks();
+        let checks = ["pypi.org", "evil.test", "named.test"].map(String::from).to_vec();
+        assert_eq!(answered.recv().unwrap(), Answered::Check(checks.clone()), "each host checked once");
+        assert!(d.t.blocked.is_empty(), "nothing is offered before sbx says it blocked it");
+        // named.test was only named in the output: sbx never blocked it.
+        let done = Outcome { ok: true, allowed: false, message: "checked".into(), text: None };
+        d.command(Command::Told(
+            Asked::Blocked { asked: checks, blocked: vec!["pypi.org".into(), "evil.test".into()] },
+            done,
+        ));
         let hosts: Vec<(&str, bool)> = d.t.blocked.iter().map(|b| (b.host.as_str(), b.ruled)).collect();
-        assert_eq!(hosts, [("pypi.org", false), ("evil.test", true)], "each host offered once");
+        assert_eq!(hosts, [("pypi.org", false), ("evil.test", true)]);
+        assert!(!d.t.entries.iter().any(|e| matches!(e, Entry::Notice(_))), "a check says nothing in the chat");
         d.t.resuming = Some("old".into());
         d.t.apply(&output("t0", "Blocked by network policy: domain old.test"), Instant::now());
-        assert_eq!(d.t.blocked.len(), 2, "a resumed session's replay offers nothing");
+        d.send_checks();
+        assert!(answered.try_recv().is_err(), "a resumed session's replay checks nothing");
         d.t.resuming = None;
 
         d.msg(Msg::DismissHost("evil.test".into()));

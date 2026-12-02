@@ -436,6 +436,11 @@ pub struct Transcript {
     /// (tool call, host) pairs already offered, so that a tool's output
     /// sent again, or a dismissed host, is not offered twice.
     blocked_seen: HashSet<(String, String)>,
+    /// Hosts a tool's output names as blocked, to be checked with sbx before
+    /// they are offered: text that only names a host is no request to it.
+    pub checks: Vec<String>,
+    /// Those being checked, and whether a deny rule blocks each.
+    checking: HashMap<String, bool>,
     /// Questions only the person may answer (a mount, a host, a new image), oldest first.
     pub confirms: Vec<Confirm>,
     pub entries: Vec<Entry>,
@@ -497,6 +502,8 @@ impl Default for Transcript {
             above: None,
             blocked: Vec::new(),
             blocked_seen: HashSet::new(),
+            checks: Vec::new(),
+            checking: HashMap::new(),
             picker: None,
             resuming: None,
             exit_armed: None,
@@ -791,7 +798,8 @@ impl Transcript {
         }
     }
 
-    /// Offers the hosts tool `id`'s output says the network policy blocked.
+    /// Queues for a check the hosts tool `id`'s output says the network policy
+    /// blocked; `confirm_blocked` offers those sbx really blocked.
     fn scan_blocks(&mut self, id: &str) {
         let Some(Entry::Tool(tool)) = self.tools.get(id).and_then(|&i| self.entries.get(i)) else { return };
         let text: Vec<&str> = tool
@@ -813,13 +821,30 @@ impl Transcript {
             if !self.blocked_seen.insert((id.to_string(), host.clone())) {
                 continue;
             }
-            match self.blocked.iter_mut().find(|b| b.host == host) {
-                Some(known) => known.ruled |= ruled,
+            if let Some(known) = self.blocked.iter_mut().find(|b| b.host == host) {
+                known.ruled |= ruled;
+                continue;
+            }
+            match self.checking.get_mut(&host) {
+                Some(known) => *known |= ruled,
                 None => {
-                    self.note(format!("The sandbox was blocked from reaching {host}"), "warning");
-                    self.blocked.push(Blocked { host, ruled, sent: false });
+                    self.checking.insert(host.clone(), ruled);
+                    self.checks.push(host);
                 }
             }
+        }
+    }
+
+    /// Of the hosts `asked` about, offers those sbx `blocked`; the rest were
+    /// only named in a tool's output.
+    pub fn confirm_blocked(&mut self, asked: &[String], blocked: &[String]) {
+        for host in asked {
+            let Some(ruled) = self.checking.remove(host) else { continue };
+            if !blocked.contains(host) || self.blocked.iter().any(|b| b.host == *host) {
+                continue;
+            }
+            self.note(format!("The sandbox was blocked from reaching {host}"), "warning");
+            self.blocked.push(Blocked { host: host.clone(), ruled, sent: false });
         }
     }
 

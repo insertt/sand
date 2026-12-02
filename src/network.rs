@@ -13,9 +13,10 @@
 //!
 //! ```text
 //! ~/.sand-requests/<id>.json      the mod: {"host": ..., "approval": ..., "option": ...},
-//!                                 or {"kind": "mount", "path": ..., "mode": ..., "reason": ...}
+//!                                 or {"kind": "mount", "path": ..., "mode": ..., "reason": ...},
+//!                                 or {"kind": "blocked", "hosts": [...]}: which of these sbx blocked
 //! ~/.sand-policy/pending.json     sand: the sbx approvals waiting for this sandbox
-//! ~/.sand-policy/results/<id>.json  sand: {"ok": ..., "allowed": ..., "message": ...}
+//! ~/.sand-policy/results/<id>.json  sand: {"ok": ..., "allowed": ..., "message": ..., "text": ...}
 //! ~/.sand-policy/question.json    sand: {"id": ..., "question": ..., "yes": ..., "no": ...},
 //!                                 answered by the mod with {"kind": "answer", "question": id, "said": "yes"|"no"}
 //! ```
@@ -124,6 +125,16 @@ const RESULT_TTL: Duration = Duration::from_secs(600);
 const DECLINE_COOLDOWN: Duration = Duration::from_secs(10);
 /// Requests answered per round, so that a flood cannot keep the loop from stopping.
 const PER_ROUND: usize = 10;
+/// How long ago sbx may have logged a block that a tool's output reports.
+const BLOCKED_WITHIN: Duration = Duration::from_secs(30 * 60);
+/// How long the policy log may lag the 403 the proxy answered, before a host
+/// a tool's output names is taken as never blocked.
+#[cfg(not(test))]
+const LOG_LAG: Duration = Duration::from_secs(1);
+#[cfg(test)]
+const LOG_LAG: Duration = Duration::ZERO;
+/// Hosts one check looks up; a tool's output may name any number.
+const MAX_CHECKED: usize = 20;
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Choice {
@@ -186,6 +197,9 @@ struct Request {
     question: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     said: Option<String>,
+    /// For a check: the hosts a tool's output says the policy blocked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    hosts: Option<Vec<String>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -526,6 +540,9 @@ type Mounter = Box<dyn Fn(&Mount) -> anyhow::Result<bool> + Send>;
 /// Whether sbx logged a host blocked for the sandbox.
 type Seen = Box<dyn Fn(&str) -> anyhow::Result<bool> + Send>;
 
+/// Of the hosts given, those sbx logged blocked for the sandbox lately.
+type Lately = Box<dyn Fn(&[String]) -> anyhow::Result<Vec<String>> + Send>;
+
 /// Asks the person on the host whether to allow something.
 pub type Confirm = Box<dyn Fn(&str) -> Answer + Send>;
 
@@ -539,6 +556,8 @@ pub enum Asked {
     Host(String),
     /// A host directory the agent asked to mount, as it wrote it.
     Mount(String),
+    /// The hosts a tool's output named, and of those the ones sbx really blocked.
+    Blocked { asked: Vec<String>, blocked: Vec<String> },
 }
 
 /// Told how an answer given in the session's own UI, or a mount the agent
@@ -554,6 +573,9 @@ pub enum Answered {
     Allow(String),
     /// A host directory to mount (`DIR`, `DIR:ro` or `DIR:rw`), asked for by the person.
     Mount(String),
+    /// Hosts a tool's output says the policy blocked, to check with sbx before
+    /// they are offered: answered with `Asked::Blocked`.
+    Check(Vec<String>),
 }
 
 /// How a session that draws its own UI takes part: it asks the questions in
@@ -596,9 +618,14 @@ impl Bridge {
             let (sbx, sandbox) = (sbx.clone(), sandbox.clone());
             Box::new(move |host| crate::policy::was_blocked(&sbx, &sandbox, host))
         };
+        let lately: Lately = {
+            let (sbx, sandbox) = (sbx.clone(), sandbox.clone());
+            Box::new(move |hosts| crate::policy::blocked_lately(&sbx, &sandbox, hosts, BLOCKED_WITHIN))
+        };
         let mut worker = Worker {
             sbx,
             seen,
+            lately,
             dir: dirs.policy_dir(&sandbox),
             inbox: dirs.requests_dir(&sandbox),
             log: dirs.sandbox_dir(&sandbox).join("network-prompts.log"),
@@ -654,6 +681,8 @@ struct Worker {
     /// Hosts come from text the agent controls (the mod's request, a tool's
     /// output); only one sbx really blocked is offered.
     seen: Seen,
+    /// The same, for hosts a tool's output names before they are shown at all.
+    lately: Lately,
     dirs: Dirs,
     sandbox: String,
     /// What sand writes back; read-only in the sandbox.
@@ -738,6 +767,14 @@ impl Worker {
                         Request { kind: Some("mount".into()), path: Some(path.clone()), ..Request::default() };
                     (Asked::Mount(path), outcome, request)
                 }
+                // Only a look at the log: nothing to record.
+                Answered::Check(hosts) => {
+                    let blocked = self.check_blocked(&hosts);
+                    if let Some(told) = &self.told {
+                        told(&Asked::Blocked { asked: hosts, blocked }, &Outcome::done("checked".into()));
+                    }
+                    continue;
+                }
             };
             self.record(&request, &outcome);
             if let Some(told) = &self.told {
@@ -807,7 +844,10 @@ impl Worker {
         };
         let _ = fs::remove_file(path);
         let outcome = self.answer(&request);
-        self.record(&request, &outcome);
+        // A check asks nothing of the person and changes nothing.
+        if request.kind.as_deref() != Some("blocked") {
+            self.record(&request, &outcome);
+        }
         // No mod reads the result back in a session sand draws: it tells the agent.
         if let Some(told) = self.told.as_ref().filter(|_| request.kind.as_deref() == Some("mount")) {
             told(&Asked::Mount(request.path.clone().unwrap_or_default()), &outcome);
@@ -840,6 +880,11 @@ impl Worker {
             }
             Some("tern_run") => {
                 return self.answer_tern_run(request);
+            }
+            Some("blocked") => {
+                let confirmed = self.check_blocked(request.hosts.as_deref().unwrap_or_default());
+                let text = serde_json::to_string(&confirmed).unwrap_or_else(|_| "[]".into());
+                return Outcome::read(format!("{} of the hosts were blocked", confirmed.len()), text);
             }
             _ => {}
         }
@@ -1322,6 +1367,30 @@ impl Worker {
         }
     }
 
+    /// Of `hosts`, which a tool's output says the policy blocked, those sbx
+    /// logged blocked lately: text that only names a host (a file, a web page,
+    /// sand's own source) is no request to it. A host the log does not hold
+    /// yet is looked up once more, in case the log lags the proxy's answer.
+    /// When the log cannot be read every host is kept: allowing one checks again.
+    fn check_blocked(&self, hosts: &[String]) -> Vec<String> {
+        let mut asked: Vec<String> = Vec::new();
+        for host in hosts.iter().map(|h| h.trim().to_ascii_lowercase()) {
+            if valid_host(&host) && !asked.contains(&host) && asked.len() < MAX_CHECKED {
+                asked.push(host);
+            }
+        }
+        if asked.is_empty() {
+            return asked;
+        }
+        let Ok(mut confirmed) = (self.lately)(&asked) else { return asked };
+        let missing: Vec<String> = asked.iter().filter(|h| !confirmed.contains(h)).cloned().collect();
+        if !missing.is_empty() {
+            thread::sleep(LOG_LAG);
+            confirmed.extend((self.lately)(&missing).unwrap_or_default());
+        }
+        asked.into_iter().filter(|h| confirmed.contains(h)).collect()
+    }
+
     /// Allows `host` for this sandbox; `confirmed` when the person chose it in
     /// a UI the agent cannot reach, which needs no second question.
     fn answer_allow(&mut self, host: &str, confirmed: bool) -> Outcome {
@@ -1592,6 +1661,12 @@ mod tests {
         let worker = Worker {
             sbx: Sbx::with_bin("/nonexistent/sbx"),
             seen: Box::new(|host| Ok(host != "never.example")),
+            lately: Box::new(|hosts| {
+                if hosts.iter().any(|h| h == "unreadable.example") {
+                    anyhow::bail!("no log");
+                }
+                Ok(hosts.iter().filter(|h| !h.starts_with("never.")).cloned().collect())
+            }),
             dirs,
             mounter: Box::new(|mount| Ok(!mount.path.ends_with("already"))),
             sandbox: "claude-proj".into(),
@@ -2344,6 +2419,39 @@ mod tests {
         assert_eq!(outcome.message, "a.com: declined on the host");
         assert!(!requests.join("one.json").exists());
         assert!(fs::read_to_string(tmp.path().join("log")).unwrap().contains(r#""host":"a.com""#));
+    }
+
+    #[test]
+    fn only_hosts_sbx_logged_blocked_are_offered() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut worker, asked) = worker(tmp.path(), Answer::Allow);
+        let checked = file(
+            &mut worker,
+            "b1",
+            json!({"kind": "blocked", "hosts": ["PyPI.org", "never.example", "pypi.org", "*.x", "evil.test:8443"]}),
+        );
+        assert_eq!(checked["ok"], true);
+        assert_eq!(checked["allowed"], true, "the mod reads `text` only from an allowed result");
+        let hosts: Vec<String> = serde_json::from_str(checked["text"].as_str().unwrap()).unwrap();
+        assert_eq!(hosts, ["pypi.org", "evil.test:8443"]);
+        assert!(asked.lock().unwrap().is_empty(), "a check asks nothing");
+        assert!(!worker.log.exists(), "nor is it logged");
+        // Unread, every host stays: allowing one checks the log again.
+        assert_eq!(
+            worker.check_blocked(&["a.dev".into(), "unreadable.example".into()]),
+            ["a.dev", "unreadable.example"]
+        );
+        assert!(worker.check_blocked(&[]).is_empty());
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let told = Arc::new(Mutex::new(Vec::new()));
+        let heard = told.clone();
+        worker.answers = Some(rx);
+        worker.told = Some(Box::new(move |asked: &Asked, _: &Outcome| heard.lock().unwrap().push(asked.clone())));
+        tx.send(Answered::Check(vec!["pypi.org".into(), "never.example".into()])).unwrap();
+        worker.round(&AtomicBool::new(false));
+        let asked = vec!["pypi.org".to_string(), "never.example".to_string()];
+        assert_eq!(*told.lock().unwrap(), [Asked::Blocked { asked, blocked: vec!["pypi.org".into()] }]);
     }
 
     #[test]

@@ -145,6 +145,9 @@ const HOST_CONTEXT = "# Commands on the user's computer (sand)\n\nYou run inside
 const MCP_SERVER = '.local/share/sand/mcp/sand.mjs'
 /** Longer than the host dialog waits (five minutes). */
 const WAIT_MS = 330_000
+/** How long a tool's result waits for sand to say which hosts sbx really blocked, and how often it looks. */
+const CHECK_MS = 6000
+const CHECK_EVERY_MS = 250
 
 const mountChoices = (mode: 'ro' | 'rw'): Choice[] => {
   const rw = { id: 'rw', label: 'Mount read-write', isDeny: false }
@@ -226,6 +229,37 @@ const report = async ($: EngineInterface, hosts: string[], ruled: string[]) => {
   )
   await notify($, added)
   return added
+}
+
+/**
+ * Of `hosts`, which a tool's output says the policy blocked, those sbx logged
+ * blocked: text that only names a host (a file, a web page, sand's own source)
+ * is no request to it. When sand does not answer in time (it is not running,
+ * or waits on a dialog) every host is kept: allowing one checks the log again.
+ */
+const reallyBlocked = async ($: EngineInterface, hosts: string[]) => {
+  const id = crypto.randomUUID()
+  try {
+    await $.fs.write(`${await requestsDir($)}/${id}.json`, JSON.stringify({ kind: 'blocked', hosts }))
+  } catch {
+    return hosts
+  }
+  const path = `${await bridgeDir($)}/results/${id}.json`
+  for (let tries = CHECK_MS / CHECK_EVERY_MS; ; tries--) {
+    const result = await readJson<Result & { text?: string }>($, path)
+    if (result !== undefined) {
+      if (!result.ok || typeof result.text !== 'string') return hosts
+      let listed: unknown
+      try {
+        listed = JSON.parse(result.text)
+      } catch {
+        return hosts
+      }
+      return Array.isArray(listed) ? hosts.filter(host => listed.includes(host)) : hosts
+    }
+    if (tries <= 0) return hosts
+    await $.clock.sleep(CHECK_EVERY_MS)
+  }
 }
 
 const choose = async ($: EngineInterface, block: Block, choice: Choice) => {
@@ -439,7 +473,12 @@ export const register: Register = on => {
       $.ui.toast("A request was blocked by your organization's policy; ask your IT team if you need access")
     }
     const blocked = [...hostsIn(text, NEEDS_APPROVAL), ...hostsIn(text, DEFAULT_DENY)]
-    const added = await report($, blocked, hostsIn(text, LOCAL_RULE))
+    const ruled = hostsIn(text, LOCAL_RULE)
+    const known = new Set((await read($, blocks)).map(b => b.host))
+    const named = [...new Set([...blocked, ...ruled])].filter(host => !known.has(host))
+    if (named.length === 0) return ran
+    const real = new Set(await reallyBlocked($, named))
+    const added = await report($, blocked.filter(host => real.has(host)), ruled.filter(host => real.has(host)))
     if (added.length === 0) return ran
 
     const note =
