@@ -1123,43 +1123,96 @@ fn nightly_images_are_pulled_on_create() {
     assert!(has(&env.take_log(), "create --name pi-proj docker.io/sbx/pi-kit"));
 }
 
-/// A registry that answers every manifest request with the digest it was given.
+/// A registry with builds of one image: each a manifest, a config and a layer,
+/// served the way the registry API serves them. It counts the requests.
 struct Registry {
     url: String,
-    digest: Arc<Mutex<String>>,
+    build: Arc<Mutex<u32>>,
+    requests: Arc<Mutex<usize>>,
+}
+
+fn sha256(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let hex: String = Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect();
+    format!("sha256:{hex}")
+}
+
+/// A blob's digest and bytes.
+type Blob = (String, Vec<u8>);
+
+/// Build `n`: its manifest, the manifest's digest, and its blobs.
+fn build(n: u32) -> (Vec<u8>, String, Vec<Blob>) {
+    let config = format!("{{\"build\":{n}}}").into_bytes();
+    let layer = format!("layer of build {n}").repeat(1000).into_bytes();
+    let entry = |media: &str, bytes: &[u8]| serde_json::json!({ "mediaType": media, "digest": sha256(bytes), "size": bytes.len() });
+    let manifest = serde_json::to_vec(&serde_json::json!({
+        "schemaVersion": 2,
+        "mediaType": "application/vnd.oci.image.manifest.v1+json",
+        "config": entry("application/vnd.oci.image.config.v1+json", &config),
+        "layers": [entry("application/vnd.oci.image.layer.v1.tar+gzip", &layer)],
+    }))
+    .unwrap();
+    let digest = sha256(&manifest);
+    (manifest, digest, vec![(sha256(&config), config), (sha256(&layer), layer)])
 }
 
 impl Registry {
-    fn start(digest: &str) -> Self {
+    fn start(n: u32) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
-        let digest = Arc::new(Mutex::new(digest.to_string()));
-        let served = Arc::clone(&digest);
+        let build_now = Arc::new(Mutex::new(n));
+        let requests = Arc::new(Mutex::new(0));
+        let (served, counted) = (Arc::clone(&build_now), Arc::clone(&requests));
         thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(mut stream) = stream else { continue };
-                let mut request = [0u8; 2048];
-                let _ = stream.read(&mut request);
-                let digest = served.lock().unwrap().clone();
+                let mut request = [0u8; 4096];
+                let read = stream.read(&mut request).unwrap_or(0);
+                let request = String::from_utf8_lossy(&request[..read]).into_owned();
+                let mut words = request.split_whitespace();
+                let (method, path) = (words.next().unwrap_or_default(), words.next().unwrap_or_default());
+                *counted.lock().unwrap() += 1;
+                let (manifest, digest, blobs) = build(*served.lock().unwrap());
+                let (status, headers, body) = if path.contains("/manifests/") {
+                    let headers = format!(
+                        "Docker-Content-Digest: {digest}\r\nContent-Type: application/vnd.oci.image.manifest.v1+json\r\n"
+                    );
+                    ("200 OK", headers, manifest)
+                } else if let Some((_, wanted)) = path.split_once("/blobs/") {
+                    match blobs.into_iter().find(|(d, _)| d == wanted) {
+                        Some((_, bytes)) => ("200 OK", String::new(), bytes),
+                        None => ("404 Not Found", String::new(), Vec::new()),
+                    }
+                } else {
+                    ("404 Not Found", String::new(), Vec::new())
+                };
                 let _ = write!(
                     stream,
-                    "HTTP/1.1 200 OK\r\nDocker-Content-Digest: {digest}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    "HTTP/1.1 {status}\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
                 );
+                if method != "HEAD" {
+                    let _ = stream.write_all(&body);
+                }
             }
         });
-        Self { url, digest }
+        Self { url, build: build_now, requests }
     }
 
-    fn publish(&self, digest: &str) {
-        *self.digest.lock().unwrap() = digest.to_string();
+    fn publish(&self, n: u32) {
+        *self.build.lock().unwrap() = n;
+    }
+
+    fn requests(&self) -> usize {
+        *self.requests.lock().unwrap()
     }
 }
 
 #[test]
-fn a_newer_nightly_image_offers_a_recreate() {
+fn nightly_images_are_downloaded_by_sand_and_updated_in_the_background() {
     let env = Env::new();
     env.config("nightly = true\n");
-    let registry = Registry::start("sha256:aaaa");
+    let registry = Registry::start(1);
     let run = |args: &[&str]| {
         let out = env.command(args).env("SAND_REGISTRY", &registry.url).output().unwrap();
         let err = String::from_utf8_lossy(&out.stderr).into_owned();
@@ -1169,62 +1222,85 @@ fn a_newer_nightly_image_offers_a_recreate() {
     let digest_of = |name: &str| env.state(name)["image_digest"].as_str().map(str::to_string);
     let recreated = |log: &[String]| log.iter().any(|line| line.starts_with("rm ") || line.starts_with("create "));
 
-    run(&["claude"]);
-    assert!(has(&env.take_log(), "--template docker.io/sbx/claude-image:latest --pull always claude"));
-    assert_eq!(digest_of("claude-proj").as_deref(), Some("sha256:aaaa"));
-
+    // sand downloads the image itself, hands it to sbx, and creates the sandbox from it.
     let err = run(&["claude"]);
-    assert!(err.contains("nightly image is up to date"), "{err}");
-    assert!(!recreated(&env.take_log()));
+    assert!(err.contains("downloaded docker.io/sbx/claude-image:latest"), "{err}");
+    let log = env.take_log();
+    assert!(has(&log, "template load "), "{log:#?}");
+    assert!(has(&log, "create --name claude-proj --template docker.io/sbx/claude-image:latest --pull never claude"));
+    assert_eq!(digest_of("claude-proj"), Some(build(1).1));
+    let loaded: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(env.data.join("images.json")).unwrap()).unwrap();
+    assert_eq!(loaded["images"]["docker.io/sbx/claude-image:latest"]["digest"], build(1).1);
+    assert!(fs::read_dir(env.data.join("images")).unwrap().next().is_none(), "the archive is removed once loaded");
 
-    // A newer build: without a terminal the sandbox is kept and sand says so.
-    registry.publish("sha256:bbbb");
+    // Launching never asks the registry, even when a newer build is out.
+    registry.publish(2);
+    let asked = registry.requests();
     let err = run(&["claude"]);
-    assert!(err.contains("a newer nightly image is available") && err.contains("--recreate"), "{err}");
-    assert!(!recreated(&env.take_log()));
-
-    // --resume attaches to the sandbox as it is and does not check.
-    let err = run(&["claude", "--resume"]);
     assert!(!err.contains("nightly"), "{err}");
+    assert!(!recreated(&env.take_log()));
+    assert_eq!(registry.requests(), asked);
 
-    // Keeping it is remembered for that build; a later build is offered again.
-    run(&["claude", "--on-conflict", "merge"]);
-    assert_eq!(env.state("claude-proj")["declined_digest"], "sha256:bbbb");
-    let err = run(&["claude"]);
-    assert!(err.contains("you chose to keep the sandbox"), "{err}");
+    // A restart onto a build that is not loaded keeps the sandbox.
+    let out = env
+        .command(&["claude"])
+        .env("SAND_REGISTRY", &registry.url)
+        .env("SAND_SWITCH_IMAGE", "sha256:ffff")
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&out.stderr).contains("not loaded any more"));
     assert!(!recreated(&env.take_log()));
 
-    run(&["claude", "--on-conflict", "replace"]);
+    // While the agent runs, the newer build downloads in the background; agreeing
+    // to restart ends the agent and sand recreates the sandbox from the new build.
+    let gate = env.root.join("agent-done");
+    let mut child = env
+        .command(&["claude"])
+        .env("SAND_REGISTRY", &registry.url)
+        .env("SAND_UPDATE_DELAY", "0")
+        .env("SAND_CONFIRM", "true")
+        .env("FAKE_SBX_RUN_WAIT", &gate)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    // sand forgets the sandbox's record while it recreates it, so it may be missing for a moment.
+    let polled = || {
+        let text = fs::read_to_string(env.sandbox_dir("claude-proj").join("state.json")).ok()?;
+        serde_json::from_str::<serde_json::Value>(&text).ok()?["image_digest"].as_str().map(str::to_string)
+    };
+    while polled() != Some(build(2).1) {
+        assert!(Instant::now() < deadline, "the sandbox was not switched to the new build");
+        thread::sleep(Duration::from_millis(50));
+    }
+    fs::write(&gate, "").unwrap();
+    let status = wait_with_deadline(&mut child, Duration::from_secs(30));
+    let mut err = String::new();
+    child.stderr.take().unwrap().read_to_string(&mut err).unwrap();
+    assert!(status.success(), "{err}");
+    assert!(err.contains("Restarting sand on the new nightly image"), "{err}");
+    assert!(err.contains("Switching sandbox 'claude-proj' to the new nightly image"), "{err}");
     let log = env.take_log();
-    assert!(has(&log, "rm --force claude-proj") && has(&log, "create --name claude-proj --template"), "{log:?}");
-    assert_eq!(digest_of("claude-proj").as_deref(), Some("sha256:bbbb"));
-    assert!(env.state("claude-proj")["declined_digest"].is_null());
+    assert!(has(&log, "rm --force claude-proj"), "{log:#?}");
+    let creates = starting(&log, "create");
+    assert_eq!(creates.len(), 1, "{log:#?}");
+    assert!(creates[0].contains("--pull never"), "{creates:?}");
+}
 
-    // Recreating for a newer image keeps the mounts and MCP servers the sandbox had,
-    // even when this command does not name them.
-    env.register_mcp(&["gitlab"]);
-    run(&["claude", ".", "../other:ro", "--mcp", "gitlab", "--on-conflict", "merge"]);
-    env.take_log();
-    registry.publish("sha256:cccc");
-    let err = run(&["claude", "--on-conflict", "replace"]);
-    let log = env.take_log();
-    let expected = format!("--static-mcp gitlab claude {} {}:ro", env.p(&env.proj), env.p(&env.other));
-    assert!(has(&log, &expected), "{log:#?}");
-    assert!(!err.contains("different setup") && starting(&log, "umount").is_empty(), "{err}\n{log:#?}");
-    assert_eq!(env.state("claude-proj")["mcp"], serde_json::json!(["gitlab"]));
-
-    // A sandbox that predates `nightly = true` is offered the switch too.
-    env.config("");
-    run(&["codex"]);
-    env.take_log();
-    env.config("nightly = true\n");
-    let err = run(&["codex", "--on-conflict", "replace"]);
-    assert!(err.contains("was not created from the nightly image"), "{err}");
-    assert!(has(&env.take_log(), "create --name codex-proj --template docker.io/sbx/codex-image:latest --pull always"));
-
-    // An unreachable registry never blocks a launch.
-    let err = String::from_utf8_lossy(&env.ok(&["claude", "--on-conflict", "merge"]).stderr).into_owned();
-    assert!(err.contains("could not check for a newer nightly image"), "{err}");
+fn wait_with_deadline(child: &mut Child, limit: Duration) -> std::process::ExitStatus {
+    let deadline = Instant::now() + limit;
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            return status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            panic!("sand did not finish in time");
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
 }
 
 #[test]

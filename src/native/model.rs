@@ -436,8 +436,8 @@ pub struct Transcript {
     /// (tool call, host) pairs already offered, so that a tool's output
     /// sent again, or a dismissed host, is not offered twice.
     blocked_seen: HashSet<(String, String)>,
-    /// Questions only the person may answer (a mount, a host), oldest first.
-    pub confirms: Vec<String>,
+    /// Questions only the person may answer (a mount, a host, a new image), oldest first.
+    pub confirms: Vec<Confirm>,
     pub entries: Vec<Entry>,
     /// Tool call id to its index in `entries`.
     tools: HashMap<String, usize>,
@@ -1003,6 +1003,27 @@ impl Transcript {
         let (choices, current) = self.choices(Setting::Mode);
         let at = choices.iter().position(|(v, _)| Some(v) == current.as_ref());
         choices.get(at.map_or(0, |i| (i + 1) % choices.len())).map(|(v, _)| v.clone())
+    }
+}
+
+/// A question only the person may answer, with what its two buttons say.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Confirm {
+    pub question: String,
+    pub yes: String,
+    pub no: String,
+}
+
+impl Confirm {
+    pub fn new(question: impl Into<String>, yes: impl Into<String>, no: impl Into<String>) -> Self {
+        Self { question: question.into(), yes: yes.into(), no: no.into() }
+    }
+}
+
+/// A mount or a host: allowed or denied.
+impl From<&str> for Confirm {
+    fn from(question: &str) -> Self {
+        Self::new(question, "Allow", "Deny")
     }
 }
 

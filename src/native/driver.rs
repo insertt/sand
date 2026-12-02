@@ -330,10 +330,11 @@ impl Driver {
             Command::Update(update) => self.update(update),
             Command::Chat(spec) => self.start(*spec, now),
             Command::Close => self.closed = true,
-            Command::Confirm { question, reply } => {
-                let first = question.lines().next().unwrap_or_default().to_string();
+            Command::Quit => self.quit(),
+            Command::Confirm { ask, reply } => {
+                let first = ask.question.lines().next().unwrap_or_default().to_string();
                 self.t.note(first, "warning");
-                self.t.confirms.push(question);
+                self.t.confirms.push(ask);
                 self.confirm_replies.push(reply);
             }
             Command::Approvals(answers) => self.approvals = Some(answers),
@@ -357,6 +358,7 @@ impl Driver {
             Update::Mcp(mcp) => self.info.mcp = mcp,
             Update::Branch(branch) => self.info.branch = branch,
             Update::Mounts(mounts) => self.info.mounts = mounts,
+            Update::Image(image) => self.info.image = image,
             Update::Pending(pending) => {
                 let new: Vec<String> = pending
                     .iter()
@@ -1595,7 +1597,7 @@ mod tests {
         d.t.hidden = true;
         let (reply, answer) = std::sync::mpsc::channel();
         d.command(Command::Confirm {
-            question: "Sandbox 'x' asks to mount a directory:\n\n/src/lib\n\nMount it?".into(),
+            ask: "Sandbox 'x' asks to mount a directory:\n\n/src/lib\n\nMount it?".into(),
             reply,
         });
         assert_eq!(d.t.confirms.len(), 1);

@@ -64,16 +64,12 @@ pub enum Pull {
     Missing,
     /// Local images must not be pulled from a registry.
     Never,
-    /// Moving tags (nightly images) are pulled every time a sandbox is created.
+    /// Pulled every time a sandbox is created: a nightly image sand could
+    /// not download itself.
     Always,
 }
 
 impl Resolved {
-    /// The image a harness is rebuilt into every night.
-    pub fn nightly(image: String) -> Self {
-        Self { image, pull: Pull::Always }
-    }
-
     pub fn create_args(&self) -> Vec<std::ffi::OsString> {
         let mut out = args!["--template", &self.image];
         match self.pull {

@@ -18,6 +18,7 @@ const STARTER: &str = r#"# sand configuration. Everything is optional; the READM
 
 # default_harness = "claude"
 # nightly = true                       # create sandboxes from nightly harness images
+# nightly_updates = "auto"             # download newer nightly images without asking ("ask", "off")
 # tern_native = false                  # keep the agent's terminal UI in Tern
 # usage_limits = false                 # don't read the host's Claude login for the 5h/7d limits
 # attach = "shell"                     # open a shell in the sandbox instead of the agent
@@ -126,6 +127,10 @@ pub struct Config {
     /// Create sandboxes from the harness's nightly image (default: false).
     /// `[harness.<name>] nightly` overrides it for one harness.
     pub nightly: Option<bool>,
+    /// What a session does when a newer nightly image is published while it
+    /// runs (default: ask): ask in a card before downloading it, download it
+    /// right away, or not look. Either way sand asks before it restarts on it.
+    pub nightly_updates: Option<NightlyUpdates>,
     /// Draw sessions natively in Tern when it can (default: true); false keeps
     /// the agent's terminal UI. `SAND_TERN_NATIVE` overrides it when set.
     pub tern_native: Option<bool>,
@@ -194,6 +199,18 @@ pub enum Attach {
     Harness,
     /// An interactive login shell in the sandbox, in the primary workspace.
     Shell,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NightlyUpdates {
+    /// A card asks whether to download a newer image.
+    #[default]
+    Ask,
+    /// A newer image downloads in the background without asking.
+    Auto,
+    /// Sessions do not look for newer images.
+    Off,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
@@ -309,6 +326,7 @@ mod tests {
             r#"
             default_harness = "codex"
             nightly = true
+            nightly_updates = "auto"
             tern_native = false
             usage_limits = false
             attach = "shell"
@@ -360,6 +378,9 @@ mod tests {
         assert_eq!(config.harness["claude"].auth, None);
         assert_eq!((config.attach("claude"), config.attach("aider")), (Attach::Harness, Attach::Shell));
         assert_eq!(Config::default().attach("claude"), Attach::Harness);
+        assert_eq!(config.nightly_updates, Some(NightlyUpdates::Auto));
+        assert_eq!(Config::default().nightly_updates.unwrap_or_default(), NightlyUpdates::Ask);
+        assert!(toml::from_str::<Config>("nightly_updates = \"sometimes\"").is_err());
     }
 
     #[test]

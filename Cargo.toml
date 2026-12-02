@@ -16,6 +16,7 @@ dirs = "7.0.0"
 dunce = "1.0.5"
 jsonc-parser = { version = "0.34.0", features = ["serde", "cst"] }
 serde = { version = "1.0.229", features = ["derive"] }
+sha2 = "0.11"
 serde_json = { version = "1.0.154", features = ["preserve_order"] }
 tern-sdk = { git = "https://github.com/stencil-hq/tern-sdk", branch = "main" }
 toml = "1.1.8"

@@ -290,6 +290,9 @@ struct Card {
     head: &'static str,
     meta: String,
     body: Vec<String>,
+    /// What the buttons say.
+    yes: String,
+    no: String,
 }
 
 impl Card {
@@ -298,7 +301,9 @@ impl Card {
         let paragraphs: Vec<String> =
             question.split("\n\n").map(|p| p.trim().to_string()).filter(|p| !p.is_empty()).collect();
         let first = paragraphs.first().map(String::as_str).unwrap_or_default();
-        let (icon, head) = if first.contains("asks to mount") {
+        let (icon, head) = if first.contains("nightly image") {
+            ("download", "New sandbox image")
+        } else if first.contains("asks to mount") {
             ("folder-plus", "Mount a directory")
         } else if first.contains("asks to run a command") {
             ("play", "Run a command")
@@ -314,7 +319,7 @@ impl Card {
             .and_then(|rest| rest.split_once('\''))
             .map(|(name, _)| name.to_string())
             .unwrap_or_default();
-        Self { icon, head, meta, body: paragraphs }
+        Self { icon, head, meta, body: paragraphs, yes: "Allow".into(), no: "Deny".into() }
     }
 
     /// The card's node, its buttons links the plugin answers.
@@ -330,8 +335,8 @@ impl Card {
         };
         let mut children = vec![json!({ "id": "sa-end", "k": "row", "p": { "gap": "sm" }, "c": [
             button("sa-min", "", "minimize", "quiet", "hide"),
-            button("sa-deny", "Deny", "x", "quiet", "deny"),
-            button("sa-allow", "Allow", "check", "primary", "allow"),
+            button("sa-deny", &self.no, "x", "quiet", "deny"),
+            button("sa-allow", &self.yes, "check", "primary", "allow"),
         ] })];
         for (i, paragraph) in self.body.iter().enumerate() {
             let id = format!("sa-p{i}");
@@ -384,6 +389,14 @@ fn token() -> Option<String> {
 /// Tern allows over a program on the alternate screen; the plugin's styles
 /// keep the program in sight under it and let the pointer through to it.
 pub fn ask_in_tern(question: &str) -> Option<Answer> {
+    // Not answered in time counts as denied.
+    let said = ask_in_tern_with(question, "Allow", "Deny")?;
+    Some(if said == Some(true) { Answer::Allow } else { Answer::Deny })
+}
+
+/// [`ask_in_tern`] with buttons that say `yes` and `no`: `Some(None)` when the
+/// question was not answered in time.
+pub fn ask_in_tern_with(question: &str, yes: &str, no: &str) -> Option<Option<bool>> {
     if !asks_in_tern() || !cfg!(unix) {
         return None;
     }
@@ -397,7 +410,7 @@ pub fn ask_in_tern(question: &str) -> Option<Answer> {
     let _ = fs::remove_file(&view);
     let hex: String = ask.to_str()?.bytes().map(|b| format!("{b:02x}")).collect();
     let link = move |said: &str| format!("sand-answer://{said}/{token}/{hex}");
-    let card = Card::of(question);
+    let card = Card { yes: yes.to_string(), no: no.to_string(), ..Card::of(question) };
     let sf = format!("sand-ask-{n}");
     let mut tty = fs::OpenOptions::new().write(true).open("/dev/tty").ok()?;
     let mut seq = 0u64;
@@ -440,11 +453,7 @@ pub fn ask_in_tern(question: &str) -> Option<Answer> {
     for file in [&ask, &answer, &view] {
         let _ = fs::remove_file(file);
     }
-    match said? {
-        Some(said) if said.trim() == "allow" => Some(Answer::Allow),
-        // Denied, or not answered in time.
-        _ => Some(Answer::Deny),
-    }
+    Some(said?.map(|said| said.trim() == "allow"))
 }
 
 /// Writes `text` in one call, so that the agent's output never lands inside it.

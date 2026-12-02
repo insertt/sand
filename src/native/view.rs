@@ -274,6 +274,8 @@ pub struct Info {
     /// The model and effort the host's settings pick, until the agent says.
     pub model: Option<String>,
     pub effort: Option<String>,
+    /// A newer image of the sandbox on its way (`new image 31%`), or ready.
+    pub image: Option<String>,
 }
 
 impl Info {
@@ -1195,8 +1197,8 @@ fn dock(t: &Transcript, composer: &Composer, info: &Info) -> Vec<Node<Msg>> {
     if let Some(question) = &t.question {
         nodes.push(question_card(t, question));
     }
-    for (i, question) in t.confirms.iter().enumerate() {
-        nodes.push(confirm_card(i, question));
+    for (i, ask) in t.confirms.iter().enumerate() {
+        nodes.push(confirm_card(i, ask));
     }
     for approval in &t.network {
         nodes.push(network_card(approval, info));
@@ -1307,19 +1309,20 @@ fn queue(t: &Transcript) -> Node<Msg> {
 
 /// A question only the person may answer: sand asks it here instead of in a
 /// host dialog, where the agent cannot click either.
-fn confirm_card(index: usize, question: &str) -> Node<Msg> {
-    let mut paragraphs = question.split("\n\n");
+fn confirm_card(index: usize, ask: &super::Confirm) -> Node<Msg> {
+    let mut paragraphs = ask.question.split("\n\n");
     let head = paragraphs.next().unwrap_or_default().to_string();
-    let icon = if head.contains("mount") {
-        "folder-plus"
+    let (icon, tone) = if head.contains("image") {
+        ("download", "info")
+    } else if head.contains("mount") {
+        ("folder-plus", "warning")
     } else if head.contains("pane") {
-        "terminal"
+        ("terminal", "warning")
     } else {
-        "globe"
+        ("globe", "warning")
     };
     let body: Vec<&str> = paragraphs.collect();
-    let mut card =
-        ui::card().key(format!("confirm{index}")).role("agent.request").tone("warning").icon(icon).head(head);
+    let mut card = ui::card().key(format!("confirm{index}")).role("agent.request").tone(tone).icon(icon).head(head);
     if !body.is_empty() {
         card = card.child(ui::md(body.join("\n\n")).key("body"));
     }
@@ -1327,8 +1330,14 @@ fn confirm_card(index: usize, question: &str) -> Node<Msg> {
         ui::row()
             .key("answers")
             .gap("sm")
-            .child(ui::button("Allow").key("allow").variant("primary").size("sm").on_click(Msg::Confirm(index, true)))
-            .child(ui::button("Deny").key("deny").size("sm").on_click(Msg::Confirm(index, false))),
+            .child(
+                ui::button(ask.yes.clone())
+                    .key("allow")
+                    .variant("primary")
+                    .size("sm")
+                    .on_click(Msg::Confirm(index, true)),
+            )
+            .child(ui::button(ask.no.clone()).key("deny").size("sm").on_click(Msg::Confirm(index, false))),
     )
     .into()
 }
@@ -1791,6 +1800,10 @@ fn facts(t: &Transcript, info: &Info) -> Node<Msg> {
         }
     }
     facts.push(mcp_menu(&info.mcp));
+    if let Some(image) = &info.image {
+        let title = "A newer nightly image of the sandbox, downloading in the background".to_string();
+        facts.push(fact("image", "download", image.clone(), "accent", title));
+    }
     ui::row().key("facts").role("sand.composer.facts").align("center").wrap(true).children(facts).into()
 }
 
@@ -1904,6 +1917,7 @@ mod tests {
             branch: Some("main".into()),
             model: Some("opus".into()),
             effort: Some("high".into()),
+            image: None,
         }
     }
 
@@ -2327,6 +2341,35 @@ mod tests {
         assert_eq!(
             (answers[0].props()["variant"].as_str(), answers[1].props()["variant"].as_str()),
             (Some("quiet"), Some("primary"))
+        );
+    }
+
+    #[test]
+    fn a_newer_image_is_offered_in_a_card_and_shown_in_the_status() {
+        let mut t = Transcript::default();
+        t.turn = Turn::Working;
+        t.confirms = vec![super::super::Confirm::new(
+            "A newer nightly image is available for sandbox 'claude-app'\n\nDownload it?",
+            "Download",
+            "Skip this build",
+        )];
+        let mut info = info();
+        info.image = Some("new image 31%".into());
+        let v = view(&t, &Composer::default(), &info);
+        let card = &region(&v, 1)[0];
+        assert_eq!((card.props()["icon"].as_str(), card.props()["tone"].as_str()), (Some("download"), Some("info")));
+        let answers = card.child_nodes()[1].child_nodes();
+        assert_eq!(
+            (answers[0].props()["text"].as_str(), answers[1].props()["text"].as_str()),
+            (Some("Download"), Some("Skip this build"))
+        );
+        let facts = find(region(&v, 1), "sand.composer.facts").expect("the status facts");
+        assert!(
+            facts.child_nodes().iter().any(|f| f
+                .props()
+                .get("title")
+                .and_then(|t| t.as_str())
+                .is_some_and(|t| t.contains("newer")))
         );
     }
 
