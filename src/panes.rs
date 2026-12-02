@@ -190,6 +190,16 @@ const CARD_CSS: &str = r#"
 [data-id="sa-ask"] {
   position: absolute; left: 14px; right: 26px; top: 10px;
   background: var(--pop-bg); box-shadow: 0 6px 24px rgba(0,0,0,.4);
+  animation: sa-appear 2.2s ease-out;
+}
+/* Noticed when it comes: in from the top, with an amber ring that pulses twice and settles. */
+@keyframes sa-appear {
+  0% { transform: translateY(-8px); opacity: 0; box-shadow: 0 0 0 0 rgb(from var(--warn) r g b / 0%), 0 6px 24px rgba(0,0,0,.4); }
+  12% { transform: none; opacity: 1; box-shadow: 0 0 0 3px rgb(from var(--warn) r g b / 70%), 0 6px 24px rgba(0,0,0,.4); }
+  35% { box-shadow: 0 0 0 7px rgb(from var(--warn) r g b / 0%), 0 6px 24px rgba(0,0,0,.4); }
+  55% { box-shadow: 0 0 0 3px rgb(from var(--warn) r g b / 60%), 0 6px 24px rgba(0,0,0,.4); }
+  80% { box-shadow: 0 0 0 7px rgb(from var(--warn) r g b / 0%), 0 6px 24px rgba(0,0,0,.4); }
+  100% { box-shadow: 0 6px 24px rgba(0,0,0,.4); }
 }
 [data-id="sa-allow"] { background: var(--ok); border-color: var(--ok); color: #fff; }
 [data-id="sa-deny"] { color: var(--bad); box-shadow: inset 0 0 0 1px rgb(from var(--bad) r g b / 45%); }
@@ -214,14 +224,23 @@ fn plugin_version() -> &'static str {
         .unwrap_or_default()
 }
 
-/// Whether Tern lists plugin `sand` ready at this version, from `tern plugin list --json`.
+/// The version of plugin `sand` Tern lists ready, from `tern plugin list --json`.
+fn ready_version(listed: &str) -> Option<String> {
+    let parsed = serde_json::from_str::<Value>(listed).ok()?;
+    parsed["plugins"].as_array()?.iter().find_map(|p| {
+        (p["id"] == PLUGIN_ID && p["status"] == "ready").then(|| p["version"].as_str().unwrap_or_default().to_string())
+    })
+}
+
+/// Whether Tern lists plugin `sand` ready at this version.
 fn plugin_ready(listed: &str) -> bool {
-    let Ok(parsed) = serde_json::from_str::<Value>(listed) else { return false };
-    parsed["plugins"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .any(|p| p["id"] == PLUGIN_ID && p["status"] == "ready" && p["version"].as_str() == Some(plugin_version()))
+    ready_version(listed).as_deref() == Some(plugin_version())
+}
+
+/// Whether two plugin versions speak the same links: the same major version.
+fn same_major(a: &str, b: &str) -> bool {
+    let major = |v: &str| v.split('.').next().unwrap_or_default().to_string();
+    !a.is_empty() && major(a) == major(b)
 }
 
 /// Makes sure Tern runs sand's plugin at this build's version: installs or
@@ -234,9 +253,14 @@ fn ensure_plugin(tern: &Tern) -> Result<(), String> {
     let dir = tern(&["plugin", "dir", "--json"])?;
     let dir: Value = serde_json::from_str(&dir).map_err(|e| format!("tern plugin dir: {e}"))?;
     let plugins = PathBuf::from(dir["dir"].as_str().ok_or("tern plugin dir named no folder")?);
-    // Linked from elsewhere (`tern plugin link`, while developing): not sand's to overwrite.
+    // Linked from elsewhere (`tern plugin link`, while developing): not sand's to
+    // overwrite, and used as it is while it speaks the same links.
     if plugins.join(format!("{PLUGIN_ID}.path")).exists() {
-        return Err(format!("plugin {PLUGIN_ID} is linked at another version; `tern plugin unlink {PLUGIN_ID}`"));
+        let linked = tern(&["plugin", "list", "--json"]).ok().as_deref().and_then(ready_version);
+        return match linked {
+            Some(v) if same_major(&v, plugin_version()) => Ok(()),
+            _ => Err(format!("plugin {PLUGIN_ID} is linked at another version; `tern plugin unlink {PLUGIN_ID}`")),
+        };
     }
     let dir = plugins.join(PLUGIN_ID);
     fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
@@ -323,7 +347,7 @@ impl Card {
         }
         json!({ "id": "sa-ask", "k": "card", "p": {
             "icon": self.icon, "tone": "warning", "head": self.head, "meta": self.meta, "end": "sa-end",
-            "collapsible": true, "collapsed": true, "preview": 3,
+            "collapsible": true, "collapsed": false, "preview": 3,
         }, "c": children })
     }
 
@@ -484,6 +508,10 @@ mod tests {
         assert!(!plugin_ready(&listed("failed: boom", plugin_version())));
         assert!(!plugin_ready(r#"{"plugins":[]}"#));
         assert!(!plugin_ready("not json"));
+        assert_eq!(ready_version(&listed("ready", "1.0.2")).as_deref(), Some("1.0.2"));
+        assert_eq!(ready_version(&listed("failed: boom", "1.0.2")), None);
+        // A linked development copy is used while its major version matches.
+        assert!(same_major("1.0.2", "1.0.0") && !same_major("2.0.0", "1.0.0") && !same_major("", "1.0.0"));
     }
 
     #[test]
@@ -496,7 +524,7 @@ mod tests {
         assert_eq!(card.body.len(), 3);
         let node = card.node(&|said| format!("sand-answer://{said}/t/00"));
         assert_eq!(node["k"], "card");
-        assert_eq!(node["p"]["collapsible"], true);
+        assert_eq!((node["p"]["collapsible"].as_bool(), node["p"]["collapsed"].as_bool()), (Some(true), Some(false)));
         let buttons = &node["c"][0]["c"];
         assert_eq!(buttons[2]["p"]["href"], "sand-answer://allow/t/00");
         assert_eq!(buttons[0]["p"]["href"], "sand-answer://hide/t/00");

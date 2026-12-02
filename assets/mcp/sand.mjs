@@ -73,7 +73,29 @@ const CAPTURE_TOOL = {
   },
 }
 
-const TOOLS = [TOOL, LS_TOOL, CAPTURE_TOOL]
+const RUN_TOOL = {
+  name: 'tern_run',
+  description: "Run a command on the user's own computer (the host), outside this sandbox, in a new floating pane of their Tern terminal, over this session. Use it when the work needs something the sandbox does not have: docker or podman (compose up, logs, ps), the user's local servers and their logs, host-only tools, or the user's own environment. The user approves each command in a card in their terminal; it then keeps running there, and the tool returns the pane's id, whose output tern_capture reads (scrollback true for all of it). One plain line, at most 300 characters; prefer commands that observe (logs -f, ps, status) over ones that change things, and say why in reason.",
+  inputSchema: {
+    type: 'object',
+    properties: {
+      command: { type: 'string', description: 'The command, one line, as the user would type it in their shell.' },
+      cwd: {
+        type: 'string',
+        description:
+          "The directory on the host to run it in: absolute, ~/... for the host user's home, or relative to this " +
+          "sandbox's primary workspace (the default). Host paths of mounted directories are the same as in the sandbox.",
+      },
+      reason: { type: 'string', description: 'One short sentence on why, shown to the user when they are asked.' },
+    },
+    required: ['command'],
+  },
+}
+
+const TOOLS = [TOOL, LS_TOOL, CAPTURE_TOOL, RUN_TOOL]
+
+/** What the agent is told about these tools, when sand asks in Tern (SAND_ASK_ON_HOST). */
+const INSTRUCTIONS = "# Commands on the user's computer (sand)\n\nYou run inside a sandbox. Commands that need the user's own computer, such as docker or podman (compose up, logs, ps), the user's local servers and their logs, or tools only installed on the host, do not work here. When the work needs one, do not give up and do not ask the user to run it by hand: propose it with the tern_run tool. The user approves each command in a card in their terminal; it then runs on their computer in a new pane floating over this session, and tern_capture with the pane id tern_run returns reads its output.\n\nThe user may already have such things open: tern_ls lists the panes of their terminal window (servers, logs, builds), and tern_capture reads one after the user allows it once.\n\nKeep tern_run commands to one plain line, prefer ones that observe over ones that change things, and give the reason in a sentence. Do not use these tools to get around a network access or a mount the user declined."
 
 const text = (t, isError = false) => ({ content: [{ type: 'text', text: t }], isError })
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
@@ -105,6 +127,14 @@ function ternLs() {
   return ask({ kind: 'tern_ls' })
 }
 
+function ternRun(args) {
+  const command = typeof args?.command === 'string' ? args.command.trim() : ''
+  if (command === '') return text('Give the command to run as `command`.', true)
+  const cwd = typeof args.cwd === 'string' && args.cwd.trim() !== '' ? args.cwd.trim() : null
+  const reason = typeof args.reason === 'string' ? args.reason.slice(0, 300) : null
+  return ask({ kind: 'tern_run', command, path: cwd, reason })
+}
+
 function ternCapture(args) {
   const block = typeof args?.block === 'string' || typeof args?.block === 'number' ? String(args.block).trim() : ''
   if (!/^\d+$/.test(block)) return text('Give the pane id from tern_ls as `block`.', true)
@@ -121,6 +151,8 @@ async function call(name, args) {
       return ternLs()
     case CAPTURE_TOOL.name:
       return ternCapture(args ?? {})
+    case RUN_TOOL.name:
+      return ternRun(args ?? {})
     default:
       return undefined
   }
@@ -157,6 +189,7 @@ async function handle(message) {
         protocolVersion: params?.protocolVersion ?? '2025-06-18',
         capabilities: { tools: {} },
         serverInfo: { name: 'sand', version: '1' },
+        ...(process.env.SAND_ASK_ON_HOST === '1' ? { instructions: INSTRUCTIONS } : {}),
       })
     case 'ping':
       return result({})

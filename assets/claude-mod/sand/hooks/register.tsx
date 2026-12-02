@@ -10,7 +10,7 @@
 //   ~/.sand-policy/results/<id>.json  sand: { ok, allowed, message }
 //
 // Its tern_ls and tern_capture tools read the panes of the Tern window sand runs
-// in on the host. They wait for sand's answer (the person is asked before a pane
+// in on the host, and tern_run runs a command there in a new pane. They wait for sand's answer (the person is asked before a pane
 // is read), longer than a hook may run, so the MCP server sand ships beside the
 // mod files the request and waits: `node sand.mjs call <tool> <arguments>`.
 import { atom, read, update } from 'claude-code'
@@ -78,6 +78,25 @@ const CAPTURE_SCHEMA = {
   },
   required: ['block'],
 }
+const RUN_TOOL = 'mcp__sand__tern_run'
+const RUN_DESCRIPTION = "Run a command on the user's own computer (the host), outside this sandbox, in a new floating pane of their Tern terminal, over this session. Use it when the work needs something the sandbox does not have: docker or podman (compose up, logs, ps), the user's local servers and their logs, host-only tools, or the user's own environment. The user approves each command in a card in their terminal; it then keeps running there, and the tool returns the pane's id, whose output tern_capture reads (scrollback true for all of it). One plain line, at most 300 characters; prefer commands that observe (logs -f, ps, status) over ones that change things, and say why in reason."
+const RUN_SCHEMA = {
+  type: 'object',
+  properties: {
+    command: { type: 'string', description: 'The command, one line, as the user would type it in their shell.' },
+    cwd: {
+      type: 'string',
+      description:
+        "The directory on the host to run it in: absolute, ~/... for the host user's home, or relative to this " +
+        "sandbox's primary workspace (the default). Host paths of mounted directories are the same as in the sandbox.",
+    },
+    reason: { type: 'string', description: 'One short sentence on why, shown to the user when they are asked.' },
+  },
+  required: ['command'],
+}
+/** What the agent is told about the Tern tools, when sand asks in Tern. */
+const HOST_CONTEXT = "# Commands on the user's computer (sand)\n\nYou run inside a sandbox. Commands that need the user's own computer, such as docker or podman (compose up, logs, ps), the user's local servers and their logs, or tools only installed on the host, do not work here. When the work needs one, do not give up and do not ask the user to run it by hand: propose it with the tern_run tool. The user approves each command in a card in their terminal; it then runs on their computer in a new pane floating over this session, and tern_capture with the pane id tern_run returns reads its output.\n\nThe user may already have such things open: tern_ls lists the panes of their terminal window (servers, logs, builds), and tern_capture reads one after the user allows it once.\n\nKeep tern_run commands to one plain line, prefer ones that observe over ones that change things, and give the reason in a sentence. Do not use these tools to get around a network access or a mount the user declined."
+
 /** Where sand copies its MCP server, relative to the sandbox home. */
 const MCP_SERVER = '.local/share/sand/mcp/sand.mjs'
 /** Longer than the host dialog waits (five minutes). */
@@ -256,6 +275,10 @@ export const register: Register = on => {
     ]) {
       await $.tool.register({ ...tool, isDeferred: false, isReadOnly: true }).catch(() => undefined)
     }
+    // Not read-only: it runs a command on the host, once the user allows it there.
+    await $.tool
+      .register({ name: 'tern_run', description: RUN_DESCRIPTION, inputSchema: RUN_SCHEMA, isDeferred: false })
+      .catch(() => undefined)
     let isBusy = false
     $.clock.every(1500, () => {
       if (isBusy) return
@@ -306,6 +329,21 @@ export const register: Register = on => {
     const reason = typeof e.reason === 'string' ? e.reason.slice(0, 300) : undefined
     return ternTool($, 'tern_capture', { block, scrollback: e.scrollback === true, reason })
   }).catch(() => ({ deny: 'sand could not be asked.' }))
+
+  on('tool.call', { tool: RUN_TOOL }, ($, e) => {
+    const command = typeof e.command === 'string' ? e.command.trim() : ''
+    if (command === '') return { deny: 'Give the command to run as `command`.' }
+    const cwd = typeof e.cwd === 'string' && e.cwd.trim() !== '' ? e.cwd.trim() : undefined
+    const reason = typeof e.reason === 'string' ? e.reason.slice(0, 300) : undefined
+    return ternTool($, 'tern_run', { command, cwd, reason })
+  }).catch(() => ({ deny: 'sand could not be asked.' }))
+
+  // The agent hears when to use the Tern tools, while sand can ask in Tern.
+  on('prompt.compose', async ($, e, next) => {
+    const composed = await next(e)
+    if (!(await asksOnHost($))) return composed
+    return { sections: [...composed.sections, { id: 'sand:host', text: HOST_CONTEXT, scope: 'session' as const }] }
+  }).catch(($, e, next) => next(e))
 
   on('tool.call', async ($, e, next) => {
     const ran = await next(e)

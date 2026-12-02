@@ -76,6 +76,7 @@ pub fn mcp_server(sandbox_home: &str) -> Value {
         "env": [
             {"name": "SAND_POLICY_DIR", "value": format!("{sandbox_home}/{POLICY_DIR_NAME}")},
             {"name": "SAND_REQUESTS_DIR", "value": format!("{sandbox_home}/{REQUESTS_DIR_NAME}")},
+            {"name": "SAND_ASK_ON_HOST", "value": if panes::asks_in_tern() { "1" } else { "0" }},
         ],
     })
 }
@@ -156,6 +157,9 @@ struct Request {
     block: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     scrollback: Option<bool>,
+    /// For a command to run in a Tern pane on the host (`path` is its directory).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    command: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -590,6 +594,7 @@ impl Worker {
                         reason: None,
                         block: None,
                         scrollback: None,
+                        command: None,
                     };
                     (Asked::Host(host), outcome, request)
                 }
@@ -605,6 +610,7 @@ impl Worker {
                         reason: None,
                         block: None,
                         scrollback: None,
+                        command: None,
                     };
                     (Asked::Host(host), outcome, request)
                 }
@@ -620,6 +626,7 @@ impl Worker {
                         reason: None,
                         block: None,
                         scrollback: None,
+                        command: None,
                     };
                     (Asked::Mount(path), outcome, request)
                 }
@@ -710,6 +717,10 @@ impl Worker {
             Some("tern_capture") => {
                 let block = request.block.as_deref().unwrap_or_default();
                 return self.answer_tern_capture(block, request.scrollback.unwrap_or(false), request.reason.as_deref());
+            }
+            Some("tern_run") => {
+                let command = request.command.as_deref().unwrap_or_default();
+                return self.answer_tern_run(command, request.path.as_deref(), request.reason.as_deref());
             }
             _ => {}
         }
@@ -818,6 +829,86 @@ impl Worker {
             },
             Err(err) => Outcome::failed(format!("tern ls failed: {err}")),
         }
+    }
+
+    /// Runs `command` on the host, outside the sandbox, in a new Tern pane
+    /// beside sand's, once the person allowed it: every command is asked about,
+    /// and the agent may then read the pane it runs in.
+    fn answer_tern_run(&mut self, command: &str, dir: Option<&str>, reason: Option<&str>) -> Outcome {
+        let (Some(_), Some(own)) = (&self.tern, self.own_pane.clone()) else { return not_in_tern() };
+        let command = command.trim();
+        if let Err(why) = runnable(command) {
+            return Outcome::failed(format!("sand does not run that command: {why}"));
+        }
+        // Relative directories are taken from the primary workspace, as mounts are.
+        let state = crate::state::load(&self.dirs, &self.sandbox).ok().flatten();
+        let workspace = state.as_ref().and_then(|s| s.mounts.primary.as_ref()).map(|m| m.path.clone());
+        let base = workspace.unwrap_or_else(|| self.dirs.home.clone());
+        let dir = match dir.map(str::trim).filter(|d| !d.is_empty()) {
+            None => base,
+            Some(d) if d.chars().any(char::is_control) => {
+                return Outcome::failed("that is not a directory path".into());
+            }
+            Some("~") => self.dirs.home.clone(),
+            Some(d) => match d.strip_prefix("~/") {
+                Some(rest) => self.dirs.home.join(rest),
+                None => base.join(d),
+            },
+        };
+        let Some(dir) = dunce::canonicalize(&dir).ok().filter(|d| d.is_dir()) else {
+            return Outcome::failed(format!("{} is not a directory", dir.display()));
+        };
+        let shown = dir.display().to_string();
+        let key = format!("run:{shown}:{command}");
+        if self.declined.get(&key).is_some_and(|at| at.elapsed() < DECLINE_COOLDOWN) {
+            return Outcome::done(format!("running `{command}`: declined on the host a moment ago"));
+        }
+        let mut question = format!(
+            "Sandbox '{}' asks to run a command on this computer, outside the sandbox:\n\n$ {command}\n\n\
+             in {shown}, in a new pane floating over sand's; the agent can read its output.",
+            self.sandbox
+        );
+        if let Some(reason) = reason.map(one_line).filter(|r| !r.is_empty()) {
+            question.push_str(&format!("\n\nThe agent says: \u{201c}{reason}\u{201d}"));
+        }
+        question.push_str("\n\nRun it?");
+        match (self.confirm)(&question) {
+            Answer::Allow => {}
+            Answer::Deny => {
+                self.declined.insert(key, Instant::now());
+                return Outcome::done(format!("running `{command}`: declined on the host"));
+            }
+            Answer::Unavailable(why) => {
+                return Outcome::failed(format!("sand could not ask on the host ({why}); nothing was run"));
+            }
+        }
+        let Some(tern) = &self.tern else { return not_in_tern() };
+        // The user's login shell, so that what they run in their own panes (docker, podman, …) is found.
+        let shell = std::env::var("SHELL").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "/bin/sh".into());
+        let split =
+            tern(&["split", &own, "right", "--json", "--keep-open", "--cwd", &shown, "--", &shell, "-lc", command]);
+        let block = match split {
+            Ok(json) => serde_json::from_str::<Value>(&json).ok().and_then(|v| v["block"].as_u64()),
+            Err(err) => return Outcome::failed(format!("tern split failed: {err}")),
+        };
+        let Some(block) = block else {
+            return Outcome::failed("sand could not read which pane Tern opened".into());
+        };
+        // Floating over sand's pane rather than taking half of it, with the keys
+        // left where they were. Tern opens new panes as splits; this floats it.
+        let id = block.to_string();
+        let _ = tern(&["pip", &id, "--over", &own]);
+        let _ = tern(&["focus", &own]);
+        // The person let it run there: reading what it prints needs no second question.
+        self.readable.insert((block, true));
+        Outcome::read(
+            format!("started `{command}` in pane {block}"),
+            format!(
+                "Started `{command}` in {shown}, in Tern pane {block} floating over sand's, on the user's computer. \
+                 It keeps running there; read its output with tern_capture and block \"{block}\" \
+                 (scrollback true for all of it). The pane stays open after the command ends."
+            ),
+        )
     }
 
     /// The text pane `block` shows, once the person allowed this agent to
@@ -1057,6 +1148,28 @@ fn one_line(text: &str) -> String {
     match words.char_indices().nth(200) {
         Some((at, _)) => format!("{}…", &words[..at]),
         None => words,
+    }
+}
+
+/// Why `command` is not one sand offers to run: it must be shown whole in the
+/// question, so one short line of visible characters, nothing that could hide
+/// part of it (control characters, invisible or direction-changing ones).
+fn runnable(command: &str) -> Result<(), &'static str> {
+    const HIDING: &[char] = &[
+        '\u{00ad}', '\u{061c}', '\u{180e}', '\u{200b}', '\u{200c}', '\u{200d}', '\u{200e}', '\u{200f}', '\u{202a}',
+        '\u{202b}', '\u{202c}', '\u{202d}', '\u{202e}', '\u{2060}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}',
+        '\u{feff}',
+    ];
+    if command.is_empty() {
+        Err("it is empty")
+    } else if command.chars().count() > 300 {
+        Err("it is longer than 300 characters; put it in a script the user can read first")
+    } else if command.contains(['\n', '\r']) {
+        Err("it spans several lines; give one line")
+    } else if command.chars().any(|c| c.is_control() || HIDING.contains(&c)) {
+        Err("it holds control or invisible characters")
+    } else {
+        Ok(())
     }
 }
 
@@ -1301,6 +1414,8 @@ mod tests {
                     {"id":42,"title":"eko2web/eko.log","command":"tail -F eko.log"}]}]}]}"#
                     .into()),
                 ["capture", "42", ..] => Ok(text.into()),
+                ["split", "11", "right", ..] => Ok(r#"{"session": 1, "tab": 2, "block": 77}"#.into()),
+                ["pip", "77", "--over", "11"] | ["focus", "11"] => Ok(String::new()),
                 _ => Err(format!("unexpected tern {}", args.join(" "))),
             }
         });
@@ -1382,11 +1497,90 @@ mod tests {
     }
 
     #[test]
+    fn a_command_runs_in_a_pane_once_the_person_allows_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut worker, asked) = worker(tmp.path(), Answer::Allow);
+        let (tern, calls) = fake_tern("compose output");
+        worker.tern = Some(tern);
+        worker.own_pane = Some("11".into());
+        fs::create_dir_all(tmp.path().join("home/proj")).unwrap();
+        let dir = dunce::canonicalize(tmp.path().join("home/proj")).unwrap();
+
+        let ran = file(
+            &mut worker,
+            "r1",
+            json!({"kind": "tern_run", "command": "docker compose logs -f", "path": "~/proj", "reason": "to see the error"}),
+        );
+        assert_eq!(ran["ok"], true, "{ran}");
+        let text = ran["text"].as_str().unwrap();
+        assert!(text.contains("Tern pane 77") && text.contains("tern_capture"), "{text}");
+        let question = asked.lock().unwrap()[0].clone();
+        assert!(
+            question.starts_with("Sandbox 'claude-proj' asks to run a command on this computer, outside the sandbox:")
+        );
+        assert!(question.contains("\n\n$ docker compose logs -f\n\n") && question.contains(&dir.display().to_string()));
+        assert!(question.contains("\u{201c}to see the error\u{201d}"), "{question}");
+        let split = calls.lock().unwrap().iter().find(|c| c.starts_with("split")).cloned().unwrap();
+        assert!(
+            split.starts_with(&format!("split 11 right --json --keep-open --cwd {} -- ", dir.display())),
+            "{split}"
+        );
+        assert!(split.ends_with(" -lc docker compose logs -f"), "{split}");
+        let after: Vec<String> =
+            calls.lock().unwrap().iter().skip_while(|c| !c.starts_with("split")).skip(1).cloned().collect();
+        assert_eq!(after[..2], ["pip 77 --over 11", "focus 11"], "floated over sand's pane, keys back there");
+
+        // The pane it runs in is the agent's to read, with no second question.
+        let read = file(&mut worker, "c1", json!({"kind": "tern_capture", "block": "77", "scrollback": true}));
+        assert_eq!(read["ok"], false, "the fake lists no pane 77: {read}");
+        assert_eq!(asked.lock().unwrap().len(), 1);
+        assert!(worker.readable.contains(&(77, true)));
+    }
+
+    #[test]
+    fn commands_that_could_hide_part_of_themselves_are_refused_unasked() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut worker, asked) = worker(tmp.path(), Answer::Allow);
+        let (tern, calls) = fake_tern("");
+        worker.tern = Some(tern);
+        worker.own_pane = Some("11".into());
+        let long = "x".repeat(301);
+        for (i, command) in
+            ["", "ls\nrm -rf ~", "echo \u{202e}fdp.exe", "echo a\u{200b}b", "echo \u{1b}[2J", long.as_str()]
+                .iter()
+                .enumerate()
+        {
+            let result = file(&mut worker, &format!("r{i}"), json!({"kind": "tern_run", "command": command}));
+            assert_eq!(result["ok"], false, "{command:?}: {result}");
+        }
+        let missing = file(&mut worker, "rd", json!({"kind": "tern_run", "command": "ls", "path": "/no/such/dir"}));
+        assert!(missing["message"].as_str().unwrap().ends_with("is not a directory"), "{missing}");
+        assert!(asked.lock().unwrap().is_empty());
+        assert!(!calls.lock().unwrap().iter().any(|c| c.starts_with("split")));
+    }
+
+    #[test]
+    fn a_declined_command_does_not_run() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut worker, _) = worker(tmp.path(), Answer::Deny);
+        let (tern, calls) = fake_tern("");
+        worker.tern = Some(tern);
+        worker.own_pane = Some("11".into());
+        // No workspace recorded: commands run in the home directory by default.
+        fs::create_dir_all(tmp.path().join("home")).unwrap();
+        let declined = file(&mut worker, "r1", json!({"kind": "tern_run", "command": "make deploy"}));
+        assert_eq!((declined["ok"].as_bool(), declined["allowed"].as_bool()), (Some(true), Some(false)));
+        let again = file(&mut worker, "r2", json!({"kind": "tern_run", "command": "make deploy"}));
+        assert!(again["message"].as_str().unwrap().ends_with("a moment ago"), "{again}");
+        assert!(!calls.lock().unwrap().iter().any(|c| c.starts_with("split")));
+    }
+
+    #[test]
     fn without_tern_on_the_host_panes_are_refused() {
         let tmp = tempfile::tempdir().unwrap();
         let (mut worker, asked) = worker(tmp.path(), Answer::Allow);
-        for (id, kind) in [("l1", "tern_ls"), ("c1", "tern_capture")] {
-            let result = file(&mut worker, id, json!({"kind": kind, "block": "42"}));
+        for (id, kind) in [("l1", "tern_ls"), ("c1", "tern_capture"), ("r1", "tern_run")] {
+            let result = file(&mut worker, id, json!({"kind": kind, "block": "42", "command": "ls"}));
             assert_eq!(result["ok"], false);
             assert!(result["message"].as_str().unwrap().contains("does not run in a Tern pane"), "{result}");
         }
@@ -1458,7 +1652,7 @@ mod tests {
         server.wait().unwrap();
         let names: Vec<&str> =
             answers[0]["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert_eq!(names, ["request_mount", "tern_ls", "tern_capture"]);
+        assert_eq!(names, ["request_mount", "tern_ls", "tern_capture", "tern_run"]);
         assert_eq!(answers[1]["result"]["content"][0]["text"], "pane 42, scrollback Some(true)");
         assert_eq!(answers[1]["result"]["isError"], false);
 

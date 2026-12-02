@@ -122,7 +122,7 @@ test('the agent asks to mount a directory, the user picks read-only, and the res
   })
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
-  expect(registered).toEqual(['request_mount', 'tern_ls', 'tern_capture'])
+  expect(registered).toEqual(['request_mount', 'tern_ls', 'tern_capture', 'tern_run'])
 
   // The command line's syntax: the suffix names the mode.
   const ran = await $.tool.call({ tool: 'mcp__sand__request_mount', path: '~/notes:ro', reason: 'the user asked' })
@@ -208,4 +208,42 @@ test("when sand asks in its Tern dialog, blocked hosts and mounts go to it at on
   expect(await ui.findAll({ type: 'Button' })).toHaveLength(0)
   expect(await ui.findAll({ type: 'Text', text: /answer in sand's dialog/ })).toHaveLength(2)
   await ui.unmount()
+})
+
+const COMPOSE = {
+  model: 'claude-opus-5-5',
+  promptModel: 'claude-opus-5-5',
+  surfaces: ['terminal'],
+  tools: [],
+  outputStyle: null,
+  traits: [],
+} as const
+const engineSections = (on: On) =>
+  on('prompt.compose', () => ({ sections: [{ id: 'intro', text: 'You are Claude Code.', scope: 'shared' as const }] }))
+
+test('tern_run goes through sand, and the agent hears about the host tools only while sand asks in Tern', async ($, on) => {
+  bridge(on, {}, [], [], { SAND_ASK_ON_HOST: '1' })
+  engineSections(on)
+  const runs: (readonly string[])[] = []
+  on('process.run', (_, e) => {
+    runs.push(e.argv)
+    const answer = { content: [{ type: 'text', text: 'Started `docker compose logs -f` in Tern pane 77' }], isError: false }
+    return { value: { exitCode: 0, stdout: JSON.stringify(answer), stderr: '' } }
+  })
+  const ran = await $.tool.call({ tool: 'mcp__sand__tern_run', command: ' docker compose logs -f ', reason: 'the error' })
+  expect(ran.result).toMatch(/Tern pane 77/)
+  expect(runs[0]?.slice(2)).toEqual(['call', 'tern_run', JSON.stringify({ command: 'docker compose logs -f', reason: 'the error' })])
+  expect((await $.tool.call({ tool: 'mcp__sand__tern_run', command: '' })).deny).toBe('Give the command to run as `command`.')
+
+  const composed = await $.prompt.compose(COMPOSE)
+  const host = composed.sections.find(s => s.id === 'sand:host')
+  expect(host?.text).toMatch(/tern_run/)
+  expect(host?.scope).toBe('session')
+})
+
+test('outside Tern the agent is not told about the host tools', async ($, on) => {
+  bridge(on, {})
+  engineSections(on)
+  const composed = await $.prompt.compose(COMPOSE)
+  expect(composed.sections.map(s => s.id)).toEqual(['intro'])
 })

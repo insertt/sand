@@ -24,7 +24,8 @@ What it gives you on top of `sbx run`:
   from a second terminal, from a prompt inside Claude Code, or from
   [Tern](#tern);
 - in Tern, the agent can read the other panes of your window (a server log, a
-  build) once you allow it, see [Reading Tern panes](#reading-tern-panes);
+  build) once you allow it, and run commands the sandbox lacks in a pane of
+  their own once you approve each, see [Reading Tern panes](#reading-tern-panes);
 - ACP for [editors](#editors) (Zed, JetBrains, Tern), with Google Vertex AI as
   an [authentication](#authentication) option.
 
@@ -631,8 +632,7 @@ the agent's UI, which stays in sight and usable around it. The card says what
 is asked and by which sandbox, with any command as code and the agent's
 reason; a long one folds to three lines with a button for the rest. Deny and
 Allow answer it; minimize shrinks it to a pulsing icon at the pane's top
-right, which brings it back. While the pointer is on the pane but not on the
-card, the card fades, so more of the agent shows. A session sand draws
+right, which brings it back. A session sand draws
 natively asks in a card in its own transcript instead.
 
 The card is a surface sand writes into its pane; sand never reads the pane's
@@ -674,6 +674,28 @@ away. With `--name`, `--scratch`,
 or agent arguments, the terminal UI opens instead. To always get the terminal
 UI, add the agent's id to `agents.keep_tui` in Tern's settings.
 
+
+### Running commands on the host
+
+`tern_run` lets the agent propose a command that cannot run in the sandbox,
+such as `docker compose logs -f`, the user's local servers or tools only
+installed on the host. Each command is asked about in the card, which shows
+it whole with its directory and the agent's reason and says it runs on your
+computer, outside the sandbox; nothing is remembered between commands. On
+Allow it runs through your login shell in a new Tern pane floating over
+sand's (picture in picture), which stays open after it ends, and the agent gets that pane's id: it reads
+the output with `tern_capture`, without a second question for that pane.
+The directory defaults to the primary workspace; `~/…` and paths relative to
+the workspace work as for mounts. A command must be one line of at most 300
+characters, without control, invisible or direction-changing characters, so
+that nothing in it can hide from the card; anything else is refused without
+asking. A declined command is not asked about again for a moment.
+
+While sand asks in Tern, the agent is also told, in Claude Code's system
+prompt (from the mod) or in the MCP server's instructions over ACP, to reach
+for `tern_run` when something it needs is not in the sandbox rather than ask
+you to run it by hand, and for `tern_ls` and `tern_capture` to read what you
+already have open.
 ## Configuration
 
 `sand` reads `config.toml` from the platform config directory
@@ -757,7 +779,7 @@ Windows; a published release builds and attaches the executables.
 
 The Claude Code mod that `sand` ships into sandboxes lives in
 `assets/claude-mod/sand`, and the MCP server that gives ACP agents
-`request_mount`, `tern_ls` and `tern_capture` in `assets/mcp/sand.mjs`; both
+`request_mount`, `tern_ls`, `tern_capture` and `tern_run` in `assets/mcp/sand.mjs`; both
 are compiled into the binary. The mod's Tern tools run that server's
 `call` mode (`node sand.mjs call <tool> <arguments>`), since a hook may not
 wait minutes for the answer. The Tern plugin that answers sand's cards is in

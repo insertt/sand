@@ -1,7 +1,7 @@
 schema = 1
 id = "sand"
 name = "sand"
-version = "1.0.0"
+version = "1.0.2"
 description = "Answers the cards sand draws in its pane to ask about a host to allow, a directory to mount or a pane to read. Installed and updated by sand."
 icon = "shield"
 window = "window.luau"
