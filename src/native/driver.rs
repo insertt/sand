@@ -127,7 +127,7 @@ pub struct Driver {
 /// Opens the surface, with sand's stylesheet for the composer.
 pub fn open(session: &mut Session<Msg>, info: &Info) -> Result<Surface> {
     let title = format!("{} · {}", info.product, info.sandbox);
-    let sf = session.open(SurfaceOptions::inline().title(title).role("sand.session"))?;
+    let sf = session.open(SurfaceOptions::inline().title(title).role("sand.session").chat(true))?;
     session.stylesheet(sf, "sand", Some(STYLE))?;
     Ok(sf)
 }

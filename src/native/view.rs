@@ -1543,11 +1543,11 @@ fn composer_node(t: &Transcript, composer: &Composer, info: &Info) -> Node<Msg> 
     if let Some(range) = commands::recognized(&composer.draft, &t.commands) {
         let utf16 = |at: usize| composer.draft[..at].encode_utf16().count();
         let s = "accent strong".to_string();
-        decor.push(ui::Decor { from: utf16(range.start), to: utf16(range.end), s, fx: None });
+        decor.push(ui::Decor { from: utf16(range.start), to: utf16(range.end), s, fx: None, blob: None });
     }
     // Pastes' placeholders in bold, to tell them from typed text.
     for (from, to) in composer.placeholders_utf16() {
-        decor.push(ui::Decor { from, to, s: "strong".to_string(), fx: None });
+        decor.push(ui::Decor { from, to, s: "strong".to_string(), fx: None, blob: None });
     }
     let editor = if decor.is_empty() { editor } else { editor.decor(decor) };
     // The rest of the highlighted command, faint after the caret.
