@@ -418,7 +418,8 @@ mod tests {
         assert!(!wt.branch.contains("sand"));
         assert_eq!(git(&wt.path, &["branch", "--show-current"]).unwrap(), wt.branch);
         // git lists it, wherever it lives.
-        assert!(git(&f.repo, &["worktree", "list"]).unwrap().contains(&wt.path.to_string_lossy().into_owned()));
+        let listed = git(&f.repo, &["worktree", "list", "--porcelain"]).unwrap();
+        assert!(listed.lines().filter_map(|l| l.strip_prefix("worktree ")).any(|p| same_path(Path::new(p), &wt.path)));
         let (path, branch) = (wt.path.clone(), wt.branch.clone());
         assert!(matches!(wt.close().unwrap(), Closed::Removed));
         assert!(!path.exists() && !branch_exists(&f.repo, &branch));
