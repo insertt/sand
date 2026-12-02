@@ -230,6 +230,17 @@ pub fn handed_over(dirs: &Dirs, sandbox: &str) -> bool {
     is_held(&dirs.locks_dir().join(format!("{sandbox}.handoff")))
 }
 
+/// Holds `path` for as long as the returned file is open, or `None` when
+/// another process holds it.
+pub fn try_hold(path: &Path) -> Result<Option<File>> {
+    let file = open(path)?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(e)) => Err(e).with_context(|| format!("locking {}", path.display())),
+    }
+}
+
 /// Holds `path` for as long as the returned file is open, waiting for it.
 pub fn hold(path: &Path) -> Result<File> {
     let file = open(path)?;
@@ -237,7 +248,7 @@ pub fn hold(path: &Path) -> Result<File> {
     Ok(file)
 }
 
-fn is_held(path: &Path) -> bool {
+pub fn is_held(path: &Path) -> bool {
     let Ok(file) = OpenOptions::new().write(true).open(path) else { return false };
     matches!(file.try_lock(), Err(TryLockError::WouldBlock))
 }

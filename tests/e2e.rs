@@ -838,6 +838,83 @@ fn sessions_share_a_sandbox_but_never_lose_it_to_a_recreate() {
     assert_eq!(starting(&env.take_log(), "rm"), vec!["rm --force codex-proj"]);
 }
 
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git").arg("-C").arg(dir).args(args).output().unwrap();
+    assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+fn init_repo(dir: &Path) {
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &["config", "user.email", "t@example.com"],
+        &["config", "user.name", "T"],
+        &["config", "commit.gpgsign", "false"],
+    ] {
+        git(dir, args);
+    }
+    fs::write(dir.join("a.txt"), "a").unwrap();
+    git(dir, &["add", "."]);
+    git(dir, &["commit", "-q", "-m", "first"]);
+}
+
+#[test]
+fn worktree_sessions_run_in_a_worktree_of_their_own() {
+    let env = Env::new();
+    // Outside a repository there is nothing to make a worktree of, and nothing is touched.
+    let err = env.fails(&["codex", "--worktree"]);
+    assert!(err.contains("not in one"), "{err}");
+    assert!(env.take_log().is_empty());
+
+    init_repo(&env.proj);
+    let worktrees = env.sandbox_dir("codex-proj").join("worktrees");
+    let wt = worktrees.join("fix-login");
+    let gate = env.root.join("gate");
+    let held = start_held(&env, &["codex", "--worktree=fix/login"], &gate);
+    let log = env.take_log();
+    // Its directory is mounted at the same path, and the agent starts in its worktree.
+    assert!(has(&log, &format!("mount codex-proj {}:{}:rw", env.p(&worktrees), env.p(&worktrees))), "{log:?}");
+    assert!(has(&log, &format!("run --name codex-proj --workdir {}", env.p(&wt))), "{log:?}");
+    assert_eq!(git(&wt, &["branch", "--show-current"]), "fix/login");
+    assert!(git(&env.proj, &["worktree", "list"]).contains(&env.p(&wt)));
+    // Nothing in git names sand.
+    assert!(!git(&env.proj, &["config", "--local", "--list"]).contains("sand"));
+
+    // Work the agent leaves keeps the worktree, and a later session carries on in it.
+    fs::write(wt.join("b.txt"), "b").unwrap();
+    fs::write(&gate, "").unwrap();
+    let out = held.wait_with_output().unwrap();
+    assert!(out.status.success());
+    let text = String::from_utf8_lossy(&out.stderr);
+    assert!(text.contains("worktree kept") && text.contains("1 changed file"), "{text}");
+    assert!(wt.join("b.txt").exists());
+    let listed = String::from_utf8_lossy(&env.ok(&["worktree", "ls", "codex"]).stdout).into_owned();
+    assert!(listed.contains("fix-login  fix/login  1 changed file"), "{listed}");
+    let err = env.fails(&["worktree", "rm", "fix-login", "codex"]);
+    assert!(err.contains("--force"), "{err}");
+
+    // A recreate keeps the worktree that holds work.
+    env.ok(&["codex", "--force-recreate"]);
+    assert!(wt.join("b.txt").exists());
+
+    // Once the work is gone the worktree goes when its session ends, with the branch sand made.
+    fs::remove_file(wt.join("b.txt")).unwrap();
+    env.take_log();
+    let out = env.ok(&["codex", "--worktree=fix/login"]);
+    assert!(has(&env.take_log(), &format!("run --name codex-proj --workdir {}", env.p(&wt))));
+    assert!(stderr(&out).contains("held nothing and was removed"), "{}", stderr(&out));
+    assert!(!wt.exists());
+    assert!(git(&env.proj, &["branch", "--list", "fix/login"]).is_empty());
+
+    // Without a name it gets a fresh one, on a branch of the same name.
+    let out = env.ok(&["codex", "--worktree"]);
+    let log = env.take_log();
+    let run = starting(&log, "run").pop().unwrap();
+    let dir = run.rsplit('/').next().unwrap();
+    assert!(dir.contains('-') && !dir.contains("sand"), "{run}");
+    assert!(stderr(&out).contains(&format!("on branch {dir}")), "{}", stderr(&out));
+}
+
 #[test]
 fn acp_mode_keeps_stdout_clean_and_merges_without_asking() {
     let env = Env::new();

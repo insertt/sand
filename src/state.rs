@@ -94,24 +94,31 @@ pub fn update(dirs: &Dirs, name: &str, change: impl FnOnce(&mut SandboxState)) -
 }
 
 /// Forgets a sandbox. History lives in its own subdirectory and is only
-/// removed when `keep_history` is false.
+/// removed when `keep_history` is false. Session worktrees that still hold
+/// work are never removed here (see `worktree::clean_up`).
 pub fn forget(dirs: &Dirs, name: &str, keep_history: bool) -> Result<()> {
     let dir = dirs.sandbox_dir(name);
     if !dir.exists() {
         return Ok(());
     }
-    if !keep_history {
+    let history = dirs.history_dir(name);
+    let worktrees = [dirs.worktrees_dir(name), dirs.worktree_records_dir(name)];
+    let worktrees_left = has_entries(&worktrees[0]);
+    if !keep_history && !worktrees_left {
         return fs::remove_dir_all(&dir).with_context(|| format!("removing {}", dir.display()));
     }
-    let history = dirs.history_dir(name);
     for entry in fs::read_dir(&dir)? {
         let path = entry?.path();
-        if path == history {
+        if (keep_history && path == history) || (worktrees_left && worktrees.contains(&path)) {
             continue;
         }
         remove_any(&path)?;
     }
     Ok(())
+}
+
+fn has_entries(dir: &Path) -> bool {
+    fs::read_dir(dir).is_ok_and(|mut entries| entries.next().is_some())
 }
 
 pub fn remove_any(path: &Path) -> Result<()> {
@@ -235,6 +242,22 @@ mod tests {
         assert!(load(&dirs, "s1").unwrap().is_none());
         assert!(dirs.history_dir("s1").join("projects").exists());
         assert!(!dirs.runtime_dir("s1").exists());
+        forget(&dirs, "s1", false).unwrap();
+        assert!(!dirs.sandbox_dir("s1").exists());
+    }
+
+    #[test]
+    fn forget_keeps_worktrees_that_are_left() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dirs = dirs(tmp.path());
+        save(&dirs, &state("s1", "/p")).unwrap();
+        fs::create_dir_all(dirs.worktrees_dir("s1").join("brave-otter")).unwrap();
+        fs::create_dir_all(dirs.worktree_records_dir("s1")).unwrap();
+        fs::create_dir_all(dirs.history_dir("s1")).unwrap();
+        forget(&dirs, "s1", false).unwrap();
+        assert!(load(&dirs, "s1").unwrap().is_none() && !dirs.history_dir("s1").exists());
+        assert!(dirs.worktrees_dir("s1").join("brave-otter").exists() && dirs.worktree_records_dir("s1").exists());
+        fs::remove_dir(dirs.worktrees_dir("s1").join("brave-otter")).unwrap();
         forget(&dirs, "s1", false).unwrap();
         assert!(!dirs.sandbox_dir("s1").exists());
     }

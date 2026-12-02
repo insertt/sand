@@ -18,7 +18,7 @@ use dialoguer::{MultiSelect, Select};
 
 use crate::acp;
 use crate::args;
-use crate::cli::{ConflictChoice, MountArgs, RunArgs};
+use crate::cli::{ConflictChoice, MountArgs, RunArgs, WorktreeCommand};
 use crate::config::{Attach, Config, StatuslineKind};
 use crate::harness::{self, Profile};
 use crate::image;
@@ -37,6 +37,7 @@ use crate::sync;
 use crate::template;
 use crate::update;
 use crate::vertex;
+use crate::worktree::{self, Worktree};
 
 /// Set while the agent owns the terminal: Ctrl-C then belongs to the agent and
 /// sand must survive it to clean up afterwards.
@@ -409,6 +410,7 @@ fn has_files(dir: &Path) -> bool {
 fn remove_sandbox(sbx: &Sbx, dirs: &Dirs, name: &str, keep_history: bool) -> Result<()> {
     log::step(format!("Removing sandbox '{name}'"));
     sbx.run(args!["rm", "--force", name])?;
+    clean_up_worktrees(dirs, name);
     state::forget(dirs, name, keep_history)?;
     if keep_history {
         log::ok("removed; conversation history is preserved for the new sandbox");
@@ -416,6 +418,24 @@ fn remove_sandbox(sbx: &Sbx, dirs: &Dirs, name: &str, keep_history: bool) -> Res
         log::ok("removed, including its conversation history");
     }
     Ok(())
+}
+
+/// Removes the sandbox's session worktrees that hold nothing; the others stay,
+/// and a sandbox made again with the same name finds them.
+fn clean_up_worktrees(dirs: &Dirs, name: &str) {
+    if !dirs.worktrees_dir(name).exists() {
+        return;
+    }
+    let Some(primary) = state::load(dirs, name).ok().flatten().and_then(|s| s.mounts.primary) else { return };
+    for kept in worktree::clean_up(dirs, name, &primary.path) {
+        log::info(format!(
+            "worktree '{}' is kept: it holds {} ({}; `sand worktree rm {}` removes it)",
+            kept.name,
+            kept.work.describe(),
+            kept.path.display(),
+            kept.name
+        ));
+    }
 }
 
 /// The `--dedicated-scratch` sandbox of this run, while it still has to be removed.
@@ -709,16 +729,24 @@ fn apply_plan(sbx: &Sbx, dirs: &Dirs, state: &mut SandboxState, plan: Plan) -> R
 /// Mounts sand's own directories: the runtime dir (status line, staged config),
 /// the network-prompt bridge and, unless the sandbox is disposable, host-backed
 /// history directories.
+/// With `worktrees`, also the directory of the session worktrees, at the same
+/// path as on the host.
 fn ensure_internal_mounts(
     sbx: &Sbx,
     dirs: &Dirs,
     config: &Config,
     profile: &Profile,
     state: &mut SandboxState,
+    worktrees: bool,
 ) -> Result<()> {
     let home = config.sandbox_home();
     let runtime = dirs.runtime_dir(&state.name);
     let mut wanted = vec![(runtime, format!("{home}/{RUNTIME_DIR_NAME}"), Mode::Ro)];
+    let worktrees_dir = dirs.worktrees_dir(&state.name);
+    if worktrees || state.internal_mounts.iter().any(|m| Path::new(&m.host) == worktrees_dir) {
+        let target = container_path(&worktrees_dir.to_string_lossy());
+        wanted.push((worktrees_dir, target, Mode::Rw));
+    }
     if profile.network_prompts {
         wanted.push((dirs.policy_dir(&state.name), format!("{home}/{POLICY_DIR_NAME}"), Mode::Ro));
         wanted.push((dirs.requests_dir(&state.name), format!("{home}/{REQUESTS_DIR_NAME}"), Mode::Rw));
@@ -743,11 +771,27 @@ fn ensure_internal_mounts(
         return Ok(());
     }
     log::step("Mounting sand's own directories");
-    let targets = missing.iter().map(|m| shell_quote(&m.target)).collect::<Vec<_>>().join(" ");
-    sbx.exec_sh(&state.name, &format!("mkdir -p {targets}"))?;
+    let worktrees_dir = dirs.worktrees_dir(&state.name);
+    let (outside, home): (Vec<&InternalMount>, Vec<&InternalMount>) =
+        missing.iter().partition(|m| Path::new(&m.host) == worktrees_dir);
+    let quoted =
+        |mounts: &[&InternalMount]| mounts.iter().map(|m| shell_quote(&m.target)).collect::<Vec<_>>().join(" ");
+    if !home.is_empty() {
+        sbx.exec_sh(&state.name, &format!("mkdir -p {}", quoted(&home)))?;
+    }
+    // The worktrees' path is outside the sandbox user's home, where it may not create it.
+    if !outside.is_empty() {
+        let targets = quoted(&outside);
+        sbx.exec_sh(
+            &state.name,
+            &format!("mkdir -p {targets} 2>/dev/null || {{ sudo -n mkdir -p {targets} && sudo -n chown \"$(id -u):$(id -g)\" {targets}; }}"),
+        )?;
+    }
     for mount in missing {
         let what = if mount.target.ends_with(POLICY_DIR_NAME) || mount.target.ends_with(REQUESTS_DIR_NAME) {
             "network prompts"
+        } else if Path::new(&mount.host) == worktrees_dir {
+            "worktrees"
         } else if mount.mode == Mode::Ro {
             "status"
         } else {
@@ -895,6 +939,8 @@ fn tern_handoff(
     let here = Mount::parse(".", cwd, &dirs.home).ok().map(|m| m.path);
     let reason = if req.kind != Kind::Project {
         Some("a scratch sandbox")
+    } else if args.worktree.is_some() {
+        Some("--worktree")
     } else if args.name.is_some() {
         Some("--name")
     } else if req.mounts.primary.as_ref().map(|m| &m.path) != here.as_ref() {
@@ -976,6 +1022,11 @@ pub fn run(args: RunArgs, dirs: &Dirs, config: &Config) -> Result<i32> {
         Some(primary) => format!("{} on {}", profile.name, primary.path.display()),
         None => format!("{} scratch session", profile.name),
     };
+    // Fails early, before anything changes, when there can be no worktree.
+    if args.worktree.is_some() {
+        let Some(primary) = &req.mounts.primary else { bail!("--worktree needs a project directory") };
+        worktree::repo_of(&primary.path)?;
+    }
     let setup = lock::setup(dirs, &req.name)?;
 
     // Tern's chat, opened by a session that has just set this sandbox up.
@@ -1195,7 +1246,7 @@ pub fn run(args: RunArgs, dirs: &Dirs, config: &Config) -> Result<i32> {
     log::ok("sandbox is running");
 
     apply_plan(&sbx, dirs, &mut state, plan)?;
-    ensure_internal_mounts(&sbx, dirs, config, profile, &mut state)?;
+    ensure_internal_mounts(&sbx, dirs, config, profile, &mut state, args.worktree.is_some())?;
 
     if !load_mcp.is_empty() {
         log::step(format!("Attaching MCP servers: {}", load_mcp.join(", ")));
@@ -1251,16 +1302,30 @@ pub fn run(args: RunArgs, dirs: &Dirs, config: &Config) -> Result<i32> {
     if let Some(handoff) = handoff.filter(|_| !shell && !native::active()) {
         return open_in_tern(handoff, dirs, profile, &state, setup, keep_alive);
     }
+    let worktree = match args.worktree() {
+        Some(requested) => Some(open_worktree(dirs, &state, requested)?),
+        None => None,
+    };
+    let description = match &worktree {
+        Some(wt) => format!("{description}, in worktree {}", wt.name),
+        None => description,
+    };
     let session = lock::attach(dirs, &state.name, &description)?;
     // Others may set the sandbox up again from here on: it is ready.
     drop(setup);
+    let workdir = worktree.as_ref().map(|wt| wt.path.as_path());
     let code = if shell {
-        attach_shell(&sbx, profile, &state, keep_alive)?.code().unwrap_or(1)
+        attach_shell(&sbx, profile, &state, workdir, keep_alive).map(|s| s.code().unwrap_or(1))
     } else if native::active() {
-        attach_native(&sbx, dirs, config, profile, &state, keep_alive)?
+        attach_native(&sbx, dirs, config, profile, &state, workdir, keep_alive)
     } else {
-        attach(&sbx, dirs, Some(config), &args, profile, &state, Some(keep_alive))?.code().unwrap_or(1)
+        attach(&sbx, dirs, Some(config), &args, profile, &state, workdir, Some(keep_alive))
+            .map(|s| s.code().unwrap_or(1))
     };
+    if let Some(wt) = worktree {
+        close_worktree(wt, &profile.name);
+    }
+    let code = code?;
     // Before the disposal, which looks for other sessions.
     drop(session);
     if disposal.is_some() {
@@ -1424,25 +1489,26 @@ impl Helpers {
 
 /// Runs the chat on the native surface that showed setup: sand starts the
 /// agent's ACP server and is its client. `keep_alive` is let go once it ends.
+#[allow(clippy::too_many_arguments)]
 fn attach_native(
     sbx: &Sbx,
     dirs: &Dirs,
     config: &Config,
     profile: &Profile,
     state: &SandboxState,
+    workdir: Option<&Path>,
     keep_alive: KeepAlive,
 ) -> Result<i32> {
     log::step(format!("Starting {}", crate::tern::product_name(&profile.name)));
+    let workspace = workdir.map(Path::to_path_buf).or_else(|| state.mounts.primary.as_ref().map(|m| m.path.clone()));
     let spec = native::ChatSpec {
         sbx: sbx.clone(),
-        launch: acp_launch(profile, state),
+        launch: acp_launch(profile, state, workdir),
         log: dirs.runtime_dir(&state.name).join("acp-agent.log"),
         paths: acp::PathMap::new(&state.mounts),
-        cwd: state
-            .mounts
-            .primary
+        cwd: workspace
             .as_ref()
-            .map(|m| container_path(&m.path.to_string_lossy()))
+            .map(|p| container_path(&p.to_string_lossy()))
             .unwrap_or_else(|| config.sandbox_home().to_string()),
         profile: profile.clone(),
         sandbox: state.name.clone(),
@@ -1452,7 +1518,7 @@ fn attach_native(
         } else {
             serde_json::json!([])
         },
-        workspace: state.mounts.primary.as_ref().map(|m| m.path.clone()),
+        workspace,
         mounts: {
             let (dirs, name) = (dirs.clone(), state.name.clone());
             Arc::new(move || {
@@ -1484,12 +1550,18 @@ fn attach_native(
     Ok(code)
 }
 
-/// `sbx exec` of the harness's ACP server, in the primary workspace.
-fn acp_launch(profile: &Profile, state: &SandboxState) -> Vec<OsString> {
+/// Where a session starts: `workdir` (its worktree) when given, else the primary workspace.
+fn start_dir(state: &SandboxState, workdir: Option<&Path>) -> Option<String> {
+    let dir = workdir.or_else(|| state.mounts.primary.as_ref().map(|m| m.path.as_path()))?;
+    Some(container_path(&dir.to_string_lossy()))
+}
+
+/// `sbx exec` of the harness's ACP server, in `workdir` or the primary workspace.
+fn acp_launch(profile: &Profile, state: &SandboxState, workdir: Option<&Path>) -> Vec<OsString> {
     let command = profile.acp_command.iter().map(|w| shell_quote(w)).collect::<Vec<_>>().join(" ");
     let mut cmd = args!["exec", "-i"];
-    if let Some(primary) = &state.mounts.primary {
-        cmd.extend(args!["--workdir", container_path(&primary.path.to_string_lossy())]);
+    if let Some(dir) = start_dir(state, workdir) {
+        cmd.extend(args!["--workdir", dir]);
     }
     let env = vertex_env(profile, &state.name).map(|pair| format!("{} ", shell_quote(&pair))).unwrap_or_default();
     cmd.extend(args![&state.name, "bash", "-lc", format!("{env}exec {command}")]);
@@ -1505,12 +1577,12 @@ fn log_summary(summary: &network::Summary) {
     }
 }
 
-/// `sbx exec` of an interactive login shell, in the primary workspace, with
-/// the environment the agent would get (`env` pairs).
-fn shell_launch(state: &SandboxState, env: Vec<String>) -> Vec<OsString> {
+/// `sbx exec` of an interactive login shell, in `workdir` or the primary
+/// workspace, with the environment the agent would get (`env` pairs).
+fn shell_launch(state: &SandboxState, workdir: Option<&Path>, env: Vec<String>) -> Vec<OsString> {
     let mut cmd = args!["exec", "-it"];
-    if let Some(primary) = &state.mounts.primary {
-        cmd.extend(args!["--workdir", container_path(&primary.path.to_string_lossy())]);
+    if let Some(dir) = start_dir(state, workdir) {
+        cmd.extend(args!["--workdir", dir]);
     }
     cmd.push(OsString::from(&state.name));
     if !env.is_empty() {
@@ -1523,7 +1595,13 @@ fn shell_launch(state: &SandboxState, env: Vec<String>) -> Vec<OsString> {
 
 /// Opens a shell in the sandbox instead of the agent and waits for it to
 /// exit. `keep_alive` is let go once it does.
-fn attach_shell(sbx: &Sbx, profile: &Profile, state: &SandboxState, keep_alive: KeepAlive) -> Result<ExitStatus> {
+fn attach_shell(
+    sbx: &Sbx,
+    profile: &Profile,
+    state: &SandboxState,
+    workdir: Option<&Path>,
+    keep_alive: KeepAlive,
+) -> Result<ExitStatus> {
     log::step(format!("Opening a shell in sandbox '{}'", state.name));
     log::info(format!(
         "the agent is not started; exit the shell to end the session, or `sand {} --resume --no-shell` to open the agent",
@@ -1532,7 +1610,7 @@ fn attach_shell(sbx: &Sbx, profile: &Profile, state: &SandboxState, keep_alive: 
     let mut env: Vec<String> = vertex_env(profile, &state.name).into_iter().collect();
     env.extend(terminal_env(|name| env::var(name).ok()));
     IN_SESSION.store(true, Ordering::SeqCst);
-    let status = sbx.attach(shell_launch(state, env));
+    let status = sbx.attach(shell_launch(state, workdir, env));
     IN_SESSION.store(false, Ordering::SeqCst);
     drop(keep_alive);
     let status = status?;
@@ -1540,8 +1618,10 @@ fn attach_shell(sbx: &Sbx, profile: &Profile, state: &SandboxState, keep_alive: 
     Ok(status)
 }
 
-/// Starts the agent (its terminal UI, or its ACP server in ACP mode) and
-/// waits for it. `keep_alive` is let go once the agent ends.
+/// Starts the agent (its terminal UI, or its ACP server in ACP mode) in
+/// `workdir` or the primary workspace and waits for it. `keep_alive` is let
+/// go once the agent ends.
+#[allow(clippy::too_many_arguments)]
 fn attach(
     sbx: &Sbx,
     dirs: &Dirs,
@@ -1549,6 +1629,7 @@ fn attach(
     args: &RunArgs,
     profile: &Profile,
     state: &SandboxState,
+    workdir: Option<&Path>,
     keep_alive: Option<KeepAlive>,
 ) -> Result<ExitStatus> {
     let launch = if args.acp {
@@ -1561,10 +1642,13 @@ fn attach(
         }
         let command = profile.acp_command.iter().map(|w| shell_quote(w)).collect::<Vec<_>>().join(" ");
         log::step(format!("Starting ACP agent: {command}"));
-        acp_launch(profile, state)
+        acp_launch(profile, state, workdir)
     } else {
         log::step(format!("Starting {} (bypass permissions)", profile.name));
         let mut cmd = args!["run", "--name", &state.name];
+        if let Some(dir) = workdir {
+            cmd.extend(args!["--workdir", container_path(&dir.to_string_lossy())]);
+        }
         // sbx only sets the variable itself in sandboxes created after the secret.
         if let Some(pair) = vertex_env(profile, &state.name) {
             cmd.extend(args!["-e", pair]);
@@ -1631,7 +1715,7 @@ fn attach_prepared(
     let _session = lock::attach(dirs, &state.name, description)?;
     drop(setup);
     let sbx = Sbx::prepared(false);
-    let status = attach(&sbx, dirs, None, args, profile, state, None)?;
+    let status = attach(&sbx, dirs, None, args, profile, state, None, None)?;
     Ok(status.code().unwrap_or(1))
 }
 
@@ -1760,6 +1844,63 @@ fn alone_for_switch(dirs: &Dirs, name: &str) -> bool {
         ));
     }
     attached.is_empty()
+}
+
+/// Opens this session's worktree of the primary workspace (`--worktree`).
+fn open_worktree(dirs: &Dirs, state: &SandboxState, requested: Option<&str>) -> Result<Worktree> {
+    let Some(primary) = &state.mounts.primary else { bail!("--worktree needs a project directory") };
+    let repo = worktree::repo_of(&primary.path)?;
+    let wt = worktree::open(dirs, &state.name, &repo, requested)?;
+    log::ok(format!("worktree {} on branch {}", wt.path.display(), wt.branch));
+    Ok(wt)
+}
+
+/// Ends the session's use of its worktree, saying what became of it.
+fn close_worktree(wt: Worktree, harness: &str) {
+    let (name, path, branch) = (wt.name.clone(), wt.path.clone(), wt.branch.clone());
+    match wt.close() {
+        Ok(worktree::Closed::Removed) => log::info(format!("worktree {name} held nothing and was removed")),
+        Ok(worktree::Closed::Kept(work)) => log::info(format!(
+            "worktree kept: {} (branch {branch}, {}); `sand {harness} --worktree={name}` carries on in it, \
+             `sand worktree rm {name}` removes it",
+            path.display(),
+            work.describe()
+        )),
+        Err(err) => log::warn(format!("could not tidy worktree {}: {err:#}", path.display())),
+    }
+}
+
+/// `sand worktree ls` / `sand worktree rm`.
+pub fn worktrees(action: WorktreeCommand, dirs: &Dirs, config: &Config) -> Result<i32> {
+    let target = match &action {
+        WorktreeCommand::Ls(target) | WorktreeCommand::Rm { sandbox: target, .. } => target,
+    };
+    let sbx = Sbx::connect(true)?;
+    let (name, _) = find_sandbox(&sbx, &target.targets, target.name.as_deref(), false, dirs, config)?;
+    let Some(primary) = state::load(dirs, &name)?.and_then(|s| s.mounts.primary) else {
+        bail!("sandbox '{name}' has no project directory, so no worktrees");
+    };
+    match action {
+        WorktreeCommand::Ls(_) => {
+            let entries = worktree::list(dirs, &name, &primary.path)?;
+            if entries.is_empty() {
+                log::info(format!("sandbox '{name}' has no worktrees"));
+            }
+            for e in entries {
+                let branch = e.branch.as_deref().unwrap_or("(detached)");
+                let used = if e.in_use { ", in use" } else { "" };
+                println!("{}  {branch}  {}{used}  {}", e.name, e.work.describe(), e.path.display());
+            }
+        }
+        WorktreeCommand::Rm { worktree: wanted, force, .. } => {
+            let removed = worktree::remove(dirs, &name, &primary.path, &wanted, force)?;
+            if !removed.work.is_empty() {
+                log::warn(format!("lost: {}", removed.work.describe()));
+            }
+            log::ok(format!("removed worktree {}", removed.name));
+        }
+    }
+    Ok(0)
 }
 
 #[cfg(test)]
