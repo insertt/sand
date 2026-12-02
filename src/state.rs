@@ -82,6 +82,17 @@ pub fn save(dirs: &Dirs, state: &SandboxState) -> Result<()> {
     Ok(())
 }
 
+/// Changes the record of `name` with `change`, under a lock, so that sessions
+/// of one sandbox recording at the same time keep each other's changes.
+/// Answers the record as changed, or `None` when there is none.
+pub fn update(dirs: &Dirs, name: &str, change: impl FnOnce(&mut SandboxState)) -> Result<Option<SandboxState>> {
+    let _held = crate::lock::hold(&dirs.locks_dir().join(format!("{name}.state")))?;
+    let Some(mut state) = load(dirs, name)? else { return Ok(None) };
+    change(&mut state);
+    save(dirs, &state)?;
+    Ok(Some(state))
+}
+
 /// Forgets a sandbox. History lives in its own subdirectory and is only
 /// removed when `keep_history` is false.
 pub fn forget(dirs: &Dirs, name: &str, keep_history: bool) -> Result<()> {
@@ -226,5 +237,25 @@ mod tests {
         assert!(!dirs.runtime_dir("s1").exists());
         forget(&dirs, "s1", false).unwrap();
         assert!(!dirs.sandbox_dir("s1").exists());
+    }
+
+    #[test]
+    fn concurrent_updates_keep_each_other() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dirs = dirs(tmp.path());
+        save(&dirs, &state("s1", "/p")).unwrap();
+        let threads: Vec<_> = (0..8)
+            .map(|i| {
+                let dirs = dirs.clone();
+                std::thread::spawn(move || {
+                    update(&dirs, "s1", |s| s.mcp.push(format!("server-{i}"))).unwrap();
+                })
+            })
+            .collect();
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        assert_eq!(load(&dirs, "s1").unwrap().unwrap().mcp.len(), 8);
+        assert!(update(&dirs, "nope", |_| {}).unwrap().is_none());
     }
 }

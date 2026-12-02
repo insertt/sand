@@ -121,7 +121,7 @@ Other commands:
 
 `sand status` prints the harness, kind, creation time, template, nightly image,
 mounts (sand's own included), MCP servers and data directory, whether `sbx`
-reports the sandbox running and whether a `sand` session is attached, and checks
+reports the sandbox running and which `sand` sessions are attached, and checks
 whether the agent API is reachable from inside it and how the MCP servers are
 doing. The live checks run only while the sandbox is running, so `sand status`
 never starts one; `--no-probe` skips them and runs nothing inside the sandbox,
@@ -203,13 +203,19 @@ launch it is also a working directory of Claude Code, as every extra mount is
 (`permissions.additionalDirectories` in the sandbox's settings). sand's own data
 directory is never mounted this way.
 
-### One session per sandbox
+### Several sessions per sandbox
 
-`sand` holds an OS file lock for the sandbox while a session runs. A second
-`sand` on the same sandbox, whether in a terminal or from an editor, fails
-immediately and says who holds it. The lock is released if `sand` crashes.
+Several `sand` sessions can run in one sandbox at once, in terminals or from
+editors. A session joining a running sandbox waits while another one is setting
+it up, then starts its agent beside the others. One of the sessions answers the
+sandbox's network prompts and looks for newer nightly images for all of them;
+when it ends, another takes over. What would remove the sandbox from under the
+others waits: `--recreate` and `--force-recreate` fail while another session is
+attached, a switch to a newer nightly image happens once the session is alone,
+and a `--dedicated-scratch` sandbox still in use is left in place. All of this
+uses OS file locks in sand's data directory, released if `sand` crashes.
 Sessions started with plain `sbx run` are not detected. `sand mount`,
-`sand umount`, `sand status` and `sand allow` do not take the lock.
+`sand umount`, `sand status` and `sand allow` work while sessions run.
 
 ## What sand sets up
 

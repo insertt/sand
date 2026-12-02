@@ -794,32 +794,48 @@ fn name_flag_picks_the_sandbox() {
     assert!(env.fails(&["codex", "--name", "bad name"]).contains("invalid sandbox name"));
 }
 
-#[test]
-fn two_sessions_cannot_share_a_sandbox() {
-    let env = Env::new();
-    let gate = env.root.join("gate");
-    let mut first: Child = env
-        .command(&["codex"])
-        .env("FAKE_SBX_RUN_WAIT", &gate)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
+/// Starts `sand args` with its agent held open until `gate` exists; answers
+/// once the agent runs.
+fn start_held(env: &Env, args: &[&str], gate: &Path) -> Child {
+    let child =
+        env.command(args).env("FAKE_SBX_RUN_WAIT", gate).stdout(Stdio::null()).stderr(Stdio::piped()).spawn().unwrap();
     let started = PathBuf::from(format!("{}.started", gate.display()));
     let deadline = Instant::now() + Duration::from_secs(30);
     while !started.exists() {
-        assert!(Instant::now() < deadline, "first session never started");
+        assert!(Instant::now() < deadline, "the session never started");
         std::thread::sleep(Duration::from_millis(20));
     }
+    let _ = fs::remove_file(&started);
+    child
+}
 
-    let err = env.fails(&["codex"]);
-    assert!(err.contains("already has a running session") && err.contains("codex on"), "{err}");
-    // A different sandbox on the same directory is fine.
-    env.ok(&["claude"]);
+#[test]
+fn sessions_share_a_sandbox_but_never_lose_it_to_a_recreate() {
+    let env = Env::new();
+    let gate = env.root.join("gate");
+    let mut first = start_held(&env, &["codex"], &gate);
+
+    // A second session joins without setting the sandbox up again from scratch.
+    env.take_log();
+    let out = env.ok(&["codex"]);
+    assert!(stderr(&out).contains("1 other session(s) attached"), "{}", stderr(&out));
+    let log = env.take_log();
+    assert!(starting(&log, "create").is_empty() && starting(&log, "rm").is_empty(), "{log:?}");
+    assert_eq!(starting(&log, "run").len(), 1);
+
+    // Recreating it would pull it out from under the first one.
+    for flag in ["--force-recreate", "--recreate"] {
+        let err = env.fails(&["codex", flag]);
+        assert!(err.contains("cannot recreate it") && err.contains("codex on"), "{err}");
+        assert!(starting(&env.take_log(), "rm").is_empty());
+    }
+    let status = String::from_utf8_lossy(&env.ok(&["status", "codex", "--no-probe"]).stdout).into_owned();
+    assert!(status.contains("codex on"), "{status}");
 
     fs::write(&gate, "").unwrap();
     assert!(first.wait().unwrap().success());
-    env.ok(&["codex"]);
+    env.ok(&["codex", "--force-recreate"]);
+    assert_eq!(starting(&env.take_log(), "rm"), vec!["rm --force codex-proj"]);
 }
 
 #[test]

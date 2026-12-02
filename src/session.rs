@@ -457,6 +457,14 @@ pub fn dispose() {
         let _ = state::forget(&dirs, &name, false);
         return;
     }
+    let attached = lock::sessions(&dirs, &name);
+    if !attached.is_empty() {
+        log::info(format!(
+            "this was a dedicated scratch sandbox, but {} other session(s) still use it; `sbx rm {name}` removes it",
+            attached.len()
+        ));
+        return;
+    }
     log::info("this was a dedicated scratch sandbox; cleaning it up");
     if let Err(err) = remove_sandbox(&sbx, &dirs, &name, false) {
         log::warn(format!("could not remove it: {err:#}. Remove it with `sbx rm {name}`."));
@@ -658,6 +666,19 @@ fn warn_exposing<'a>(dirs: &Dirs, mounts: impl Iterator<Item = &'a Mount>) {
     }
 }
 
+/// Makes `change` to the sandbox's record and to `state`, which also picks up
+/// what other sessions of the sandbox recorded meanwhile.
+fn record(dirs: &Dirs, state: &mut SandboxState, change: impl Fn(&mut SandboxState)) -> Result<()> {
+    match state::update(dirs, &state.name, &change)? {
+        Some(saved) => *state = saved,
+        None => {
+            change(state);
+            state::save(dirs, state)?;
+        }
+    }
+    Ok(())
+}
+
 fn apply_plan(sbx: &Sbx, dirs: &Dirs, state: &mut SandboxState, plan: Plan) -> Result<()> {
     for note in &plan.notes {
         log::warn(note);
@@ -669,18 +690,18 @@ fn apply_plan(sbx: &Sbx, dirs: &Dirs, state: &mut SandboxState, plan: Plan) -> R
     for mount in &plan.umount {
         log::info(format!("unmounting {mount}"));
         sbx.run(args!["umount", &state.name, mount.umount_spec()])?;
-        state.mounts.extras.retain(|m| m.path != mount.path);
-        state::save(dirs, state)?;
+        record(dirs, state, |s| s.mounts.extras.retain(|m| m.path != mount.path))?;
     }
     for mount in &plan.mount {
         log::info(format!("mounting {mount}"));
         sbx.run(args!["mount", &state.name, mount.mount_spec()])?;
-        state.mounts.extras.retain(|m| m.path != mount.path);
-        state.mounts.extras.push(mount.clone());
-        state::save(dirs, state)?;
+        record(dirs, state, |s| {
+            s.mounts.extras.retain(|m| m.path != mount.path);
+            s.mounts.extras.push(mount.clone());
+        })?;
     }
-    state.mounts = plan.result;
-    state::save(dirs, state)?;
+    // The extras are what the steps above left, with what other sessions mounted meanwhile.
+    record(dirs, state, |s| s.mounts.primary = plan.result.primary.clone())?;
     log::ok("mounts updated");
     Ok(())
 }
@@ -736,8 +757,11 @@ fn ensure_internal_mounts(
         let mut spec = OsString::from(&mount.host);
         spec.push(format!(":{}:{}", mount.target, mount.mode));
         sbx.run(args!["mount", &state.name, spec])?;
-        state.internal_mounts.push(mount);
-        state::save(dirs, state)?;
+        record(dirs, state, |s| {
+            if !s.internal_mounts.contains(&mount) {
+                s.internal_mounts.push(mount.clone());
+            }
+        })?;
     }
     log::ok("mounted");
     Ok(())
@@ -890,7 +914,7 @@ fn tern_handoff(
 }
 
 /// Runs `tern acp <agent>`, which opens the chat in this pane and starts
-/// `sand <harness> --acp`; that session takes the lock itself. Called once the
+/// `sand <harness> --acp`; that session attaches itself. Called once the
 /// sandbox is fully set up, which keeps it running until the chat ends; the
 /// handoff lock held meanwhile tells the ACP session to skip the setup.
 fn open_in_tern(
@@ -898,13 +922,13 @@ fn open_in_tern(
     dirs: &Dirs,
     profile: &Profile,
     state: &SandboxState,
-    lock: lock::SessionLock,
+    setup: lock::Setup,
     keep_alive: KeepAlive,
 ) -> Result<i32> {
     let TernHandoff { tern, agent } = handoff;
-    // Taken before the session lock is let go, so that the ACP session sees it.
+    // Taken before the setup lock is let go, so that the ACP session sees it.
     let handed_over = lock::hand_over(dirs, &state.name)?;
-    drop(lock);
+    drop(setup);
     log::step(format!("Opening {} in Tern's chat (agent '{agent}')", profile.name));
     log::command(format!("{tern} acp {agent}"));
     IN_SESSION.store(true, Ordering::SeqCst);
@@ -952,14 +976,14 @@ pub fn run(args: RunArgs, dirs: &Dirs, config: &Config) -> Result<i32> {
         Some(primary) => format!("{} on {}", profile.name, primary.path.display()),
         None => format!("{} scratch session", profile.name),
     };
-    let lock = lock::acquire(dirs, &req.name, &description)?;
+    let setup = lock::setup(dirs, &req.name)?;
 
     // Tern's chat, opened by a session that has just set this sandbox up.
     if args.acp
         && lock::handed_over(dirs, &req.name)
         && let Some(state) = state::load(dirs, &req.name)?
     {
-        return attach_prepared(&args, dirs, profile, &state, lock);
+        return attach_prepared(&args, dirs, profile, &state, setup, &description);
     }
 
     let (sbx, listed) = Sbx::connect_listing(!args.acp)?;
@@ -979,7 +1003,14 @@ pub fn run(args: RunArgs, dirs: &Dirs, config: &Config) -> Result<i32> {
     if !args.acp {
         log::info(format!("using {}", sbx.version()?));
     }
-    log::ok("session lock acquired");
+    let attached = lock::sessions(dirs, &req.name);
+    if !attached.is_empty() {
+        log::info(format!(
+            "{} other session(s) attached to this sandbox; this one joins {}",
+            attached.len(),
+            if attached.len() == 1 { "it" } else { "them" }
+        ));
+    }
 
     // --- find out what exists -------------------------------------------------
     log::step("Looking for an existing sandbox");
@@ -1029,6 +1060,7 @@ pub fn run(args: RunArgs, dirs: &Dirs, config: &Config) -> Result<i32> {
             }
         }
         if exists {
+            lock::ensure_alone(dirs, &req.name, "recreate it")?;
             remove_sandbox(&sbx, dirs, &req.name, keep_history)?;
         } else if !keep_history {
             state::forget(dirs, &req.name, false)?;
@@ -1041,6 +1073,7 @@ pub fn run(args: RunArgs, dirs: &Dirs, config: &Config) -> Result<i32> {
     // this is the restart onto one the person chose there.
     if let (true, Some(state)) = (exists, current.as_ref())
         && nightly_switch(&req, dirs, state)
+        && alone_for_switch(dirs, &req.name)
     {
         // Only the image changes: the new sandbox keeps the mounts and MCP
         // servers of the old one, plus anything this command adds.
@@ -1108,6 +1141,7 @@ pub fn run(args: RunArgs, dirs: &Dirs, config: &Config) -> Result<i32> {
         }
         Decision::Create => {
             if exists {
+                lock::ensure_alone(dirs, &req.name, "recreate it")?;
                 remove_sandbox(&sbx, dirs, &req.name, true)?;
             }
             if req.kind == Kind::Dedicated {
@@ -1167,8 +1201,11 @@ pub fn run(args: RunArgs, dirs: &Dirs, config: &Config) -> Result<i32> {
         log::step(format!("Attaching MCP servers: {}", load_mcp.join(", ")));
         for server in load_mcp {
             mcp::load(&sbx, &state.name, &server)?;
-            state.mcp.push(server);
-            state::save(dirs, &state)?;
+            record(dirs, &mut state, |s| {
+                if !s.mcp.contains(&server) {
+                    s.mcp.push(server.clone());
+                }
+            })?;
         }
         log::ok("MCP servers attached");
     }
@@ -1211,15 +1248,21 @@ pub fn run(args: RunArgs, dirs: &Dirs, config: &Config) -> Result<i32> {
     }
 
     // --- hand over to the agent -------------------------------------------------
+    if let Some(handoff) = handoff.filter(|_| !shell && !native::active()) {
+        return open_in_tern(handoff, dirs, profile, &state, setup, keep_alive);
+    }
+    let session = lock::attach(dirs, &state.name, &description)?;
+    // Others may set the sandbox up again from here on: it is ready.
+    drop(setup);
     let code = if shell {
         attach_shell(&sbx, profile, &state, keep_alive)?.code().unwrap_or(1)
     } else if native::active() {
         attach_native(&sbx, dirs, config, profile, &state, keep_alive)?
-    } else if let Some(handoff) = handoff {
-        return open_in_tern(handoff, dirs, profile, &state, lock, keep_alive);
     } else {
         attach(&sbx, dirs, Some(config), &args, profile, &state, Some(keep_alive))?.code().unwrap_or(1)
     };
+    // Before the disposal, which looks for other sessions.
+    drop(session);
     if disposal.is_some() {
         drop(disposal);
     } else {
@@ -1336,16 +1379,15 @@ fn tilde(path: &Path, home: &Path) -> String {
     }
 }
 
-/// Looks for newer builds of the sandbox's nightly image while the agent runs,
-/// when the sandbox runs one (or sbx's default image, with `nightly` on).
-fn start_updater(
+/// What to look for newer builds of while the agent runs: the sandbox's
+/// nightly image, when it runs one (or sbx's default image, with `nightly` on).
+fn updater_watch(
     sbx: &Sbx,
     dirs: &Dirs,
     config: &Config,
     profile: &Profile,
     state: &SandboxState,
-    ui: update::Ui,
-) -> Option<update::Updater> {
+) -> Option<update::Watch> {
     if !profile.nightly {
         return None;
     }
@@ -1361,7 +1403,23 @@ fn start_updater(
         product: crate::tern::product_name(&profile.name).to_string(),
         mode: config.nightly_updates.unwrap_or_default(),
     };
-    update::start(watch, ui)
+    Some(watch)
+}
+
+/// What the session that leads the sandbox runs for all of its sessions.
+struct Helpers {
+    refresher: Option<Refresher>,
+    bridge: Option<Bridge>,
+    updater: Option<update::Updater>,
+}
+
+impl Helpers {
+    /// Stops them and says what the network prompts allowed meanwhile.
+    fn finish(self) -> network::Summary {
+        drop(self.updater);
+        drop(self.refresher);
+        self.bridge.map(Bridge::finish).unwrap_or_default()
+    }
 }
 
 /// Runs the chat on the native surface that showed setup: sand starts the
@@ -1375,8 +1433,6 @@ fn attach_native(
     keep_alive: KeepAlive,
 ) -> Result<i32> {
     log::step(format!("Starting {}", crate::tern::product_name(&profile.name)));
-    // Mounts and hosts the agent asks for, and sbx's network approvals, show in the pane.
-    let hooks = native::bridge_hooks();
     let spec = native::ChatSpec {
         sbx: sbx.clone(),
         launch: acp_launch(profile, state),
@@ -1406,14 +1462,21 @@ fn attach_native(
         },
         usage: usage_credentials(profile, dirs, config),
     };
-    let bridge = (hooks.is_some() || profile.network_prompts)
-        .then(|| Bridge::start_with(sbx.clone(), dirs.clone(), state.name.clone(), hooks));
-    let updater = native::update_ui().and_then(|ui| start_updater(sbx, dirs, config, profile, state, ui));
+    let helpers = {
+        let watch = updater_watch(sbx, dirs, config, profile, state);
+        let (sbx, dirs2, name, prompts) = (sbx.clone(), dirs.clone(), state.name.clone(), profile.network_prompts);
+        lock::Leadership::start(dirs, &state.name, move || {
+            // Mounts and hosts the agent asks for, and sbx's network approvals, show in the pane.
+            let hooks = native::bridge_hooks();
+            let bridge = (hooks.is_some() || prompts).then(|| Bridge::start_with(sbx, dirs2, name, hooks));
+            let updater = watch.zip(native::update_ui()).and_then(|(watch, ui)| update::start(watch, ui));
+            Helpers { refresher: None, bridge, updater }
+        })
+    };
     IN_SESSION.store(true, Ordering::SeqCst);
     let code = native::chat(spec).unwrap_or_else(|| Err(anyhow::anyhow!("the native session is gone")));
     IN_SESSION.store(false, Ordering::SeqCst);
-    drop(updater);
-    let summary = bridge.map(Bridge::finish).unwrap_or_default();
+    let summary = helpers.finish(Helpers::finish).unwrap_or_default();
     drop(keep_alive);
     let code = code?;
     log_summary(&summary);
@@ -1522,14 +1585,19 @@ fn attach(
         cmd
     };
 
-    let runtime_dir = dirs.runtime_dir(&state.name);
-    let refresher = (!args.acp).then(|| Refresher::start(sbx.clone(), runtime_dir, state.mcp.clone())).flatten();
-    let bridge = profile.network_prompts.then(|| Bridge::start(sbx.clone(), dirs.clone(), state.name.clone()));
     // A restart onto a newer image ends the agent's UI from here.
     let end = Arc::new(AtomicBool::new(false));
-    let updater = config
-        .filter(|_| !args.acp)
-        .and_then(|config| start_updater(sbx, dirs, config, profile, state, update::terminal_ui(Arc::clone(&end))));
+    let helpers = {
+        let watch = config.filter(|_| !args.acp).and_then(|config| updater_watch(sbx, dirs, config, profile, state));
+        let (sbx, dirs2, name, mcp) = (sbx.clone(), dirs.clone(), state.name.clone(), state.mcp.clone());
+        let (acp, prompts, end) = (args.acp, profile.network_prompts, Arc::clone(&end));
+        lock::Leadership::start(dirs, &state.name, move || {
+            let refresher = (!acp).then(|| Refresher::start(sbx.clone(), dirs2.runtime_dir(&name), mcp)).flatten();
+            let bridge = prompts.then(|| Bridge::start(sbx, dirs2, name));
+            let updater = watch.and_then(|watch| update::start(watch, update::terminal_ui(end)));
+            Helpers { refresher, bridge, updater }
+        })
+    };
     IN_SESSION.store(true, Ordering::SeqCst);
     let status = match acp::PathMap::new(&state.mounts).filter(|_| args.acp) {
         Some(paths) => {
@@ -1539,9 +1607,7 @@ fn attach(
         None => sbx.attach_until(launch, &end),
     };
     IN_SESSION.store(false, Ordering::SeqCst);
-    drop(updater);
-    drop(refresher);
-    let summary = bridge.map(Bridge::finish).unwrap_or_default();
+    let summary = helpers.finish(Helpers::finish).unwrap_or_default();
     drop(keep_alive);
     let status = status?;
     log_summary(&summary);
@@ -1557,10 +1623,13 @@ fn attach_prepared(
     dirs: &Dirs,
     profile: &Profile,
     state: &SandboxState,
-    _lock: lock::SessionLock,
+    setup: lock::Setup,
+    description: &str,
 ) -> Result<i32> {
     log::step(format!("sand: {} in sandbox '{}'", profile.name, state.name));
     log::ok("the session that opened this chat has set the sandbox up; starting the agent");
+    let _session = lock::attach(dirs, &state.name, description)?;
+    drop(setup);
     let sbx = Sbx::prepared(false);
     let status = attach(&sbx, dirs, None, args, profile, state, None)?;
     Ok(status.code().unwrap_or(1))
@@ -1616,8 +1685,16 @@ pub fn mount_in_session(sbx: &Sbx, dirs: &Dirs, name: &str, mount: &Mount) -> Re
     for new in &plan.mount {
         sbx.run_quiet(args!["mount", name, new.mount_spec()])?;
     }
-    state.mounts = plan.result;
-    state::save(dirs, &state)?;
+    // Another session of the sandbox may have recorded a change meanwhile.
+    record(dirs, &mut state, |s| {
+        for old in &plan.umount {
+            s.mounts.extras.retain(|m| m.path != old.path);
+        }
+        for new in &plan.mount {
+            s.mounts.extras.retain(|m| m.path != new.path);
+            s.mounts.extras.push(new.clone());
+        }
+    })?;
     Ok(true)
 }
 
@@ -1664,10 +1741,25 @@ pub fn change_mounts(args: MountArgs, add: bool, dirs: &Dirs, config: &Config) -
     apply_plan(&sbx, dirs, &mut state, plan)?;
     drop(keep_alive);
     show_set(&format!("mounts of '{name}'"), &state.mounts);
-    if let Some(holder) = lock::holder(dirs, &name) {
-        log::info(format!("the running session ({holder}) sees the change right away"));
+    match lock::sessions(dirs, &name).as_slice() {
+        [] => {}
+        [one] => log::info(format!("the running session ({one}) sees the change right away")),
+        many => log::info(format!("the {} running sessions see the change right away", many.len())),
     }
     Ok(0)
+}
+
+/// A switch to a newer nightly image recreates the sandbox, which waits until
+/// no other session uses it.
+fn alone_for_switch(dirs: &Dirs, name: &str) -> bool {
+    let attached = lock::sessions(dirs, name);
+    if !attached.is_empty() {
+        log::warn(format!(
+            "{} other session(s) use this sandbox; it switches to the new nightly image once they end",
+            attached.len()
+        ));
+    }
+    attached.is_empty()
 }
 
 #[cfg(test)]
