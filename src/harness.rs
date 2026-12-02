@@ -40,6 +40,7 @@ pub struct Profile {
     /// Its location inside the sandbox, relative to the sandbox home.
     pub sandbox_config_dir: Option<String>,
     /// Entries of the host config directory copied into the sandbox.
+    /// `"."` copies the whole directory (excluding `exclude` and `settings_files`).
     pub copy: Vec<String>,
     /// Additional host paths copied to locations relative to the sandbox home.
     pub extra_copy: Vec<CopyPair>,
@@ -88,7 +89,7 @@ fn strings(items: &[&str]) -> Vec<String> {
 }
 
 /// Credential files that must never leave the host, whatever the profile says.
-const ALWAYS_EXCLUDED: &[&str] = &[".credentials.json", "auth.json", ".DS_Store"];
+const ALWAYS_EXCLUDED: &[&str] = &[".credentials.json", "auth.json", "service.json", ".DS_Store"];
 
 impl Profile {
     /// Profile for a harness sand has no specific knowledge of: it runs in the
@@ -203,27 +204,30 @@ impl Profile {
                     _ => "~/.config/opencode".into(),
                 }),
                 sandbox_config_dir: Some(".config/opencode".into()),
-                copy: strings(&[
-                    "AGENTS.md",
-                    "agent",
-                    "agents",
-                    "command",
-                    "commands",
-                    "skill",
-                    "skills",
-                    "plugin",
-                    "plugins",
-                    "mode",
-                    "modes",
-                    "tool",
-                    "tools",
-                    "themes",
-                ]),
+                copy: strings(&["."]),
+                exclude: {
+                    let mut exclude = strings(ALWAYS_EXCLUDED);
+                    exclude.extend(strings(&["node_modules", ".git"]));
+                    exclude
+                },
                 settings_files: strings(&["opencode.jsonc", "opencode.json"]),
                 strip_keys: strings(&["mcp"]),
                 overlay: json!({ "permission": "allow" }),
                 history: strings(&[".local/share/opencode"]),
                 acp_command: strings(&["opencode", "acp"]),
+                // opencode 2 sends `accessToken` as the bearer token instead of
+                // asking Google's application default credentials for one.
+                vertex_overlay: Some(json!({
+                    "providers": {
+                        "google-vertex": {
+                            "settings": {
+                                "project": "{project}",
+                                "location": "{region}",
+                                "accessToken": "{token}",
+                            },
+                        },
+                    },
+                })),
                 ..base
             },
             _ => return None,
@@ -326,7 +330,11 @@ mod tests {
         for name in ["claude", "codex", "opencode"] {
             let p = Profile::resolve(name, &config).unwrap();
             assert!(!p.is_basic(), "{name}");
-            assert!(p.exclude.iter().any(|e| e == ".credentials.json") && p.exclude.iter().any(|e| e == "auth.json"));
+            assert!(
+                p.exclude.iter().any(|e| e == ".credentials.json")
+                    && p.exclude.iter().any(|e| e == "auth.json")
+                    && p.exclude.iter().any(|e| e == "service.json")
+            );
             assert!(!p.acp_command.is_empty() && !p.history.is_empty(), "{name}");
             assert!(p.overlay.as_object().is_some_and(|o| !o.is_empty()), "{name}");
             // Skills reach claude and codex through sbx's store, never through sand's copy.
@@ -410,8 +418,11 @@ mod tests {
 
             [harness.opencode]
             auth = "vertex"
+
+            [harness.droid]
+            auth = "vertex"
             api_check_url = "https://gw.corp/health"
-            vertex_overlay = { provider = { vertex = { options = { apiKey = "{token}" } } } }
+            vertex_overlay = { provider = { options = { apiKey = "{token}" } } }
             "#,
         )
         .unwrap();
@@ -435,10 +446,18 @@ mod tests {
 
         // No built-in wiring for codex; a harness that brings its own is accepted.
         assert!(Profile::resolve("codex", &config).unwrap_err().to_string().contains("vertex_overlay"));
+        let mut droid = Profile::resolve("droid", &config).unwrap();
+        droid.wire_vertex("d");
+        assert_eq!(droid.overlay["provider"]["options"]["apiKey"], "sand-vertex-d");
+        assert_eq!(droid.api_check_url.as_deref(), Some("https://gw.corp/health"));
+
         let mut opencode = Profile::resolve("opencode", &config).unwrap();
         opencode.wire_vertex("oc");
-        assert_eq!(opencode.overlay["provider"]["vertex"]["options"]["apiKey"], "sand-vertex-oc");
-        assert_eq!(opencode.api_check_url.as_deref(), Some("https://gw.corp/health"));
+        assert_eq!(
+            opencode.overlay["providers"]["google-vertex"]["settings"],
+            json!({"project": "acme", "location": "us-east5", "accessToken": "sand-vertex-oc"})
+        );
+        assert_eq!(opencode.overlay["permission"], "allow");
 
         let missing: Config = toml::from_str("[harness.claude]\nauth = \"vertex\"").unwrap();
         assert!(Profile::resolve("claude", &missing).unwrap_err().to_string().contains("project"));

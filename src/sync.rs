@@ -211,10 +211,14 @@ struct Stager<'a> {
 }
 
 impl Stager<'_> {
-    /// Copies `src` (following symlinks) to `rel` below the staged home directory.
+    /// Copies `src` to `rel` below the staged home directory without following symlinks.
     fn copy(&mut self, src: &Path, rel: &str, depth: usize) -> Result<()> {
-        // Broken symlinks and unreadable entries are skipped rather than fatal.
-        let Ok(meta) = fs::metadata(src) else { return Ok(()) };
+        // Symlinks and unreadable entries are skipped so copying cannot pull
+        // data from outside the config directory.
+        let Ok(meta) = fs::symlink_metadata(src) else { return Ok(()) };
+        if meta.file_type().is_symlink() {
+            return Ok(());
+        }
         if meta.is_dir() {
             if depth >= MAX_DEPTH {
                 return Ok(());
@@ -324,6 +328,23 @@ pub fn stage(
 
     if let (Some(host_dir), Some(sandbox_dir)) = (host_config_dir(profile, host_home), &profile.sandbox_config_dir) {
         for entry in &profile.copy {
+            if entry.trim_end_matches('/') == "." {
+                if fs::symlink_metadata(&host_dir).is_ok_and(|m| m.is_dir()) {
+                    let mut entries: Vec<_> = fs::read_dir(&host_dir)
+                        .with_context(|| format!("reading {}", host_dir.display()))?
+                        .filter_map(|e| e.ok())
+                        .collect();
+                    entries.sort_by_key(|e| e.file_name());
+                    for dir_entry in entries {
+                        let name = dir_entry.file_name().to_string_lossy().into_owned();
+                        if profile.settings_files.contains(&name) || profile.exclude.contains(&name) {
+                            continue;
+                        }
+                        stager.copy(&dir_entry.path(), &rel_join(sandbox_dir, &name), 0)?;
+                    }
+                }
+                continue;
+            }
             if profile.settings_files.contains(entry) || profile.exclude.contains(entry) {
                 continue;
             }
@@ -603,6 +624,81 @@ mod tests {
         assert_eq!((staged.total, staged.updated), (3, 0));
         assert!(!out.join("commands").exists());
         assert!(!sync.join("home/.local/share/sand/mods").exists());
+    }
+
+    #[test]
+    fn staging_copies_whole_opencode_config_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let cfg = home.join(".config/opencode");
+        fs::create_dir_all(cfg.join("themes")).unwrap();
+        fs::create_dir_all(cfg.join("plugins/p1")).unwrap();
+        fs::create_dir_all(cfg.join("node_modules/pkg")).unwrap();
+        fs::create_dir_all(cfg.join(".git")).unwrap();
+        fs::write(cfg.join("cli.json"), format!(r#"{{"plugin": "{}/plugins/p1"}}"#, cfg.display())).unwrap();
+        fs::write(cfg.join("AGENTS.md"), "be concise").unwrap();
+        fs::write(cfg.join("themes/dark.json"), "{}").unwrap();
+        fs::write(cfg.join("plugins/p1/index.ts"), "export {}").unwrap();
+        fs::write(cfg.join("opencode.jsonc"), "{ \"raw\": true }").unwrap();
+        fs::write(cfg.join("service.json"), r#"{"password": "secret"}"#).unwrap();
+        fs::write(cfg.join("auth.json"), r#"{"token": "secret"}"#).unwrap();
+        fs::write(cfg.join("node_modules/pkg/index.js"), "module.exports = {}").unwrap();
+        fs::write(cfg.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        #[cfg(unix)]
+        {
+            let outside = tmp.path().join("outside");
+            fs::create_dir_all(&outside).unwrap();
+            fs::write(outside.join("secret.txt"), "top secret").unwrap();
+            std::os::unix::fs::symlink(outside.join("secret.txt"), cfg.join("linked.txt")).unwrap();
+            std::os::unix::fs::symlink(&outside, cfg.join("linked-dir")).unwrap();
+            std::os::unix::fs::symlink(outside.join("secret.txt"), cfg.join("plugins/p1/leak.txt")).unwrap();
+        }
+
+        let mut p = profile("opencode");
+        p.host_config_dir = Some(cfg.to_string_lossy().into_owned());
+        let sync = tmp.path().join("sync");
+        let settings = SettingsFile {
+            rel: ".config/opencode/opencode.json".into(),
+            content: "{\"permission\":\"allow\"}\n".into(),
+            withheld_env: vec![],
+        };
+        let staged = stage(&p, &home, "/home/agent", &sync, Some(settings), &[]).unwrap();
+        assert_eq!((staged.total, staged.updated), (5, 5));
+
+        let out = sync.join("home/.config/opencode");
+        assert_eq!(
+            fs::read_to_string(out.join("cli.json")).unwrap(),
+            r#"{"plugin": "/home/agent/.config/opencode/plugins/p1"}"#
+        );
+        assert_eq!(fs::read_to_string(out.join("AGENTS.md")).unwrap(), "be concise");
+        assert_eq!(fs::read_to_string(out.join("themes/dark.json")).unwrap(), "{}");
+        assert_eq!(fs::read_to_string(out.join("plugins/p1/index.ts")).unwrap(), "export {}");
+        assert_eq!(fs::read_to_string(out.join("opencode.json")).unwrap(), "{\"permission\":\"allow\"}\n");
+        assert!(!out.join("opencode.jsonc").exists());
+        assert!(!out.join("service.json").exists());
+        assert!(!out.join("auth.json").exists());
+        assert!(!out.join("node_modules").exists());
+        assert!(!out.join(".git").exists());
+        assert!(!out.join("linked.txt").exists());
+        assert!(!out.join("linked-dir").exists());
+        assert!(!out.join("plugins/p1/leak.txt").exists());
+
+        let manifest = fs::read_to_string(sync.join("manifest")).unwrap();
+        assert_eq!(
+            manifest,
+            ".config/opencode/AGENTS.md\n.config/opencode/cli.json\n.config/opencode/opencode.json\n\
+             .config/opencode/plugins/p1/index.ts\n.config/opencode/themes/dark.json\n"
+        );
+
+        fs::remove_file(cfg.join("cli.json")).unwrap();
+        let settings = SettingsFile {
+            rel: ".config/opencode/opencode.json".into(),
+            content: "{\"permission\":\"allow\"}\n".into(),
+            withheld_env: vec![],
+        };
+        let staged = stage(&p, &home, "/home/agent", &sync, Some(settings), &[]).unwrap();
+        assert_eq!((staged.total, staged.updated), (4, 0));
+        assert!(!out.join("cli.json").exists());
     }
 
     #[test]

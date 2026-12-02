@@ -36,7 +36,7 @@ flags, config keys and on-disk state can still change between releases.
 | Platforms | Linux (x86-64, arm64), macOS (Apple silicon) and Windows (x86-64). CI builds and tests on all three. |
 | Harnesses | `claude`, `codex` and `opencode` are built in, with config copy, history and status. Every other `sbx` agent (`copilot`, `cursor`, `devin`, `docker-agent`, `droid`, `gemini`, `kiro`, `shell`) runs without those, and you can [define your own](#configuration). |
 | Terminal UI | The default: `sand <harness>` opens the agent's own UI in your terminal. |
-| Vertex AI | Built-in wiring for Claude Code; other harnesses describe theirs with `vertex_overlay`. |
+| Vertex AI | Built-in wiring for Claude Code and OpenCode; other harnesses describe theirs with `vertex_overlay`. |
 | ACP for editors | `--install-acp` registers Zed, JetBrains and Tern. The first start of a new sandbox can be slow enough for an editor to time out. |
 | Tern native surface | The whole session drawn in a [Tern](#tern) pane. It is the newest part and changes the most; `--no-native` opts out per run. |
 
@@ -325,7 +325,12 @@ All `[vertex]` keys:
 | `token_command` | `gcloud auth print-access-token` | host command that prints a token; `sbx` runs it through the host shell from a temporary directory, so name helpers by absolute path |
 | `refresh` | `45m` | how long `sbx` keeps a token: a duration, or `on-demand` to run the command for every request |
 
-Only Claude Code has built-in Vertex AI wiring. For another harness, describe
+OpenCode (2.x) is wired too: with `auth = "vertex"` under `[harness.opencode]`,
+`sand` sets `providers.google-vertex.settings` (`project`, `location` and the
+placeholder as `accessToken`) in the sandbox's `opencode.json`; pick a Claude
+model of the `google-vertex` provider in OpenCode.
+
+Only Claude Code and OpenCode have built-in Vertex AI wiring. For another harness, describe
 it with `vertex_overlay` (settings merged in when `auth = "vertex"`; in
 strings, `{project}`, `{region}` and `{host}` come from `[vertex]` and
 `{token}` is the placeholder) and `vertex_token_env` (an environment variable

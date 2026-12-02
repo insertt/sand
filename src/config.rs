@@ -26,7 +26,7 @@ const STARTER: &str = r#"# sand configuration. Everything is optional; the READM
 # template = "rust"
 # overlay = { model = "opus" }         # merged over the built-in settings overlay
 
-# auth = "vertex"                     # Claude on Vertex AI, with the [vertex] settings
+# auth = "vertex"                     # Claude on Vertex AI, with the [vertex] settings (claude, opencode)
 
 # [vertex]
 # project = "my-gcp-project"
