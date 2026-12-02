@@ -9,6 +9,8 @@
 //   ~/.sand-policy/pending.json       sand: the sbx approvals waiting for this sandbox
 //   ~/.sand-policy/results/<id>.json  sand: { ok, allowed, message }
 //
+// When sand cannot ask on the host at all (no dialog there), the row stays with what to run.
+//
 // Its tern_ls and tern_capture tools read the panes of the Tern window sand runs
 // in on the host, and tern_run runs a command there in a new pane. They wait for sand's answer (the person is asked before a pane
 // is read), longer than a hook may run, so the MCP server sand ships beside the
@@ -36,6 +38,7 @@ const RULED: Choice[] = [
   { id: 'allow', label: 'Lift the deny rule and allow', isDeny: false },
   { id: 'dismiss', label: 'Dismiss', isDeny: true },
 ]
+const DISMISS: Choice = { id: 'dismiss', label: 'Dismiss', isDeny: true }
 const SHOWN = 3
 const MOUNT_TOOL = 'mcp__sand__request_mount'
 const MOUNT_DESCRIPTION =
@@ -185,7 +188,7 @@ const report = async ($: EngineInterface, hosts: string[], ruled: string[]) => {
 }
 
 const choose = async ($: EngineInterface, block: Block, choice: Choice) => {
-  if (choice.isDeny && block.approval === undefined) {
+  if (block.status === 'failed' || (choice.isDeny && block.approval === undefined)) {
     await update($, blocks, list => list.filter(b => b.id !== block.id))
     return
   }
@@ -248,7 +251,12 @@ const poll = async ($: EngineInterface) => {
     const result = await readJson<Result>($, `${dir}/results/${block.id}.json`)
     if (result === undefined) continue
     if (block.approval !== undefined) answered.add(block.approval)
-    await update($, blocks, list => list.filter(b => b.id !== block.id))
+    // A failure stays in its row, with what to run on the host, until dismissed: a toast is gone too soon.
+    await update($, blocks, list =>
+      result.ok
+        ? list.filter(b => b.id !== block.id)
+        : list.map(b => (b.id === block.id ? { ...b, status: 'failed', message: result.message || 'failed' } : b)),
+    )
     $.ui.toast(result.message || (result.ok ? `${block.host}: done` : `${block.host}: failed`), { timeoutMs: 6000 })
     if (result.ok && result.allowed) {
       const text = block.mount
@@ -374,7 +382,9 @@ export const register: Register = on => {
           <Box key={block.id} flexWrap="wrap" columnGap={1}>
             <Text color={block.mount ? 'yellow' : 'red'}>{block.mount ? '📁' : '⛔'}</Text>
             <Text bold>{block.host}</Text>
-            {block.status === 'sent' ? (
+            {block.status === 'failed' ? (
+              <Text color="yellow">{block.message}</Text>
+            ) : block.status === 'sent' ? (
               <Text dimColor>waiting for your answer in sand's dialog…</Text>
             ) : (
               <Text dimColor>
@@ -396,6 +406,9 @@ export const register: Register = on => {
                   onPress={() => void choose($, block, choice)}
                 />
               ))}
+            {block.status === 'failed' && (
+              <Button label="Dismiss" variant="secondary" onPress={() => void choose($, block, DISMISS)} />
+            )}
           </Box>
         ))}
         {list.length > SHOWN && <Text dimColor>{list.length - SHOWN} more waiting</Text>}

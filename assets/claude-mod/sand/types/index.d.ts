@@ -11,7 +11,9 @@ export type Block = {
   host: string
   approval?: string
   choices: Choice[]
-  status: 'open' | 'sent'
+  /** `failed`: sand could not do it (no dialog on the host, say), and `message` says why and what to run there. */
+  status: 'open' | 'sent' | 'failed'
+  message?: string
   /** A deny rule blocks it, which allowing lifts for this sandbox. */
   isRuled?: boolean
   /** A mount the agent asked for, with its words on why. */

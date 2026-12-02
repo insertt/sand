@@ -798,7 +798,9 @@ impl Worker {
             }
             Answer::Unavailable(why) => {
                 return Outcome::failed(format!(
-                    "sand could not ask on the host ({why}); mount it there with `sand mount {shown}`"
+                    "sand could not ask on the host ({why}); to mount it, run on the host: `sand mount --name {} {}`",
+                    crate::sbx::shell_quote(&self.sandbox),
+                    crate::sbx::shell_quote(&format!("{shown}:{mode}"))
                 ));
             }
         }
@@ -998,7 +1000,7 @@ impl Worker {
             match (self.confirm)(&question) {
                 Answer::Allow => {}
                 Answer::Deny => return Outcome::done(format!("{host}: declined on the host")),
-                Answer::Unavailable(why) => return unavailable(&why, host),
+                Answer::Unavailable(why) => return unavailable(&why, &self.sandbox, host),
             }
         }
         let respond = args!["policy", "approval", "respond", &approval.id, "--option", &choice.id];
@@ -1061,7 +1063,7 @@ impl Worker {
                 self.declined.insert(host.to_string(), Instant::now());
                 return Outcome::done(format!("{host}: declined on the host"));
             }
-            Answer::Unavailable(why) => return unavailable(&why, host),
+            Answer::Unavailable(why) => return unavailable(&why, &self.sandbox, host),
         }
         if let Some(id) = &deny {
             let remove = args!["policy", "rm", "network", "--sandbox", &self.sandbox, "--id", id, "--force"];
@@ -1177,9 +1179,11 @@ fn not_in_tern() -> Outcome {
     Outcome::failed("sand does not run in a Tern pane on the host, so it cannot reach Tern's panes".into())
 }
 
-fn unavailable(why: &str, host: &str) -> Outcome {
+fn unavailable(why: &str, sandbox: &str, host: &str) -> Outcome {
     Outcome::failed(format!(
-        "sand could not ask on the host ({why}); allow {host} there with `sand allow` or `sbx policy`"
+        "sand could not ask on the host ({why}); to allow {host}, run on the host: `sand allow --name {} --host {}`",
+        crate::sbx::shell_quote(sandbox),
+        crate::sbx::shell_quote(host)
     ))
 }
 
@@ -1426,6 +1430,26 @@ mod tests {
         fs::write(worker.inbox.join(format!("{id}.json")), request.to_string()).unwrap();
         worker.round(&AtomicBool::new(false));
         serde_json::from_str(&fs::read_to_string(worker.dir.join(format!("results/{id}.json"))).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn without_a_dialog_the_answer_says_what_to_run_on_the_host() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut worker, _) =
+            worker(tmp.path(), Answer::Unavailable("there is no graphical session on the host".into()));
+        let allowed = file(&mut worker, "u1", json!({"host": "api.github.com", "approval": null, "option": null}));
+        assert_eq!(allowed["ok"], false);
+        let message = allowed["message"].as_str().unwrap();
+        assert!(message.contains("no graphical session"), "{message}");
+        assert!(message.contains("`sand allow --name claude-proj --host api.github.com`"), "{message}");
+
+        let dir = tmp.path().join("my notes");
+        fs::create_dir(&dir).unwrap();
+        worker.confirm = Box::new(|_| Answer::Unavailable("zenity: gone".into()));
+        let shown = dunce::canonicalize(&dir).unwrap().display().to_string();
+        let mounted = file(&mut worker, "u2", json!({"kind": "mount", "path": shown, "mode": "ro"}));
+        let message = mounted["message"].as_str().unwrap();
+        assert!(message.contains(&format!("`sand mount --name claude-proj '{shown}:ro'`")), "{message}");
     }
 
     #[test]

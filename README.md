@@ -445,8 +445,10 @@ confirmation. Requests for wildcards, lists of hosts or approvals of other
 sandboxes are refused without asking, a burst of retries for a host you just
 declined does not ask again, and every request is recorded in
 `network-prompts.log` in the sandbox's data directory. Where no dialog can be
-shown (a host without a graphical session), the request fails with a pointer
-to `sand allow`.
+shown (a host without a graphical session, or `zenity` and `kdialog` missing),
+the request fails, and its row in Claude Code stays until dismissed, with the
+command to run on the host instead (`sand allow --name <name> --host <host>`,
+or `sand mount --name <name> <dir>`).
 
 A host you refused before stays blocked by the deny rule that refusal left,
 which wins over any allow. The mod offers to lift it, the dialog says so, and

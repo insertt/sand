@@ -247,3 +247,30 @@ test('outside Tern the agent is not told about the host tools', async ($, on) =>
   const composed = await $.prompt.compose(COMPOSE)
   expect(composed.sections.map(s => s.id)).toEqual(['intro'])
 })
+
+test('when sand cannot ask on the host, the row stays with what to run there', async ($, on) => {
+  const clock = mock.clock(on)
+  const files = bridge(on, {})
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('tool.call', () => ({ result: {}, text: BLOCKED }))
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.tool.call({ tool: 'Bash', command: 'curl https://example.com' })
+
+  const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  const allow = (await ui.findAll({ type: 'Button' })).find(b => b.props.label === 'Allow for this sandbox')
+  await ui.press({ key: allow?.key as string })
+  const path = Object.keys(files).find(p => p.startsWith(`${REQUESTS}/`)) as string
+  const message =
+    'sand could not ask on the host (there is no graphical session on the host); to allow example.com:443, ' +
+    'run on the host: `sand allow --name claude-proj --host example.com:443`'
+  files[`${DIR}/results/${path.split('/').pop()}`] = JSON.stringify({ ok: false, allowed: false, message })
+  await clock.advance(1600)
+  await clock.settle()
+
+  expect((await ui.find({ type: 'Text', text: /sand allow --name claude-proj/ }))?.text).toBe(message)
+  const buttons = await ui.findAll({ type: 'Button' })
+  expect(buttons.map(b => b.props.label)).toEqual(['Dismiss'])
+  await ui.press({ key: buttons[0]?.key as string })
+  expect(await ui.find({ type: 'Text', text: /example.com:443/ })).toBeUndefined()
+  await ui.unmount()
+})
