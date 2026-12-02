@@ -551,12 +551,13 @@ mod tests {
                     event(json!({"ev": "change", "sf": "s1", "id": "dock.composer.bar.model", "value": "haiku"})),
                 ),
                 after(r#""value":"haiku""#, "hi\r"),
-                Box::new(|since: &str| {
-                    let at = since.find(r#""k":"tool""#).filter(|_| since.contains(r#""status":"ask""#))?;
-                    let start = since[..at].rfind(r#""id":""#).expect("its id") + 6;
-                    let id = &since[start..start + since[start..].find('"').unwrap()];
-                    Some(event(json!({"ev": "action", "sf": "s1", "id": id, "act": "allow"})))
-                }),
+                // The tool waits for permission: Approve, over the composer.
+                after(
+                    r#""role":"sand.approval""#,
+                    event(
+                        json!({"ev": "action", "sf": "s1", "id": "dock.composer.approval.actions.approve", "act": "click"}),
+                    ),
+                ),
                 // Ctrl+D twice in a row quits.
                 after("this turn", [0x04, 0x04]),
             ],

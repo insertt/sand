@@ -1125,6 +1125,15 @@ impl Driver {
             Msg::Submit => self.submit(),
             Msg::Stop => self.cancel(),
             Msg::Answer(approval) => self.answer(approval),
+            Msg::AnswerOption(index) => {
+                if let Some((id, option)) = self.t.answer_option(index) {
+                    let sent = self.client().map(|c| c.permit(id, option.as_deref()));
+                    self.check(sent);
+                }
+            }
+            Msg::Toggle(key, collapsed) => {
+                self.t.folds.insert(key, collapsed);
+            }
             Msg::Choose(choice) => self.choose(Some(choice)),
             Msg::Pick(setting, value) => self.pick(setting, &value),
             Msg::Complete(index) => self.accept(index, true),
@@ -1250,9 +1259,21 @@ impl Driver {
             }
             return;
         }
-        if self.t.permission.is_some() && self.composer.is_empty() {
+        if let Some(permission) = self.t.permission.as_mut().filter(|_| self.composer.is_empty()) {
+            let count = permission.options.len();
+            if count > 0 && (key.is("up") || key.is("down")) {
+                let step = if key.is("up") { count - 1 } else { 1 };
+                permission.selected = (permission.selected + step) % count;
+                return;
+            }
             if key.is("enter") {
-                return self.answer(Approval::Once);
+                return match count {
+                    0 => self.answer(Approval::Once),
+                    _ => {
+                        let index = permission.selected.min(count - 1);
+                        self.msg(Msg::AnswerOption(index))
+                    }
+                };
             }
             if key.is("escape") {
                 return self.answer(Approval::Denied);

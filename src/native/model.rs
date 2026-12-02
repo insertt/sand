@@ -338,13 +338,8 @@ pub struct Permission {
     pub request: Value,
     pub tool: String,
     pub options: Vec<PermissionOption>,
-}
-
-impl Permission {
-    /// The option of the first kind in `kinds` the agent offers.
-    pub fn option(&self, kinds: &[&str]) -> Option<&PermissionOption> {
-        kinds.iter().find_map(|kind| self.options.iter().find(|o| o.kind == *kind))
-    }
+    /// The option ↑/↓ highlight in the approval above the composer, which Enter picks.
+    pub selected: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -473,6 +468,9 @@ pub struct Transcript {
     pub limits: Option<Limits>,
     /// When the turn started, and the cost then.
     turn_start: Option<(Instant, Option<f64>)>,
+    /// Folds the person toggled by hand, by node key, which the view keeps
+    /// over its own defaults (a tool folding once it is done).
+    pub folds: HashMap<String, bool>,
 }
 
 impl Default for Transcript {
@@ -509,6 +507,7 @@ impl Default for Transcript {
             cost: None,
             limits: None,
             turn_start: None,
+            folds: HashMap::new(),
         }
     }
 }
@@ -828,6 +827,7 @@ impl Transcript {
     pub fn reset_conversation(&mut self) {
         self.entries.clear();
         self.tools.clear();
+        self.folds.clear();
         self.plan.clear();
         self.permission = None;
         self.context = None;
@@ -863,7 +863,7 @@ impl Transcript {
         let fields = &params["toolCall"];
         let Some(id) = fields["toolCallId"].as_str() else { return };
         self.tool_mut(id, now).merge(fields, now);
-        let options = params["options"]
+        let options: Vec<PermissionOption> = params["options"]
             .as_array()
             .map(|options| {
                 options
@@ -878,30 +878,51 @@ impl Transcript {
                     .collect()
             })
             .unwrap_or_default();
-        self.permission = Some(Permission { request, tool: id.to_string(), options });
+        // As omp: the highlight starts on allowing once.
+        let selected = options.iter().position(|o: &PermissionOption| o.kind == "allow_once").unwrap_or(0);
+        self.permission = Some(Permission { request, tool: id.to_string(), options, selected });
     }
 
     /// Records the answer to the waiting permission on its tool and hands the
     /// request back, with the option picked (`None`: the request is cancelled).
     pub fn answer(&mut self, approval: Approval) -> Option<(Value, Option<String>)> {
-        let permission = self.permission.take()?;
         let kinds: &[&str] = match approval {
             Approval::Once => &["allow_once", "allow_always"],
             Approval::Always => &["allow_always", "allow_once"],
             Approval::Denied => &["reject_once", "reject_always"],
         };
-        let option = permission.option(kinds).map(|o| o.id.clone());
-        let recorded = match (approval, permission.option(kinds).map(|o| o.kind.as_str())) {
-            (Approval::Denied, _) => Approval::Denied,
-            (_, Some("allow_always")) => Approval::Always,
+        let permission = self.permission.as_ref()?;
+        let index = kinds.iter().find_map(|kind| permission.options.iter().position(|o| o.kind == *kind));
+        match index {
+            Some(index) => self.answer_option(index),
+            // The agent offers no such option: the request is cancelled.
+            None => {
+                let permission = self.permission.take()?;
+                self.record_approval(&permission.tool, approval);
+                Some((permission.request, None))
+            }
+        }
+    }
+
+    /// Answers the waiting permission with its option at `index`.
+    pub fn answer_option(&mut self, index: usize) -> Option<(Value, Option<String>)> {
+        let option = self.permission.as_ref()?.options.get(index)?.clone();
+        let permission = self.permission.take()?;
+        let recorded = match option.kind.as_str() {
+            "allow_always" => Approval::Always,
+            kind if kind.starts_with("reject") => Approval::Denied,
             _ => Approval::Once,
         };
-        if let Some(&index) = self.tools.get(&permission.tool)
+        self.record_approval(&permission.tool, recorded);
+        Some((permission.request, Some(option.id)))
+    }
+
+    fn record_approval(&mut self, tool: &str, approval: Approval) {
+        if let Some(&index) = self.tools.get(tool)
             && let Entry::Tool(tool) = &mut self.entries[index]
         {
-            tool.approval = Some(recorded);
+            tool.approval = Some(approval);
         }
-        Some((permission.request, option))
     }
 
     /// The agent is gone: the turn cannot end, and nothing can be sent.
