@@ -10,7 +10,7 @@
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
@@ -348,7 +348,7 @@ fn alive(pid: u32) -> bool {
     }
     #[cfg(unix)]
     {
-        Path::new(&format!("/proc/{pid}")).exists()
+        std::path::Path::new(&format!("/proc/{pid}")).exists()
             || std::process::Command::new("kill")
                 .args(["-0", &pid.to_string()])
                 .stderr(std::process::Stdio::null())
