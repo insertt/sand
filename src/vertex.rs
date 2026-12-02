@@ -15,6 +15,9 @@ const DEFAULT_REGION: &str = "global";
 const DEFAULT_TOKEN_COMMAND: &str = "gcloud auth application-default print-access-token";
 /// Google access tokens live for an hour; sbx asks for a new one before that.
 const DEFAULT_REFRESH: &str = "45m";
+/// Model in the API probe's URL. The probe sends no token, so Vertex only
+/// answers 401; the model just has to make it a real prediction path.
+const CHECK_MODEL: &str = "claude-sonnet-4-5";
 
 /// The `[vertex]` table with its defaults filled in.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -61,6 +64,17 @@ impl Vertex {
 
     pub fn host(&self) -> &str {
         &self.hosts[0]
+    }
+
+    /// The prediction endpoint the agent calls, probed for the API status: a
+    /// network policy that allows only prediction requests still lets it through.
+    pub fn check_url(&self) -> String {
+        format!(
+            "https://{}/v1/projects/{}/locations/{}/publishers/anthropic/models/{CHECK_MODEL}:rawPredict",
+            self.host(),
+            self.project,
+            self.region
+        )
     }
 
     /// Replaces `{project}`, `{region}`, `{host}` and `{token}` in every string of `overlay`.
@@ -135,6 +149,12 @@ mod tests {
 
         let v = vertex("[vertex]\nproject = \"p\"\nhosts = [\"gw.corp\"]\nrefresh = \"on-demand\"").unwrap();
         assert_eq!((v.hosts, v.refresh.as_str()), (vec!["gw.corp".to_string()], "on-demand"));
+
+        assert_eq!(
+            vertex("[vertex]\nproject = \"acme\"").unwrap().check_url(),
+            "https://aiplatform.googleapis.com/v1/projects/acme/locations/global/publishers/anthropic/models/\
+             claude-sonnet-4-5:rawPredict"
+        );
 
         assert!(vertex("").unwrap_err().to_string().contains("[vertex]"));
         assert!(vertex("[vertex]\nproject = \" \"").is_err());

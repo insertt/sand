@@ -290,7 +290,7 @@ impl Profile {
             }
             let vertex = Vertex::from_config(config)?;
             if overrides.is_none_or(|o| o.api_check_url.is_none()) {
-                profile.api_check_url = Some(format!("https://{}/", vertex.host()));
+                profile.api_check_url = Some(vertex.check_url());
             }
             profile.vertex = Some(vertex);
         }
@@ -416,7 +416,13 @@ mod tests {
         )
         .unwrap();
         let mut claude = Profile::resolve("claude", &config).unwrap();
-        assert_eq!(claude.api_check_url.as_deref(), Some("https://us-east5-aiplatform.googleapis.com/"));
+        assert_eq!(
+            claude.api_check_url.as_deref(),
+            Some(
+                "https://us-east5-aiplatform.googleapis.com/v1/projects/acme/locations/us-east5/publishers/\
+                 anthropic/models/claude-sonnet-4-5:rawPredict"
+            )
+        );
         assert!(claude.overlay["env"].get("CLAUDE_CODE_USE_VERTEX").is_none(), "wired once the sandbox is known");
         claude.wire_vertex("claude-proj");
         let env = &claude.overlay["env"];
