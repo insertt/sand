@@ -8,6 +8,8 @@
 
 use std::env;
 use std::ffi::OsString;
+use std::fs;
+use std::io::Write;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -115,7 +117,8 @@ fn run(watch: &Watch, ui: &Ui, stop: &AtomicBool) {
         wait = match look(watch, ui, stop, &mut offered) {
             Ok(Looked::Restart) => return,
             Ok(Looked::Done) => LOOK_EVERY,
-            Err(_) => {
+            Err(err) => {
+                note(watch, &format!("failed: {err:#}"));
                 (ui.status)(None);
                 RETRY_AFTER
             }
@@ -174,6 +177,7 @@ fn look(watch: &Watch, ui: &Ui, stop: &AtomicBool, offered: &mut Option<String>)
     let current = state::load(dirs, sandbox)?.ok_or_else(|| anyhow!("sand has no record of '{sandbox}'"))?;
     let mut latest = registry::digest(image)?;
     let Behind::Yes { running } = behind(&current, image, &latest) else { return Ok(Looked::Done) };
+    note(watch, &format!("{image} has build {latest}; the sandbox runs {running}"));
 
     if image::loaded(dirs, image).as_deref() != Some(latest.as_str()) {
         if *mode == NightlyUpdates::Ask {
@@ -195,6 +199,7 @@ fn look(watch: &Watch, ui: &Ui, stop: &AtomicBool, offered: &mut Option<String>)
         if stop.load(Ordering::Relaxed) {
             return Ok(Looked::Done);
         }
+        note(watch, "downloading");
         let mut shown = None;
         let archive = image::download(dirs, image, &mut |done, total| {
             let percent = done.checked_mul(100).and_then(|d| d.checked_div(total)).unwrap_or(0);
@@ -203,8 +208,10 @@ fn look(watch: &Watch, ui: &Ui, stop: &AtomicBool, offered: &mut Option<String>)
                 (ui.status)(Some(format!("new image {percent}%")));
             }
         })?;
+        note(watch, "downloaded; loading it with `sbx template load`");
         (ui.status)(Some("new image: loading".to_string()));
         image::load(sbx, dirs, &archive)?;
+        note(watch, "loaded");
         latest = archive.digest.clone();
     }
     (ui.status)(Some("new image ready".to_string()));
@@ -220,7 +227,19 @@ fn look(watch: &Watch, ui: &Ui, stop: &AtomicBool, offered: &mut Option<String>)
          its mounts, MCP servers and conversation history are kept; anything installed in it by hand is lost.",
         registry::short(&latest)
     );
-    match (ui.ask)(&question, "Restart now", "Later") {
+    let said = (ui.ask)(&question, "Restart now", "Later");
+    note(
+        watch,
+        &format!(
+            "asked to restart: {}",
+            match said {
+                Some(true) => "now",
+                Some(false) => "later",
+                None => "no answer",
+            }
+        ),
+    );
+    match said {
         Some(true) => {
             *RESTART.lock().unwrap_or_else(PoisonError::into_inner) = Some(latest);
             (ui.end)();
@@ -230,6 +249,15 @@ fn look(watch: &Watch, ui: &Ui, stop: &AtomicBool, offered: &mut Option<String>)
             *offered = Some(latest);
             Ok(Looked::Done)
         }
+    }
+}
+
+/// Adds a line to `update.log` in the sandbox's directory: the updater runs
+/// unseen, and a failure is otherwise only retried.
+fn note(watch: &Watch, what: &str) {
+    let file = watch.dirs.sandbox_dir(&watch.sandbox).join("update.log");
+    if let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(file) {
+        let _ = writeln!(file, "{} {what}", state::now());
     }
 }
 

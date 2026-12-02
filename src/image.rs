@@ -220,7 +220,17 @@ pub fn download(dirs: &Dirs, image: &str, progress: Progress) -> Result<Archive>
 /// Loads a downloaded image into the sandbox runtime, without a word on the
 /// terminal, and remembers which build of the image it is.
 pub fn load(sbx: &Sbx, dirs: &Dirs, archive: &Archive) -> Result<()> {
-    sbx.run_quiet(args!["template", "load", &archive.tar])?;
+    let out = sbx.output(args!["template", "load", &archive.tar])?;
+    if !out.status.success() {
+        // All of it: the last line alone rarely says why.
+        let said = [String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)].concat();
+        let said = said.trim();
+        bail!(
+            "`sbx template load` failed ({}){}",
+            out.status,
+            if said.is_empty() { String::new() } else { format!(": {said}") }
+        );
+    }
     record(dirs, &archive.image, &archive.digest)
 }
 
