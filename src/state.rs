@@ -82,25 +82,43 @@ pub fn save(dirs: &Dirs, state: &SandboxState) -> Result<()> {
     Ok(())
 }
 
+/// Changes the record of `name` with `change`, under a lock, so that sessions
+/// of one sandbox recording at the same time keep each other's changes.
+/// Answers the record as changed, or `None` when there is none.
+pub fn update(dirs: &Dirs, name: &str, change: impl FnOnce(&mut SandboxState)) -> Result<Option<SandboxState>> {
+    let _held = crate::lock::hold(&dirs.locks_dir().join(format!("{name}.state")))?;
+    let Some(mut state) = load(dirs, name)? else { return Ok(None) };
+    change(&mut state);
+    save(dirs, &state)?;
+    Ok(Some(state))
+}
+
 /// Forgets a sandbox. History lives in its own subdirectory and is only
-/// removed when `keep_history` is false.
+/// removed when `keep_history` is false. Session worktrees that still hold
+/// work are never removed here (see `worktree::clean_up`).
 pub fn forget(dirs: &Dirs, name: &str, keep_history: bool) -> Result<()> {
     let dir = dirs.sandbox_dir(name);
     if !dir.exists() {
         return Ok(());
     }
-    if !keep_history {
+    let history = dirs.history_dir(name);
+    let worktrees = [dirs.worktrees_dir(name), dirs.worktree_records_dir(name)];
+    let worktrees_left = has_entries(&worktrees[0]);
+    if !keep_history && !worktrees_left {
         return fs::remove_dir_all(&dir).with_context(|| format!("removing {}", dir.display()));
     }
-    let history = dirs.history_dir(name);
     for entry in fs::read_dir(&dir)? {
         let path = entry?.path();
-        if path == history {
+        if (keep_history && path == history) || (worktrees_left && worktrees.contains(&path)) {
             continue;
         }
         remove_any(&path)?;
     }
     Ok(())
+}
+
+fn has_entries(dir: &Path) -> bool {
+    fs::read_dir(dir).is_ok_and(|mut entries| entries.next().is_some())
 }
 
 pub fn remove_any(path: &Path) -> Result<()> {
@@ -226,5 +244,41 @@ mod tests {
         assert!(!dirs.runtime_dir("s1").exists());
         forget(&dirs, "s1", false).unwrap();
         assert!(!dirs.sandbox_dir("s1").exists());
+    }
+
+    #[test]
+    fn forget_keeps_worktrees_that_are_left() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dirs = dirs(tmp.path());
+        save(&dirs, &state("s1", "/p")).unwrap();
+        fs::create_dir_all(dirs.worktrees_dir("s1").join("brave-otter")).unwrap();
+        fs::create_dir_all(dirs.worktree_records_dir("s1")).unwrap();
+        fs::create_dir_all(dirs.history_dir("s1")).unwrap();
+        forget(&dirs, "s1", false).unwrap();
+        assert!(load(&dirs, "s1").unwrap().is_none() && !dirs.history_dir("s1").exists());
+        assert!(dirs.worktrees_dir("s1").join("brave-otter").exists() && dirs.worktree_records_dir("s1").exists());
+        fs::remove_dir(dirs.worktrees_dir("s1").join("brave-otter")).unwrap();
+        forget(&dirs, "s1", false).unwrap();
+        assert!(!dirs.sandbox_dir("s1").exists());
+    }
+
+    #[test]
+    fn concurrent_updates_keep_each_other() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dirs = dirs(tmp.path());
+        save(&dirs, &state("s1", "/p")).unwrap();
+        let threads: Vec<_> = (0..8)
+            .map(|i| {
+                let dirs = dirs.clone();
+                std::thread::spawn(move || {
+                    update(&dirs, "s1", |s| s.mcp.push(format!("server-{i}"))).unwrap();
+                })
+            })
+            .collect();
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        assert_eq!(load(&dirs, "s1").unwrap().unwrap().mcp.len(), 8);
+        assert!(update(&dirs, "nope", |_| {}).unwrap().is_none());
     }
 }

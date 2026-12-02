@@ -75,6 +75,18 @@ impl Dirs {
         self.sandbox_dir(name).join("requests")
     }
 
+    /// Session worktrees of the sandbox (`--worktree`), mounted read-write at
+    /// the same path inside it, so that git's links between them and the
+    /// repository hold on both sides.
+    pub fn worktrees_dir(&self, name: &str) -> PathBuf {
+        self.sandbox_dir(name).join("worktrees")
+    }
+
+    /// What sand knows about those worktrees, kept out of the sandbox's reach.
+    pub fn worktree_records_dir(&self, name: &str) -> PathBuf {
+        self.sandbox_dir(name).join("worktree-records")
+    }
+
     /// Where sand keeps the per-sandbox directories of every sandbox.
     pub fn sandboxes_dir(&self) -> PathBuf {
         self.data.join("sandboxes")

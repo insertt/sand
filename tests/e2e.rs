@@ -794,32 +794,125 @@ fn name_flag_picks_the_sandbox() {
     assert!(env.fails(&["codex", "--name", "bad name"]).contains("invalid sandbox name"));
 }
 
-#[test]
-fn two_sessions_cannot_share_a_sandbox() {
-    let env = Env::new();
-    let gate = env.root.join("gate");
-    let mut first: Child = env
-        .command(&["codex"])
-        .env("FAKE_SBX_RUN_WAIT", &gate)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
+/// Starts `sand args` with its agent held open until `gate` exists; answers
+/// once the agent runs.
+fn start_held(env: &Env, args: &[&str], gate: &Path) -> Child {
+    let child =
+        env.command(args).env("FAKE_SBX_RUN_WAIT", gate).stdout(Stdio::null()).stderr(Stdio::piped()).spawn().unwrap();
     let started = PathBuf::from(format!("{}.started", gate.display()));
     let deadline = Instant::now() + Duration::from_secs(30);
     while !started.exists() {
-        assert!(Instant::now() < deadline, "first session never started");
+        assert!(Instant::now() < deadline, "the session never started");
         std::thread::sleep(Duration::from_millis(20));
     }
+    let _ = fs::remove_file(&started);
+    child
+}
 
-    let err = env.fails(&["codex"]);
-    assert!(err.contains("already has a running session") && err.contains("codex on"), "{err}");
-    // A different sandbox on the same directory is fine.
-    env.ok(&["claude"]);
+#[test]
+fn sessions_share_a_sandbox_but_never_lose_it_to_a_recreate() {
+    let env = Env::new();
+    let gate = env.root.join("gate");
+    let mut first = start_held(&env, &["codex"], &gate);
+
+    // A second session joins without setting the sandbox up again from scratch.
+    env.take_log();
+    let out = env.ok(&["codex"]);
+    assert!(stderr(&out).contains("1 other session(s) attached"), "{}", stderr(&out));
+    let log = env.take_log();
+    assert!(starting(&log, "create").is_empty() && starting(&log, "rm").is_empty(), "{log:?}");
+    assert_eq!(starting(&log, "run").len(), 1);
+
+    // Recreating it would pull it out from under the first one.
+    for flag in ["--force-recreate", "--recreate"] {
+        let err = env.fails(&["codex", flag]);
+        assert!(err.contains("cannot recreate it") && err.contains("codex on"), "{err}");
+        assert!(starting(&env.take_log(), "rm").is_empty());
+    }
+    let status = String::from_utf8_lossy(&env.ok(&["status", "codex", "--no-probe"]).stdout).into_owned();
+    assert!(status.contains("codex on"), "{status}");
 
     fs::write(&gate, "").unwrap();
     assert!(first.wait().unwrap().success());
-    env.ok(&["codex"]);
+    env.ok(&["codex", "--force-recreate"]);
+    assert_eq!(starting(&env.take_log(), "rm"), vec!["rm --force codex-proj"]);
+}
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git").arg("-C").arg(dir).args(args).output().unwrap();
+    assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+fn init_repo(dir: &Path) {
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &["config", "user.email", "t@example.com"],
+        &["config", "user.name", "T"],
+        &["config", "commit.gpgsign", "false"],
+    ] {
+        git(dir, args);
+    }
+    fs::write(dir.join("a.txt"), "a").unwrap();
+    git(dir, &["add", "."]);
+    git(dir, &["commit", "-q", "-m", "first"]);
+}
+
+#[test]
+fn worktree_sessions_run_in_a_worktree_of_their_own() {
+    let env = Env::new();
+    // Outside a repository there is nothing to make a worktree of, and nothing is touched.
+    let err = env.fails(&["codex", "--worktree"]);
+    assert!(err.contains("not in one"), "{err}");
+    assert!(env.take_log().is_empty());
+
+    init_repo(&env.proj);
+    let worktrees = env.sandbox_dir("codex-proj").join("worktrees");
+    let wt = worktrees.join("fix-login");
+    let gate = env.root.join("gate");
+    let held = start_held(&env, &["codex", "--worktree=fix/login"], &gate);
+    let log = env.take_log();
+    // Its directory is mounted at the same path, and the agent starts in its worktree.
+    assert!(has(&log, &format!("mount codex-proj {}:{}:rw", env.p(&worktrees), env.p(&worktrees))), "{log:?}");
+    assert!(has(&log, &format!("run --name codex-proj --workdir {}", env.p(&wt))), "{log:?}");
+    assert_eq!(git(&wt, &["branch", "--show-current"]), "fix/login");
+    assert!(git(&env.proj, &["worktree", "list"]).contains(&env.p(&wt)));
+    // Nothing in git names sand.
+    assert!(!git(&env.proj, &["config", "--local", "--list"]).contains("sand"));
+
+    // Work the agent leaves keeps the worktree, and a later session carries on in it.
+    fs::write(wt.join("b.txt"), "b").unwrap();
+    fs::write(&gate, "").unwrap();
+    let out = held.wait_with_output().unwrap();
+    assert!(out.status.success());
+    let text = String::from_utf8_lossy(&out.stderr);
+    assert!(text.contains("worktree kept") && text.contains("1 changed file"), "{text}");
+    assert!(wt.join("b.txt").exists());
+    let listed = String::from_utf8_lossy(&env.ok(&["worktree", "ls", "codex"]).stdout).into_owned();
+    assert!(listed.contains("fix-login  fix/login  1 changed file"), "{listed}");
+    let err = env.fails(&["worktree", "rm", "fix-login", "codex"]);
+    assert!(err.contains("--force"), "{err}");
+
+    // A recreate keeps the worktree that holds work.
+    env.ok(&["codex", "--force-recreate"]);
+    assert!(wt.join("b.txt").exists());
+
+    // Once the work is gone the worktree goes when its session ends, with the branch sand made.
+    fs::remove_file(wt.join("b.txt")).unwrap();
+    env.take_log();
+    let out = env.ok(&["codex", "--worktree=fix/login"]);
+    assert!(has(&env.take_log(), &format!("run --name codex-proj --workdir {}", env.p(&wt))));
+    assert!(stderr(&out).contains("held nothing and was removed"), "{}", stderr(&out));
+    assert!(!wt.exists());
+    assert!(git(&env.proj, &["branch", "--list", "fix/login"]).is_empty());
+
+    // Without a name it gets a fresh one, on a branch of the same name.
+    let out = env.ok(&["codex", "--worktree"]);
+    let log = env.take_log();
+    let run = starting(&log, "run").pop().unwrap();
+    let dir = run.rsplit('/').next().unwrap();
+    assert!(dir.contains('-') && !dir.contains("sand"), "{run}");
+    assert!(stderr(&out).contains(&format!("on branch {dir}")), "{}", stderr(&out));
 }
 
 #[test]

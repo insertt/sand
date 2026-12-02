@@ -98,6 +98,7 @@ the same.
 | `--shell`, `--no-shell` | Set the sandbox up as usual, then open a login shell in it (in the primary workspace) instead of the agent; exiting the shell ends the session. `--no-shell` opens the agent even with `attach = "shell"` in the config. |
 | `--recreate` | Remove the sandbox and create it again, asking what to keep of its conversation history, mounts and MCP servers (see [Recreating a sandbox](#recreating-a-sandbox)). |
 | `--force-recreate` | Remove the sandbox and create it again from the command line alone, without asking: its history, and mounts and MCP servers the command line does not name, are dropped. |
+| `--worktree[=NAME]` | Run in a git worktree of its own, so that sessions sharing the sandbox do not edit each other's files: a new one on a new branch, or with `NAME` the one for branch `NAME`, made if missing (see [Several sessions per sandbox](#several-sessions-per-sandbox)). |
 | `--scratch` | No project: use the shared scratch directory, which persists and is shared by all harnesses. |
 | `--dedicated-scratch` | No project: a throwaway mountless sandbox, removed when the agent exits. |
 | `--name NAME` | Sandbox name. The default is `<harness>-<directory>`. |
@@ -117,11 +118,13 @@ Other commands:
 | `sand allow [HARNESS] [DIR]` | Allow hosts the sandbox was blocked from reaching (see [Blocked network access](#blocked-network-access)). |
 | `sand mount [HARNESS] DIR[:ro\|:rw]...` | Add extra mounts to an existing sandbox, also while an agent runs (see [Adding mounts later](#adding-mounts-later)). |
 | `sand umount [HARNESS] DIR...` | Remove them again. |
+| `sand worktree ls [HARNESS] [DIR]` | List the sandbox's worktrees: branch, what each holds, whether a session uses it. |
+| `sand worktree rm NAME [HARNESS] [DIR]` | Remove a worktree, with the branch made for it. One holding changes or commits no other branch has needs `--force`. |
 | `sand template build\|save\|ls\|rm` | Manage [templates](#templates). |
 
 `sand status` prints the harness, kind, creation time, template, nightly image,
 mounts (sand's own included), MCP servers and data directory, whether `sbx`
-reports the sandbox running and whether a `sand` session is attached, and checks
+reports the sandbox running and which `sand` sessions are attached, and checks
 whether the agent API is reachable from inside it and how the MCP servers are
 doing. The live checks run only while the sandbox is running, so `sand status`
 never starts one; `--no-probe` skips them and runs nothing inside the sandbox,
@@ -203,13 +206,46 @@ launch it is also a working directory of Claude Code, as every extra mount is
 (`permissions.additionalDirectories` in the sandbox's settings). sand's own data
 directory is never mounted this way.
 
-### One session per sandbox
+### Several sessions per sandbox
 
-`sand` holds an OS file lock for the sandbox while a session runs. A second
-`sand` on the same sandbox, whether in a terminal or from an editor, fails
-immediately and says who holds it. The lock is released if `sand` crashes.
+Several `sand` sessions can run in one sandbox at once, in terminals or from
+editors. A session joining a running sandbox waits while another one is setting
+it up, then starts its agent beside the others. One of the sessions answers the
+sandbox's network prompts and looks for newer nightly images for all of them;
+when it ends, another takes over. What would remove the sandbox from under the
+others waits: `--recreate` and `--force-recreate` fail while another session is
+attached, a switch to a newer nightly image happens once the session is alone,
+and a `--dedicated-scratch` sandbox still in use is left in place. All of this
+uses OS file locks in sand's data directory, released if `sand` crashes.
 Sessions started with plain `sbx run` are not detected. `sand mount`,
-`sand umount`, `sand status` and `sand allow` do not take the lock.
+`sand umount`, `sand status` and `sand allow` work while sessions run.
+
+By default the sessions share the checkout, so their agents see, and can
+overwrite, each other's edits. With `--worktree` a session gets a git worktree
+of the primary workspace and its agent starts there:
+
+```console
+$ sand claude                          # first session, in the checkout
+$ sand claude --worktree               # second one, on a new branch such as brave-otter
+$ sand claude --worktree=fix/login     # on branch fix/login, made at HEAD if missing
+```
+
+The branch has a plain name, and sand adds nothing to the repository's
+configuration. Worktrees live in sand's directory for the sandbox
+(`sandboxes/<sandbox>/worktrees/` in its data directory), not inside or next
+to the repository, so tools that do not read `.gitignore` never see a second
+copy of the project. That directory is mounted at the same path inside the
+sandbox, so `git worktree list`, and the editors and git tools that use it, show
+the worktree on both sides, and you can open it on the host. When the session
+ends, a worktree with no changes and no commits that another branch, remote
+branch or tag lacks is removed, together with its branch if sand created it.
+Otherwise it is kept: `sand claude --worktree=NAME` carries on in it, and
+`sand worktree rm NAME` removes it. Recreating the sandbox keeps the worktrees
+that hold work. The repository's git directory has to be inside the primary
+workspace, so open the sandbox on the repository's top directory.
+`--worktree` opens the terminal UI (or the native one in Tern) rather than
+Tern's chat, and does not go with `--acp`, where the editor names the working
+directory.
 
 ## What sand sets up
 
@@ -695,7 +731,7 @@ Tern starts `sand <harness> --acp` in the current directory, which keeps the
 sandbox's mounts and MCP servers; while the chat is open, the first `sand`
 holds a handoff lock (`locks/<sandbox>.handoff` in sand's data directory), so
 the ACP session skips the setup it has just done and starts the agent right
-away. With `--name`, `--scratch`,
+away. With `--name`, `--worktree`, `--scratch`,
 `--dedicated-scratch`, a primary workspace other than the current directory,
 or agent arguments, the terminal UI opens instead. To always get the terminal
 UI, add the agent's id to `agents.keep_tui` in Tern's settings.
@@ -772,8 +808,8 @@ All harness keys: `agent`, `host_config_dir`, `sandbox_config_dir`, `copy`,
 
 State lives in the platform data directory (`~/.local/share/sand`,
 `~/Library/Application Support/sand`, `%LOCALAPPDATA%\sand`), or
-`$SAND_DATA_DIR`: per-sandbox state and history, the shared scratch directory,
-and session locks.
+`$SAND_DATA_DIR`: per-sandbox state, history and session worktrees, the shared
+scratch directory, and session locks.
 
 Environment variables:
 

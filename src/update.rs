@@ -220,6 +220,12 @@ fn look(watch: &Watch, ui: &Ui, stop: &AtomicBool, offered: &mut Option<String>)
     if offered.as_deref() == Some(latest.as_str()) {
         return Ok(Looked::Done);
     }
+    // The restart recreates the sandbox, which waits for the other sessions;
+    // asked again once this one is alone.
+    if crate::lock::sessions(dirs, sandbox).len() > 1 {
+        (ui.status)(Some("new image ready: restart once the other sessions end".to_string()));
+        return Ok(Looked::Done);
+    }
     let question = format!(
         "The new nightly image is ready for sandbox '{sandbox}'\n\n\
          {image} ({}) is downloaded.\n\n\
@@ -263,10 +269,7 @@ fn note(watch: &Watch, what: &str) {
 
 /// Remembers that the person skipped this build: it is not offered again.
 fn decline(dirs: &Dirs, sandbox: &str, digest: &str) -> Result<()> {
-    if let Some(mut current) = state::load(dirs, sandbox)? {
-        current.declined_digest = Some(digest.to_string());
-        state::save(dirs, &current)?;
-    }
+    state::update(dirs, sandbox, |current| current.declined_digest = Some(digest.to_string()))?;
     Ok(())
 }
 

@@ -17,6 +17,9 @@ Examples:
   sand claude --force-recreate               rebuild it from the command line alone
   sand codex --no-attach                     set the sandbox up without opening the agent
   sand claude --shell                        set the sandbox up and open a shell in it
+  sand claude --worktree                     another session, in its own git worktree
+  sand claude --worktree=fix-login           …on branch fix-login, or carrying on in its worktree
+  sand worktree ls                           worktrees of this directory's sandbox
   sand codex --scratch                       shared scratch space, no project
   sand --acp                                 ACP agent on stdio (for editors)
   sand codex --install-acp zed               register `sand codex --acp` in Zed
@@ -60,6 +63,41 @@ pub enum Command {
     Mount(MountArgs),
     /// Unmount directories from an existing sandbox, also while a session runs
     Umount(MountArgs),
+    /// List or remove the git worktrees sessions started with --worktree
+    Worktree {
+        #[command(subcommand)]
+        action: WorktreeCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum WorktreeCommand {
+    /// List the sandbox's worktrees and what each holds
+    #[command(alias = "list")]
+    Ls(WorktreeArgs),
+    /// Remove a worktree, with the branch made for it
+    Rm {
+        /// Worktree (its name or branch, from `sand worktree ls`)
+        worktree: String,
+
+        /// Remove it even if it holds changes or commits no other branch has, losing them
+        #[arg(long)]
+        force: bool,
+
+        #[command(flatten)]
+        sandbox: WorktreeArgs,
+    },
+}
+
+#[derive(Debug, Args)]
+pub struct WorktreeArgs {
+    /// Harness and project directory identifying the sandbox (default: current directory)
+    #[arg(value_name = "HARNESS] [DIR")]
+    pub targets: Vec<String>,
+
+    /// Sandbox name
+    #[arg(long, value_name = "NAME")]
+    pub name: Option<String>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -149,6 +187,18 @@ pub struct RunArgs {
     #[arg(long, value_name = "NAME")]
     pub name: Option<String>,
 
+    /// Run in a git worktree of its own, so that sessions sharing the sandbox do not edit each other's
+    /// files: a new one on a new branch, or with NAME the one for that branch, made if missing
+    #[arg(
+        long,
+        value_name = "NAME",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "",
+        conflicts_with_all = ["scratch", "dedicated_scratch", "no_attach", "acp"]
+    )]
+    pub worktree: Option<String>,
+
     /// Register sand as an ACP agent in an editor or terminal, then exit
     #[arg(long, value_enum, value_name = "CLIENT")]
     pub install_acp: Option<AcpClient>,
@@ -168,6 +218,11 @@ pub struct RunArgs {
 
 impl RunArgs {
     /// `--native` or `--no-native`: wins over the environment and the config.
+    /// `--worktree` with the name given, if one was.
+    pub fn worktree(&self) -> Option<Option<&str>> {
+        self.worktree.as_deref().map(|name| Some(name).filter(|n| !n.is_empty()))
+    }
+
     pub fn forced_native(&self) -> Option<bool> {
         if self.native {
             Some(true)
@@ -282,6 +337,13 @@ mod tests {
         assert!(run(&["--open-config"]).open_config && !run(&["codex"]).open_config);
         assert!(run(&["codex", "--native"]).native && run(&["codex", "--no-native"]).no_native);
         assert!(run(&["codex", "--shell"]).shell && run(&["codex", "--no-shell"]).no_shell);
+        assert_eq!(run(&["codex"]).worktree(), None);
+        assert_eq!(run(&["codex", "--worktree"]).worktree(), Some(None));
+        assert_eq!(run(&["codex", "--worktree=fix/x"]).worktree(), Some(Some("fix/x")));
+        // Without `=` the next word stays a mount.
+        let a = run(&["codex", "--worktree", "."]);
+        assert_eq!(a.worktree(), Some(None));
+        assert_eq!(a.targets, ["codex", "."]);
     }
 
     #[test]
@@ -313,6 +375,10 @@ mod tests {
             &["codex", "--shell", "--native"],
             &["codex", "--shell", "--no-attach"],
             &["codex", "--shell", "--", "--continue"],
+            &["codex", "--worktree", "--scratch"],
+            &["codex", "--worktree", "--dedicated-scratch"],
+            &["codex", "--worktree", "--no-attach"],
+            &["codex", "--worktree", "--acp"],
         ];
         for args in bad {
             assert!(Cli::try_parse_from(std::iter::once("sand").chain(args.iter().copied())).is_err(), "{args:?}");
@@ -343,5 +409,15 @@ mod tests {
         );
         assert!(matches!(Cli::try_parse_from(["sand", "umount", "../lib"]).unwrap().command, Some(Command::Umount(_))));
         assert!(Cli::try_parse_from(["sand", "mount"]).is_err());
+        let cli = Cli::try_parse_from(["sand", "worktree", "rm", "fix-x", "claude", "--force", "--name", "s"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Worktree { action: WorktreeCommand::Rm { ref worktree, force: true, ref sandbox } })
+                if worktree == "fix-x" && sandbox.targets == ["claude"] && sandbox.name.as_deref() == Some("s")
+        ));
+        let cli = Cli::try_parse_from(["sand", "worktree", "ls", "codex"]).unwrap();
+        assert!(
+            matches!(cli.command, Some(Command::Worktree { action: WorktreeCommand::Ls(ref a) }) if a.targets == ["codex"])
+        );
     }
 }

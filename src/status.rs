@@ -25,8 +25,8 @@ struct Status {
     name: String,
     /// As reported by `sbx ls --json` (running, stopped, …).
     sbx_state: Option<String>,
-    /// Who holds the session lock, while a sand session is attached.
-    session: Option<String>,
+    /// The sand sessions attached to the sandbox.
+    sessions: Vec<String>,
     data_dir: PathBuf,
     /// sand's record; `None` for a sandbox sand did not create.
     record: Option<SandboxState>,
@@ -64,7 +64,7 @@ pub fn status(args: StatusArgs, dirs: &Dirs, config: &Config) -> Result<i32> {
     };
     let status = Status {
         sbx_state,
-        session: lock::holder(dirs, &name),
+        sessions: lock::sessions(dirs, &name),
         data_dir: dirs.sandbox_dir(&name),
         record,
         api,
@@ -97,7 +97,11 @@ fn print(d: &Status, harness: &str, profile: &Profile, skipped: Option<&str>, no
     println!();
     row("sandbox", style(&d.name).cyan().bold().to_string());
     row("state", describe_sbx_state(d.sbx_state.as_deref()));
-    row("session", d.session.clone().unwrap_or_else(|| "none attached".to_string()));
+    match d.sessions.as_slice() {
+        [] => row("session", "none attached".to_string()),
+        [one] => row("session", one.clone()),
+        many => rows("sessions", many.to_vec()),
+    }
     let api = || match (d.api, skipped) {
         (Some(api), _) => for_stdout(runtime::describe_api(api, profile)),
         (None, reason) => style(reason.unwrap_or("not checked")).dim().to_string(),
