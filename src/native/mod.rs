@@ -308,6 +308,21 @@ pub fn update(update: Update) -> bool {
     host().as_ref().is_some_and(|h| h.send(Command::Update(update)))
 }
 
+/// A way to show updates that keeps working once the chat has started, for
+/// work that ends after setup hands over. `None` without a native surface.
+pub fn updates() -> Option<impl Fn(Update) -> bool + Send + 'static> {
+    let (tx, waker) = {
+        let host = host();
+        let host = host.as_ref()?;
+        (host.tx.clone(), host.waker.clone())
+    };
+    Some(move |update: Update| {
+        let sent = tx.send(Command::Update(update)).is_ok();
+        waker.wake();
+        sent
+    })
+}
+
 /// Starts the chat on the native surface and waits for it to end; `None`
 /// when there is no native surface. Answers the exit code.
 pub fn chat(spec: ChatSpec) -> Option<Result<i32>> {

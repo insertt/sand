@@ -186,8 +186,12 @@ fn harness_alone_means_the_current_directory() {
     b.ok(&["codex", "."]);
     let strip = |env: &Env| -> Vec<String> {
         let root = env.p(&env.root);
-        // The keep-alive session starts in the background, so its position in the log varies.
-        env.take_log().iter().filter(|l| !l.contains("read _")).map(|l| l.replace(&root, "<root>")).collect()
+        // The keep-alive session starts in the background and the API probe runs
+        // alongside the config copy, so their positions in the log vary.
+        let mut log: Vec<String> =
+            env.take_log().iter().filter(|l| !l.contains("read _")).map(|l| l.replace(&root, "<root>")).collect();
+        log.sort();
+        log
     };
     let (la, lb) = (strip(&a), strip(&b));
     assert_eq!(la, lb);

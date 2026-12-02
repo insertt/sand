@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::thread;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -1159,19 +1160,21 @@ pub fn run(args: RunArgs, dirs: &Dirs, config: &Config) -> Result<i32> {
     if let Some(extra) = network::working_directories(&state.mounts).filter(|_| profile.network_prompts) {
         sync::deep_merge(&mut synced.overlay, extra);
     }
-    sync_config(&sbx, dirs, config, &synced, &state.name)?;
-
-    log::step("Checking agent API and MCP servers");
     let runtime_dir = dirs.runtime_dir(&state.name);
     runtime::write_info(&runtime_dir, &state.name, profile)?;
-    let mcp_status = mcp::status(&sbx, &state.mcp);
-    runtime::write_mcp_status(&runtime_dir, &mcp_status)?;
-    let api = if args.acp { ApiState::Skipped } else { runtime::check_api(&sbx, &state.name, profile) };
+    // The checks run while the configuration is copied; a native surface does
+    // not wait for them at all, its status fills in when they are done.
+    let checks = Checks::start(&sbx, &state, profile, args.acp, &runtime_dir);
+    sync_config(&sbx, dirs, config, &synced, &state.name)?;
+
     if native::active() {
         native::update(native::Update::Mounts(state.mounts.describe()));
-        native::update(native::Update::Api(api));
-        native::update(native::Update::Mcp(mcp_status.clone()));
+        if let Some(send) = native::updates() {
+            checks.deliver(send);
+        }
     } else {
+        log::step("Checking agent API and MCP servers");
+        let (api, mcp_status) = checks.wait();
         runtime::banner(&state.name, profile, &state.mounts, api, &mcp_status);
     }
     if args.no_attach {
@@ -1205,6 +1208,42 @@ pub fn run(args: RunArgs, dirs: &Dirs, config: &Config) -> Result<i32> {
         log::info(format!("sandbox '{}' is kept; `sand {} --resume` attaches to it again", state.name, profile.name));
     }
     Ok(code)
+}
+
+/// The agent API and MCP checks, under way in the background. The API probe
+/// is the slow one (over a second for Vertex AI); the two run side by side.
+struct Checks(thread::JoinHandle<(ApiState, Vec<mcp::McpStatus>)>);
+
+impl Checks {
+    fn start(sbx: &Sbx, state: &SandboxState, profile: &Profile, acp: bool, runtime_dir: &Path) -> Self {
+        let (sbx, name, servers, profile, runtime_dir) =
+            (sbx.clone(), state.name.clone(), state.mcp.clone(), profile.clone(), runtime_dir.to_path_buf());
+        Self(thread::spawn(move || {
+            thread::scope(|scope| {
+                let api =
+                    scope.spawn(|| if acp { ApiState::Skipped } else { runtime::check_api(&sbx, &name, &profile) });
+                let mcp_status = mcp::status(&sbx, &servers);
+                if let Err(err) = runtime::write_mcp_status(&runtime_dir, &mcp_status) {
+                    log::warn(format!("could not write the MCP status for the status line: {err:#}"));
+                }
+                (api.join().unwrap_or(ApiState::Unreachable), mcp_status)
+            })
+        }))
+    }
+
+    fn wait(self) -> (ApiState, Vec<mcp::McpStatus>) {
+        self.0.join().unwrap_or((ApiState::Unreachable, Vec::new()))
+    }
+
+    /// Hands the results to `send` once they are in, without waiting for them.
+    fn deliver(self, send: impl Fn(native::Update) -> bool + Send + 'static) {
+        thread::spawn(move || {
+            let (api, mcp_status) = self.wait();
+            if send(native::Update::Mcp(mcp_status)) {
+                send(native::Update::Api(api));
+            }
+        });
+    }
 }
 
 /// Whether the session may be drawn natively in Tern, should the terminal
