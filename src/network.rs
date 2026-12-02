@@ -2039,7 +2039,8 @@ mod tests {
                 .contains(&format!("\nmake test\n: > {}\nexec ", crate::sbx::shell_quote(&done.display().to_string()))),
             "{split}"
         );
-        assert!(done.starts_with(tmp.path().join("data")), "in sand's own directory, out of the sandbox's reach");
+        let data = dunce::canonicalize(tmp.path()).unwrap().join("data");
+        assert!(done.starts_with(data), "in sand's own directory, out of the sandbox's reach");
 
         // While it runs, another float opens beside it; the user's own float is never taken.
         let busy = file(&mut worker, "f2", float.clone());
