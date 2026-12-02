@@ -50,13 +50,22 @@ pub fn classify_api(output: &str) -> ApiState {
 
 pub fn check_api(sbx: &Sbx, sandbox: &str, profile: &Profile) -> ApiState {
     let Some(url) = &profile.api_check_url else { return ApiState::NotConfigured };
-    let script = format!("curl -sS -m 6 -w '\\n%{{http_code}}' {} 2>/dev/null", shell_quote(url));
+    let script =
+        format!("curl -sS -m 6 {}-w '\\n%{{http_code}}' {} 2>/dev/null", probe_method(profile), shell_quote(url));
     match sbx.capture(args!["exec", sandbox, "bash", "-lc", script]) {
         Ok(Some(out)) => classify_api(&out),
         // curl exits non-zero on transport errors.
         _ => ApiState::Unreachable,
     }
 }
+
+/// Extra curl arguments for the API probe. Vertex AI is probed with an empty
+/// POST: a policy that allows only prediction requests rejects a GET.
+fn probe_method(profile: &Profile) -> &'static str {
+    if profile.vertex.is_some() { VERTEX_PROBE_ARGS } else { "" }
+}
+
+const VERTEX_PROBE_ARGS: &str = "-X POST -H 'content-type: application/json' -d '{}' ";
 
 /// Writes the files the in-sandbox status line reads.
 pub fn write_info(runtime: &Path, sandbox: &str, profile: &Profile) -> Result<()> {
@@ -212,6 +221,7 @@ value() {{ sed -n "s/^$1=//p" "$DIR/info" 2>/dev/null | head -n 1; }}
 name=$(value sandbox)
 [ -n "$name" ] || name="${{SANDBOX_NAME:-sandbox}}"
 api_url=$(value api_url)
+auth=$(value auth)
 
 now=$(date +%s)
 age() {{
@@ -220,7 +230,11 @@ age() {{
 }}
 
 probe_api() {{
-  out=$(curl -sS -m 6 -w '\n%{{http_code}}' "$api_url" 2>/dev/null) || out=000
+  if [ "$auth" = vertex ]; then
+    out=$(curl -sS -m 6 {VERTEX_PROBE_ARGS}-w '\n%{{http_code}}' "$api_url" 2>/dev/null) || out=000
+  else
+    out=$(curl -sS -m 6 -w '\n%{{http_code}}' "$api_url" 2>/dev/null) || out=000
+  fi
   code=$(printf '%s\n' "$out" | tail -n 1)
   case "$code" in
     000|5??) state=down ;;

@@ -991,7 +991,15 @@ fn vertex_auth_registers_a_refreshing_token_secret_and_points_claude_at_vertex()
     let at = |needle: &str| log.iter().position(|l| l.contains(needle)).unwrap_or_else(|| panic!("{needle}: {log:#?}"));
     assert!(at("secret set-custom") < at("create --name claude-proj"), "{log:#?}");
     assert_eq!(log.last().unwrap(), "run --name claude-proj -e ANTHROPIC_AUTH_TOKEN=sand-vertex-claude-proj");
-    assert!(has(&log, "curl -sS -m 6 -w '\\n%{http_code}' https://us-east5-aiplatform.googleapis.com/"), "{log:#?}");
+    assert!(
+        has(
+            &log,
+            "curl -sS -m 6 -X POST -H 'content-type: application/json' -d '{}' -w '\\n%{http_code}' \
+             https://us-east5-aiplatform.googleapis.com/v1/projects/acme/locations/us-east5/publishers/anthropic/\
+             models/claude-sonnet-4-5:rawPredict"
+        ),
+        "{log:#?}"
+    );
 
     let staged = env.sandbox_dir("claude-proj").join("runtime/sync/home/.claude/settings.json");
     let settings: serde_json::Value = serde_json::from_str(&fs::read_to_string(&staged).unwrap()).unwrap();

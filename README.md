@@ -305,7 +305,9 @@ never sees. On every launch `sand`:
   the `env` of the sandbox's `settings.json`. `ANTHROPIC_AUTH_TOKEN` holds a
   placeholder (`sand-vertex-<sandbox>`); the sandbox proxy replaces it with the
   token on requests to the Vertex AI hosts;
-- probes the Vertex AI host instead of `api.anthropic.com` for the API status.
+- probes Vertex AI's prediction endpoint (an empty `POST` to `…:rawPredict`)
+  instead of `api.anthropic.com` for the API status, so a policy that allows
+  only prediction requests does not show the API as blocked.
 
 `gcloud` has to be signed in on the host (`gcloud auth login`) and on the
 `PATH` of the `sbx` daemon, and the Vertex AI host has to be allowed by the
