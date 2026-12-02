@@ -163,14 +163,14 @@ test("Tern panes are read through sand's MCP server, which waits for the answer"
     return { value: { exitCode: 0, stdout: `${JSON.stringify(answer)}\n`, stderr: '' } }
   })
 
-  const read = await $.tool.call({ tool: 'mcp__sand__tern_capture', block: '43', scrollback: true, reason: 'the log' })
+  const read = await $.tool.call({ tool: 'mcp__sand__tern_capture', block: '43', scrollback: true, lines: 50, offset: 1.5, reason: 'the log' })
   expect(read.result).toBe('line 1\nline 2')
   expect(runs[0]?.argv).toEqual([
     'node',
     '/home/agent/.local/share/sand/mcp/sand.mjs',
     'call',
     'tern_capture',
-    JSON.stringify({ block: '43', scrollback: true, reason: 'the log' }),
+    JSON.stringify({ block: '43', scrollback: true, lines: 50, reason: 'the log' }),
   ])
   expect(runs[0]?.timeoutMs).toBeGreaterThan(300_000)
 
@@ -233,6 +233,8 @@ test('tern_run goes through sand, and the agent hears about the host tools only 
   const ran = await $.tool.call({ tool: 'mcp__sand__tern_run', command: ' docker compose logs -f ', reason: 'the error' })
   expect(ran.result).toMatch(/Tern pane 77/)
   expect(runs[0]?.slice(2)).toEqual(['call', 'tern_run', JSON.stringify({ command: 'docker compose logs -f', reason: 'the error' })])
+  await $.tool.call({ tool: 'mcp__sand__tern_run', command: 'npm run dev', layout: 'down', beside: 77, corner: ' ' })
+  expect(runs[1]?.slice(3)).toEqual(['tern_run', JSON.stringify({ command: 'npm run dev', layout: 'down', beside: '77' })])
   expect((await $.tool.call({ tool: 'mcp__sand__tern_run', command: '' })).deny).toBe('Give the command to run as `command`.')
 
   const composed = await $.prompt.compose(COMPOSE)

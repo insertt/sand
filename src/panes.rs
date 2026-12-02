@@ -10,6 +10,7 @@
 //! are asked in Tern itself when it can: a card at the top of sand's own
 //! pane, which sand draws and its Tern plugin (installed by sand) answers.
 
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs;
 use std::path::PathBuf;
@@ -74,6 +75,60 @@ pub struct Pane {
     pub live: bool,
     /// Its program has ended (Tern keeps a block whose program failed open to read).
     pub exited: bool,
+    /// Its size in cells, columns by rows.
+    pub size: Option<(u64, u64)>,
+    /// When it floats as a picture in picture: the pane it floats over, and the corner.
+    pub pip: Option<(u64, String)>,
+}
+
+/// One tab of the window and how its split panes are laid out (floating panes
+/// are not in `layout`; their `pip` says what they float over).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Tab {
+    pub session: String,
+    pub number: u64,
+    pub shown: bool,
+    pub zoomed: bool,
+    pub panes: Vec<u64>,
+    pub layout: Option<Layout>,
+}
+
+/// A tab's split tree, as `tern ls --json` gives it: `side_by_side` splits put
+/// `a` left of `b` (what `tern split … right` makes), the others `a` above `b`
+/// (`down`); `ratio` is `a`'s share.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Layout {
+    Pane(u64),
+    Split { side_by_side: bool, ratio: f64, a: Box<Layout>, b: Box<Layout> },
+}
+
+impl Layout {
+    fn parse(v: &Value) -> Option<Self> {
+        if let Some(id) = v.get("Leaf").and_then(Value::as_u64) {
+            return Some(Self::Pane(id));
+        }
+        let split = v.get("Split")?;
+        Some(Self::Split {
+            side_by_side: split.get("axis").and_then(Value::as_str) == Some("Row"),
+            ratio: split.get("ratio").and_then(Value::as_f64).unwrap_or(0.5).clamp(0.0, 1.0),
+            a: Box::new(Self::parse(split.get("a")?)?),
+            b: Box::new(Self::parse(split.get("b")?)?),
+        })
+    }
+
+    fn holds(&self, id: u64) -> bool {
+        match self {
+            Self::Pane(p) => *p == id,
+            Self::Split { a, b, .. } => a.holds(id) || b.holds(id),
+        }
+    }
+}
+
+/// The window as `tern ls --json` lists it: its blocks, and its tabs' layouts.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Window {
+    pub panes: Vec<Pane>,
+    pub tabs: Vec<Tab>,
 }
 
 impl Pane {
@@ -88,17 +143,31 @@ impl Pane {
 /// The blocks of the window's sessions in `tern ls --json`; `None` when it
 /// does not read as such a listing.
 pub fn parse_ls(json: &str) -> Option<Vec<Pane>> {
+    parse_window(json).map(|w| w.panes)
+}
+
+/// The window's blocks and its tabs' layouts in `tern ls --json`; `None` when
+/// it does not read as such a listing.
+pub fn parse_window(json: &str) -> Option<Window> {
     let parsed: Value = serde_json::from_str(json).ok()?;
     let text = |v: &Value, key: &str| v.get(key).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
-    let mut panes = Vec::new();
+    let flag = |v: &Value, key: &str| v.get(key).and_then(Value::as_bool).unwrap_or(false);
+    let mut window = Window::default();
     for session in parsed.get("sessions")?.as_array()? {
         let name =
             text(session, "name").or_else(|| session.get("id").map(|id| id.to_string())).unwrap_or_else(|| "?".into());
         for tab in session.get("tabs").and_then(Value::as_array).into_iter().flatten() {
             let number = tab.get("number").and_then(Value::as_u64).unwrap_or(0);
+            let mut ids = Vec::new();
             for block in tab.get("blocks").and_then(Value::as_array).into_iter().flatten() {
                 let Some(id) = block.get("id").and_then(Value::as_u64) else { continue };
-                panes.push(Pane {
+                ids.push(id);
+                let cells = |key: &str| block.get(key).and_then(Value::as_u64);
+                let pip = block.get("pip").and_then(|p| {
+                    let owner = p.get("owner").and_then(Value::as_u64)?;
+                    Some((owner, text(p, "corner").unwrap_or_default()))
+                });
+                window.panes.push(Pane {
                     id,
                     session: name.clone(),
                     tab: number,
@@ -108,25 +177,53 @@ pub fn parse_ls(json: &str) -> Option<Vec<Pane>> {
                     focused: block.get("focused").and_then(Value::as_bool).unwrap_or(false),
                     live: block.get("live").and_then(Value::as_bool).unwrap_or(true),
                     exited: block.get("exited").is_some_and(|e| !e.is_null()),
+                    size: cells("cols").zip(cells("rows")),
+                    pip,
                 });
             }
+            window.tabs.push(Tab {
+                session: name.clone(),
+                number,
+                shown: flag(tab, "shown"),
+                zoomed: flag(tab, "zoomed"),
+                panes: ids,
+                layout: tab.get("splits").and_then(Layout::parse),
+            });
         }
     }
-    Some(panes)
+    Some(window)
 }
 
-/// The listing the agent reads: one pane a line, its id first.
-pub fn listing(panes: &[Pane], own: Option<&str>) -> String {
-    if panes.is_empty() {
+/// The listing the agent reads: tab by tab, how its panes are laid out, one
+/// pane a line with its id first; `started` are the panes the agent's own
+/// commands opened, which tern_run can place new ones beside.
+pub fn listing(window: &Window, own: Option<&str>, started: &HashSet<u64>) -> String {
+    if window.panes.is_empty() {
         return "Tern shows no panes in this window.".into();
     }
     let mut out = String::from(
-        "Panes of the Tern window sand runs in. Read one with tern_capture and its id; the user is asked first.\n",
+        "Panes of the Tern window sand runs in, tab by tab, laid out as Tern shows them (sizes in columns×rows). \
+         Read one with tern_capture and its id; the user is asked first. tern_run places a new pane beside this \
+         agent's own pane or one marked \"beside\": \"right\" splits it in half side by side, \"down\" in half \
+         one above the other, \"float\" floats over it.\n",
     );
-    for pane in panes {
+    let line = |pane: &Pane| {
         let mut notes = Vec::new();
         if own == Some(pane.id.to_string().as_str()) {
             notes.push("this agent's own pane".to_string());
+        }
+        if started.contains(&pane.id) {
+            notes.push("opened by tern_run, usable as beside".into());
+        }
+        if let Some((owner, corner)) = &pane.pip {
+            let corner = match corner.as_str() {
+                "tl" => " in the top left corner",
+                "tr" => " in the top right corner",
+                "bl" => " in the bottom left corner",
+                "br" => " in the bottom right corner",
+                _ => "",
+            };
+            notes.push(format!("floating over {owner}{corner}"));
         }
         if pane.focused {
             notes.push("focused".into());
@@ -135,18 +232,95 @@ pub fn listing(panes: &[Pane], own: Option<&str>) -> String {
             notes.push("exited".into());
         }
         if let Some(program) = &pane.program {
-            notes.push(format!("runs {}", one_line(program, 80)));
+            // A line break shown as one: tern_run puts the shell after the command on a line of its own.
+            notes.push(format!("runs {}", one_line(&program.replace('\n', " \u{21b5} "), 80)));
         }
         if let Some(cwd) = &pane.cwd {
             notes.push(format!("in {}", one_line(cwd, 120)));
         }
-        out.push_str(&format!("- {}: {}", pane.id, pane.label()));
-        if !notes.is_empty() {
-            out.push_str(&format!(" [{}]", notes.join(", ")));
+        let title = one_line(&pane.title, 120);
+        let mut text = format!("{}: \u{201c}{}\u{201d}", pane.id, if title.is_empty() { "untitled" } else { &title });
+        if let Some((cols, rows)) = pane.size {
+            text.push_str(&format!(" {cols}×{rows}"));
         }
-        out.push('\n');
+        if !notes.is_empty() {
+            text.push_str(&format!(" [{}]", notes.join(", ")));
+        }
+        text
+    };
+    let find = |id: u64| window.panes.iter().find(|p| p.id == id);
+    for tab in &window.tabs {
+        let mut state = Vec::new();
+        if tab.shown {
+            state.push("shown");
+        }
+        if tab.zoomed {
+            state.push("zoomed to its focused pane");
+        }
+        let state = if state.is_empty() { String::new() } else { format!(" ({})", state.join(", ")) };
+        out.push_str(&format!("Session {}, tab {}{state}:\n", one_line(&tab.session, 60), tab.number));
+        if let Some(layout) = &tab.layout {
+            tree(&mut out, layout, 1, &|id| find(id).map(line));
+        }
+        // Floating panes, and any the layout does not hold.
+        for id in tab.panes.iter().filter(|id| !tab.layout.as_ref().is_some_and(|l| l.holds(**id))) {
+            if let Some(pane) = find(*id) {
+                out.push_str(&format!("  - {}\n", line(pane)));
+            }
+        }
     }
     out
+}
+
+/// A layout as an indented list: each split names how it divides, then its two sides.
+fn tree(out: &mut String, layout: &Layout, depth: usize, line: &dyn Fn(u64) -> Option<String>) {
+    let indent = "  ".repeat(depth);
+    match layout {
+        Layout::Pane(id) => {
+            let text = line(*id).unwrap_or_else(|| format!("{id}"));
+            out.push_str(&format!("{indent}- {text}\n"));
+        }
+        Layout::Split { side_by_side, ratio, a, b } => {
+            let a_share = (ratio * 100.0).round() as u32;
+            let how = if *side_by_side {
+                format!("side by side, left {a_share}% | right {}%", 100 - a_share)
+            } else {
+                format!("one above the other, top {a_share}% / bottom {}%", 100 - a_share)
+            };
+            out.push_str(&format!("{indent}- {how}:\n"));
+            tree(out, a, depth + 1, line);
+            tree(out, b, depth + 1, line);
+        }
+    }
+}
+
+/// How many of a pane's last lines a capture of its scrollback returns when
+/// the agent does not say: enough for a test run's end, without its whole log.
+pub const DEFAULT_CAPTURE_LINES: usize = 200;
+
+/// The lines of `text` the agent asked for: `lines` of them (all when `None`)
+/// ending `offset` lines before the last, so that it can page back through a
+/// long log. Trailing blank lines (an empty screen's rest) are not counted.
+/// With a note on which lines these are, when they are not all of them.
+pub fn window(text: &str, lines: Option<usize>, offset: usize) -> (String, Option<String>) {
+    let all: Vec<&str> = text.trim_end().lines().collect();
+    let total = all.len();
+    let end = total.saturating_sub(offset);
+    let start = lines.map_or(0, |n| end.saturating_sub(n));
+    let mut shown = all[start..end].join("\n");
+    if !shown.is_empty() {
+        shown.push('\n');
+    }
+    if start == 0 && end == total {
+        return (shown, None);
+    }
+    let range = if start == end { "no lines".to_string() } else { format!("lines {}-{}", start + 1, end) };
+    let mut note = format!("[{range} of {total}");
+    if start > 0 {
+        note.push_str(&format!("; offset {} reads the ones before", total - start));
+    }
+    note.push(']');
+    (shown, Some(note))
 }
 
 /// The last `max` bytes of `text`, cut at a line start where one is near,
@@ -496,14 +670,55 @@ mod tests {
 
     #[test]
     fn the_agent_reads_ids_and_names() {
-        let text = listing(&parse_ls(LS).unwrap(), Some("35"));
+        let text = listing(&parse_window(LS).unwrap(), Some("35"), &HashSet::new());
         assert!(
-            text.contains("- 35: \u{201c}me@host:~/w\u{201d} (session Default, tab 1) [this agent's own pane"),
+            text.contains("Session Default, tab 1:\n  - 35: \u{201c}me@host:~/w\u{201d} [this agent's own pane"),
             "{text}"
         );
         assert!(text.contains("- 43: ") && text.contains("focused, runs tail -F eko.log, in /w/logs]"), "{text}");
-        assert!(text.contains("- 7: ") && text.contains("[exited]"), "{text}");
-        assert_eq!(listing(&[], None), "Tern shows no panes in this window.");
+        assert!(text.contains("Session eko-logs, tab 2:\n  - 7: ") && text.contains("[exited]"), "{text}");
+        assert_eq!(listing(&Window::default(), None, &HashSet::new()), "Tern shows no panes in this window.");
+    }
+
+    /// What Tern listed for a window with splits and a floating pane.
+    const LAID_OUT: &str = r#"{"sessions":[{"id":4,"name":"Default","shown":true,"tabs":[
+        {"number":1,"shown":true,"zoomed":false,"blocks":[
+            {"id":10,"title":"Claude Code","cols":140,"rows":81,"focused":true,"live":true},
+            {"id":77,"title":"npm run dev","cols":140,"rows":40,"live":true,"keep_open":true},
+            {"id":78,"title":"logs","cols":140,"rows":40,"live":true,"command":"/bin/zsh -lc 'make\nexec /bin/zsh -l'"},
+            {"id":90,"title":"","cols":70,"rows":40,"live":true,"pip":{"owner":10,"corner":"br","stashed":null}}],
+         "splits":{"Split":{"id":1,"axis":"Row","ratio":0.6,"a":{"Leaf":10},
+            "b":{"Split":{"id":2,"axis":"Column","ratio":0.5,"a":{"Leaf":77},"b":{"Leaf":78}}}}}}]}],"detached":[]}"#;
+
+    #[test]
+    fn the_agent_sees_how_panes_are_laid_out() {
+        let window = parse_window(LAID_OUT).unwrap();
+        assert_eq!(window.panes[0].size, Some((140, 81)));
+        assert_eq!(window.panes[3].pip, Some((10, "br".into())));
+        assert_eq!(window.tabs[0].panes, [10, 77, 78, 90]);
+        let text = listing(&window, Some("10"), &HashSet::from([77, 90]));
+        let tab = text.split_once("Session Default, tab 1 (shown):\n").unwrap().1;
+        let lines: Vec<&str> = tab.lines().collect();
+        assert_eq!(lines[0], "  - side by side, left 60% | right 40%:");
+        assert!(
+            lines[1].starts_with("    - 10: \u{201c}Claude Code\u{201d} 140×81 [this agent's own pane, focused"),
+            "{tab}"
+        );
+        assert_eq!(lines[2], "    - one above the other, top 50% / bottom 50%:");
+        assert!(
+            lines[3]
+                .starts_with("      - 77: \u{201c}npm run dev\u{201d} 140×40 [opened by tern_run, usable as beside")
+        );
+        assert!(lines[4].starts_with("      - 78: \u{201c}logs\u{201d} 140×40"), "{tab}");
+        assert!(!lines[4].contains("beside"), "the user's pane is not offered: {tab}");
+        assert!(lines[4].contains("runs /bin/zsh -lc 'make \u{21b5} exec /bin/zsh -l'"), "{tab}");
+        assert!(
+            lines[5].starts_with(
+                "  - 90: \u{201c}untitled\u{201d} 70×40 [opened by tern_run, usable as beside, \
+                 floating over 10 in the bottom right corner"
+            ),
+            "{tab}"
+        );
     }
 
     #[test]

@@ -133,7 +133,7 @@ pub struct Approval {
     pub options: Vec<Choice>,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Default, Deserialize, Serialize)]
 struct Request {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     kind: Option<String>,
@@ -157,9 +157,24 @@ struct Request {
     block: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     scrollback: Option<bool>,
+    /// For a Tern capture: how many of the pane's last lines to return, and how
+    /// many lines before the last they end, to page back through a long log.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    lines: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    offset: Option<u64>,
     /// For a command to run in a Tern pane on the host (`path` is its directory).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     command: Option<String>,
+    /// For a command: where its pane opens, "down" (a split, the default),
+    /// "right" (a split) or "float" (picture in picture); beside which pane (sand's
+    /// own, or one an earlier command opened); and a float's corner (tl, tr, bl, br).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    layout: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    beside: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    corner: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -509,6 +524,7 @@ impl Bridge {
             tern: panes::host_tern(),
             own_pane: panes::own_pane(),
             readable: HashSet::new(),
+            started: HashSet::new(),
         };
         if let Some(hooks) = hooks {
             worker.confirm = hooks.confirm;
@@ -563,6 +579,8 @@ struct Worker {
     own_pane: Option<String>,
     /// Panes the person let the agent read this session: (id, with scrollback).
     readable: HashSet<(u64, bool)>,
+    /// Panes the agent's commands opened, which later ones may be placed beside.
+    started: HashSet<u64>,
 }
 
 impl Worker {
@@ -589,45 +607,19 @@ impl Worker {
                         host: host.clone(),
                         approval: Some(id),
                         option: Some(option),
-                        path: None,
-                        mode: None,
-                        reason: None,
-                        block: None,
-                        scrollback: None,
-                        command: None,
+                        ..Request::default()
                     };
                     (Asked::Host(host), outcome, request)
                 }
                 Answered::Allow(host) => {
                     let outcome = self.answer_allow(&host, true);
-                    let request = Request {
-                        kind: None,
-                        host: host.clone(),
-                        approval: None,
-                        option: None,
-                        path: None,
-                        mode: None,
-                        reason: None,
-                        block: None,
-                        scrollback: None,
-                        command: None,
-                    };
+                    let request = Request { host: host.clone(), ..Request::default() };
                     (Asked::Host(host), outcome, request)
                 }
                 Answered::Mount(path) => {
                     let outcome = self.answer_mount(&path, None, None, true);
-                    let request = Request {
-                        kind: Some("mount".into()),
-                        host: String::new(),
-                        approval: None,
-                        option: None,
-                        path: Some(path.clone()),
-                        mode: None,
-                        reason: None,
-                        block: None,
-                        scrollback: None,
-                        command: None,
-                    };
+                    let request =
+                        Request { kind: Some("mount".into()), path: Some(path.clone()), ..Request::default() };
                     (Asked::Mount(path), outcome, request)
                 }
             };
@@ -716,11 +708,10 @@ impl Worker {
             Some("tern_ls") => return self.answer_tern_ls(),
             Some("tern_capture") => {
                 let block = request.block.as_deref().unwrap_or_default();
-                return self.answer_tern_capture(block, request.scrollback.unwrap_or(false), request.reason.as_deref());
+                return self.answer_tern_capture(block, request);
             }
             Some("tern_run") => {
-                let command = request.command.as_deref().unwrap_or_default();
-                return self.answer_tern_run(command, request.path.as_deref(), request.reason.as_deref());
+                return self.answer_tern_run(request);
             }
             _ => {}
         }
@@ -823,25 +814,69 @@ impl Worker {
     fn answer_tern_ls(&mut self) -> Outcome {
         let Some(tern) = &self.tern else { return not_in_tern() };
         match tern(&["ls", "--json"]) {
-            Ok(json) => match panes::parse_ls(&json) {
-                Some(found) => {
-                    Outcome::read(format!("{} panes", found.len()), panes::listing(&found, self.own_pane.as_deref()))
-                }
+            Ok(json) => match panes::parse_window(&json) {
+                Some(found) => Outcome::read(
+                    format!("{} panes", found.panes.len()),
+                    panes::listing(&found, self.own_pane.as_deref(), &self.started),
+                ),
                 None => Outcome::failed("sand could not read what `tern ls` listed".into()),
             },
             Err(err) => Outcome::failed(format!("tern ls failed: {err}")),
         }
     }
 
-    /// Runs `command` on the host, outside the sandbox, in a new Tern pane
-    /// beside sand's, once the person allowed it: every command is asked about,
-    /// and the agent may then read the pane it runs in.
-    fn answer_tern_run(&mut self, command: &str, dir: Option<&str>, reason: Option<&str>) -> Outcome {
+    /// Runs a command on the host, outside the sandbox, in a new Tern pane split
+    /// beside sand's or floating over it (or beside a pane an earlier command
+    /// opened, so the agent can build a layout), once the person allowed it: every
+    /// command is asked about, and the agent may then read the pane it runs in.
+    /// The user's login shell always follows the command in its pane, so they can
+    /// look into what it did and go on there.
+    fn answer_tern_run(&mut self, request: &Request) -> Outcome {
         let (Some(_), Some(own)) = (&self.tern, self.own_pane.clone()) else { return not_in_tern() };
-        let command = command.trim();
+        let command = request.command.as_deref().unwrap_or_default().trim();
+        let (dir, reason) = (request.path.as_deref(), request.reason.as_deref());
         if let Err(why) = runnable(command) {
             return Outcome::failed(format!("sand does not run that command: {why}"));
         }
+        let given = |v: &Option<String>| v.as_deref().map(str::trim).filter(|v| !v.is_empty()).map(str::to_string);
+        // A split unless the agent asks for a float: the pane stays beside the conversation.
+        let direction = match given(&request.layout).as_deref() {
+            None | Some("down") => Some("down".to_string()),
+            Some("float") => None,
+            Some("right") => Some("right".to_string()),
+            Some(other) => {
+                return Outcome::failed(format!("'{}' is not a pane layout (float, right or down)", one_line(other)));
+            }
+        };
+        let corner = match (given(&request.corner), &direction) {
+            (None, _) => None,
+            (Some(_), Some(_)) => return Outcome::failed("only a floating pane has a corner".into()),
+            (Some(c), None) if ["tl", "tr", "bl", "br"].contains(&c.as_str()) => Some(c),
+            (Some(c), None) => {
+                return Outcome::failed(format!("'{}' is not a corner (tl, tr, bl or br)", one_line(&c)));
+            }
+        };
+        // Only sand's pane or one the agent's own commands opened: the user's other panes are left alone.
+        let target = match given(&request.beside) {
+            None => own.clone(),
+            Some(b) if b == own => own.clone(),
+            Some(b) => match b.parse::<u64>() {
+                Ok(id) if self.started.contains(&id) => b,
+                _ => {
+                    return Outcome::failed(format!(
+                        "'{}' is not a pane sand can place a command beside: give sand's own, the default, \
+                         or one an earlier tern_run opened",
+                        one_line(&b)
+                    ));
+                }
+            },
+        };
+        let whose = if target == own { "sand's".to_string() } else { format!("pane {target}") };
+        let placed = match &direction {
+            None => format!("floating over {whose}"),
+            Some(d) if d == "right" => format!("split to the right of {whose}"),
+            Some(_) => format!("split below {whose}"),
+        };
         // Relative directories are taken from the primary workspace, as mounts are.
         let state = crate::state::load(&self.dirs, &self.sandbox).ok().flatten();
         let workspace = state.as_ref().and_then(|s| s.mounts.primary.as_ref()).map(|m| m.path.clone());
@@ -867,7 +902,8 @@ impl Worker {
         }
         let mut question = format!(
             "Sandbox '{}' asks to run a command on this computer, outside the sandbox:\n\n$ {command}\n\n\
-             in {shown}, in a new pane floating over sand's; the agent can read its output.",
+             in {shown}, in a new pane {placed}, then leaves your login shell open there; \
+             the agent can read its output.",
             self.sandbox
         );
         if let Some(reason) = reason.map(one_line).filter(|r| !r.is_empty()) {
@@ -887,8 +923,18 @@ impl Worker {
         let Some(tern) = &self.tern else { return not_in_tern() };
         // The user's login shell, so that what they run in their own panes (docker, podman, …) is found.
         let shell = std::env::var("SHELL").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "/bin/sh".into());
-        let split =
-            tern(&["split", &own, "right", "--json", "--keep-open", "--cwd", &shown, "--", &shell, "-lc", command]);
+        let side = direction.as_deref().unwrap_or("right");
+        // A login shell after the command, always, on a line of its own so that
+        // nothing in the command (a comment, a `;`) can keep it from starting: a
+        // command that ends at once still leaves the user a shell to look into what
+        // it did. The pane closes when the user exits that shell.
+        // Ctrl+C reaches the whole foreground process group, this shell with the
+        // command: without a trap the shell dies with it, the login shell never
+        // starts and the pane closes. A handler (not an ignore, which the command
+        // would inherit) lets the command be interrupted as usual and the script go on.
+        let script = format!("trap true INT\n{command}\nexec {} -l", crate::sbx::shell_quote(&shell));
+        let args = ["split", &target, side, "--json", "--cwd", &shown, "--", &shell, "-lc", &script];
+        let split = tern(&args);
         let block = match split {
             Ok(json) => serde_json::from_str::<Value>(&json).ok().and_then(|v| v["block"].as_u64()),
             Err(err) => return Outcome::failed(format!("tern split failed: {err}")),
@@ -896,26 +942,55 @@ impl Worker {
         let Some(block) = block else {
             return Outcome::failed("sand could not read which pane Tern opened".into());
         };
-        // Floating over sand's pane rather than taking half of it, with the keys
-        // left where they were. Tern opens new panes as splits; this floats it.
-        let id = block.to_string();
-        let _ = tern(&["pip", &id, "--over", &own]);
+        // Tern opens new panes as splits; floating takes none of the pane beside it.
+        // Either way the keys are left where they were.
+        if direction.is_none() {
+            let id = block.to_string();
+            let mut pip = vec!["pip", &id, "--over", &target];
+            if let Some(corner) = &corner {
+                pip.extend(["--corner", corner]);
+            }
+            let _ = tern(&pip);
+        }
         let _ = tern(&["focus", &own]);
         // The person let it run there: reading what it prints needs no second question.
         self.readable.insert((block, true));
+        self.started.insert(block);
+        let after = "When the command ends, the user's login shell stays open in the pane for them to go on there.";
+        // Its size, for the agent to plan the next pane by.
+        let size = tern(&["ls", "--json"])
+            .ok()
+            .and_then(|json| panes::parse_ls(&json))
+            .and_then(|found| found.into_iter().find(|p| p.id == block)?.size)
+            .map(|(cols, rows)| format!(" ({cols}×{rows})"))
+            .unwrap_or_default();
         Outcome::read(
             format!("started `{command}` in pane {block}"),
             format!(
-                "Started `{command}` in {shown}, in Tern pane {block} floating over sand's, on the user's computer. \
+                "Started `{command}` in {shown}, in Tern pane {block}{size} {placed}, on the user's computer. \
                  It keeps running there; read its output with tern_capture and block \"{block}\" \
-                 (scrollback true for all of it). The pane stays open after the command ends."
+                 (scrollback true for all of it). {after} \
+                 A later tern_run can place a pane beside it (beside \"{block}\"); tern_ls shows the layout."
             ),
         )
     }
 
     /// The text pane `block` shows, once the person allowed this agent to
     /// read it; asked once per pane for the session.
-    fn answer_tern_capture(&mut self, block: &str, scrollback: bool, reason: Option<&str>) -> Outcome {
+    /// Only the lines the agent asks for come back (`lines`, `offset`), so that a
+    /// long log does not fill its context.
+    fn answer_tern_capture(&mut self, block: &str, request: &Request) -> Outcome {
+        let (scrollback, reason) = (request.scrollback.unwrap_or(false), request.reason.as_deref());
+        if request.lines == Some(0) {
+            return Outcome::failed("lines is how many lines to read: 1 or more".into());
+        }
+        // The scrollback's end by default; the visible screen is short enough whole.
+        let lines = match (request.lines, scrollback) {
+            (Some(n), _) => Some(usize::try_from(n).unwrap_or(usize::MAX)),
+            (None, true) => Some(panes::DEFAULT_CAPTURE_LINES),
+            (None, false) => None,
+        };
+        let offset = request.offset.map_or(0, |n| usize::try_from(n).unwrap_or(usize::MAX));
         let Some(tern) = &self.tern else { return not_in_tern() };
         // An id alone: a title or program name could name another pane than the dialog showed.
         let Some(id) = block.trim().parse::<u64>().ok() else {
@@ -968,9 +1043,14 @@ impl Worker {
         }
         match tern(&args) {
             Ok(text) => {
-                let (shown, cut) = panes::tail(&text, panes::MAX_CAPTURE);
+                let (picked, which) = panes::window(&text, lines, offset);
+                let (shown, cut) = panes::tail(&picked, panes::MAX_CAPTURE);
                 let note = if cut { format!(" (its last {} KiB)", panes::MAX_CAPTURE / 1024) } else { String::new() };
-                Outcome::read(format!("read pane {label}{note}"), shown.to_string())
+                let text = match which {
+                    Some(which) => format!("{which}\n{shown}"),
+                    None => shown.to_string(),
+                };
+                Outcome::read(format!("read pane {label}{note}"), text)
             }
             Err(err) => Outcome::failed(format!("tern capture failed: {err}")),
         }
@@ -1310,6 +1390,7 @@ mod tests {
             tern: None,
             own_pane: None,
             readable: HashSet::new(),
+            started: HashSet::new(),
         };
         worker.reset();
         (worker, asked)
@@ -1415,10 +1496,12 @@ mod tests {
             match args {
                 ["ls", "--json"] => Ok(r#"{"sessions":[{"id":1,"name":"eko-logs","tabs":[{"number":1,"blocks":[
                     {"id":11,"title":"Claude Code","program":"/bin/zsh"},
-                    {"id":42,"title":"eko2web/eko.log","command":"tail -F eko.log"}]}]}]}"#
+                    {"id":42,"title":"eko2web/eko.log","command":"tail -F eko.log"},
+                    {"id":78,"title":"logs","cols":140,"rows":40}]}]}]}"#
                     .into()),
                 ["capture", "42", ..] => Ok(text.into()),
-                ["split", "11", "right", ..] => Ok(r#"{"session": 1, "tab": 2, "block": 77}"#.into()),
+                ["split", "11", "right" | "down", ..] => Ok(r#"{"session": 1, "tab": 2, "block": 77}"#.into()),
+                ["split", "77", "down", ..] => Ok(r#"{"session": 1, "tab": 2, "block": 78}"#.into()),
                 ["pip", "77", "--over", "11"] | ["focus", "11"] => Ok(String::new()),
                 _ => Err(format!("unexpected tern {}", args.join(" "))),
             }
@@ -1490,6 +1573,8 @@ mod tests {
         assert_eq!(again["text"], "ERROR boom\n");
         assert_eq!(asked.lock().unwrap().len(), 1);
         assert!(calls.lock().unwrap().contains(&"capture 42".to_string()));
+        let none = file(&mut worker, "c3", json!({"kind": "tern_capture", "block": "42", "lines": 0}));
+        assert_eq!(none["ok"], false, "{none}");
 
         // What the pane showed stays out of the log on the host.
         let log = fs::read_to_string(tmp.path().join("log")).unwrap();
@@ -1533,7 +1618,7 @@ mod tests {
         let ran = file(
             &mut worker,
             "r1",
-            json!({"kind": "tern_run", "command": "docker compose logs -f", "path": "~/proj", "reason": "to see the error"}),
+            json!({"kind": "tern_run", "command": "docker compose logs -f", "path": "~/proj", "reason": "to see the error", "layout": "float"}),
         );
         assert_eq!(ran["ok"], true, "{ran}");
         let text = ran["text"].as_str().unwrap();
@@ -1545,11 +1630,8 @@ mod tests {
         assert!(question.contains("\n\n$ docker compose logs -f\n\n") && question.contains(&dir.display().to_string()));
         assert!(question.contains("\u{201c}to see the error\u{201d}"), "{question}");
         let split = calls.lock().unwrap().iter().find(|c| c.starts_with("split")).cloned().unwrap();
-        assert!(
-            split.starts_with(&format!("split 11 right --json --keep-open --cwd {} -- ", dir.display())),
-            "{split}"
-        );
-        assert!(split.ends_with(" -lc docker compose logs -f"), "{split}");
+        assert!(split.starts_with(&format!("split 11 right --json --cwd {} -- ", dir.display())), "{split}");
+        assert!(question.contains("floating over sand's, then leaves your login shell open there"), "{question}");
         let after: Vec<String> =
             calls.lock().unwrap().iter().skip_while(|c| !c.starts_with("split")).skip(1).cloned().collect();
         assert_eq!(after[..2], ["pip 77 --over 11", "focus 11"], "floated over sand's pane, keys back there");
@@ -1559,6 +1641,76 @@ mod tests {
         assert_eq!(read["ok"], false, "the fake lists no pane 77: {read}");
         assert_eq!(asked.lock().unwrap().len(), 1);
         assert!(worker.readable.contains(&(77, true)));
+    }
+
+    #[test]
+    fn a_command_can_run_split_beside_sands_pane_or_its_own() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut worker, asked) = worker(tmp.path(), Answer::Allow);
+        let (tern, calls) = fake_tern("");
+        worker.tern = Some(tern);
+        worker.own_pane = Some("11".into());
+        fs::create_dir_all(tmp.path().join("home")).unwrap();
+
+        let ran = file(&mut worker, "r1", json!({"kind": "tern_run", "command": "npm run dev", "layout": "right"}));
+        assert_eq!(ran["ok"], true, "{ran}");
+        assert!(ran["text"].as_str().unwrap().contains("Tern pane 77 split to the right of sand's"), "{ran}");
+        assert!(asked.lock().unwrap()[0].contains("in a new pane split to the right of sand's"));
+        let after: Vec<String> =
+            calls.lock().unwrap().iter().skip_while(|c| !c.starts_with("split")).skip(1).cloned().collect();
+        assert_eq!(after, ["focus 11", "ls --json"], "left as a split, keys back in sand's pane");
+
+        // Beside a pane an earlier command opened: a layout of the agent's own panes.
+        calls.lock().unwrap().clear();
+        let seen = asked.clone();
+        worker.confirm = Box::new(move |q| {
+            seen.lock().unwrap().push(q.to_string());
+            Answer::Allow
+        });
+        let below = file(
+            &mut worker,
+            "r2",
+            // No layout given: a split below.
+            json!({"kind": "tern_run", "command": "docker compose logs -f", "beside": "77"}),
+        );
+        assert_eq!(below["ok"], true, "{below}");
+        assert!(asked.lock().unwrap()[1].contains("split below pane 77"));
+        assert!(below["text"].as_str().unwrap().contains("Tern pane 78 (140×40) split below pane 77"), "{below}");
+        assert!(
+            calls.lock().unwrap().iter().any(|c| c.starts_with("split 77 down --json")),
+            "{:?}",
+            calls.lock().unwrap()
+        );
+
+        // A shell always follows the command, on its own line, even one that ends at once.
+        calls.lock().unwrap().clear();
+        let shelled = file(&mut worker, "rs", json!({"kind": "tern_run", "command": "make test # all"}));
+        assert_eq!(shelled["ok"], true, "{shelled}");
+        assert!(asked.lock().unwrap()[2].contains("then leaves your login shell open there"));
+        assert!(shelled["text"].as_str().unwrap().contains("login shell stays open"), "{shelled}");
+        let split = calls.lock().unwrap().iter().find(|c| c.starts_with("split")).cloned().unwrap();
+        assert!(!split.contains("--keep-open"), "{split}");
+        let shell = std::env::var("SHELL").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "/bin/sh".into());
+        assert!(
+            split.ends_with(&format!(
+                " -lc trap true INT\nmake test # all\nexec {} -l",
+                crate::sbx::shell_quote(&shell)
+            )),
+            "{split}"
+        );
+
+        for (id, extra) in [
+            ("r3", json!({"layout": "tab"})),
+            ("r4", json!({"beside": "5"})),
+            ("r5", json!({"layout": "down", "corner": "tl"})),
+            ("r6", json!({"corner": "middle"})),
+        ] {
+            let mut request = json!({"kind": "tern_run", "command": "ls"});
+            request.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            let refused = file(&mut worker, id, request);
+            assert_eq!(refused["ok"], false, "{id}: {refused}");
+        }
+        assert_eq!(asked.lock().unwrap().len(), 3, "refused without asking");
     }
 
     #[test]
