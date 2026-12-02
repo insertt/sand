@@ -617,6 +617,8 @@ impl Bridge {
             own_pane: panes::own_pane(),
             readable: HashSet::new(),
             started: HashSet::new(),
+            floats: HashMap::new(),
+            runs: 0,
             inline: inline.clone(),
         };
         if let Some(hooks) = hooks {
@@ -677,8 +679,24 @@ struct Worker {
     readable: HashSet<(u64, bool)>,
     /// Panes the agent's commands opened, which later ones may be placed beside.
     started: HashSet<u64>,
+    /// Of those, the panes that float, which a later floating command may reuse
+    /// once theirs has ended; and how many commands sand ran, to name their files.
+    floats: HashMap<u64, Float>,
+    runs: u64,
     /// The question asked in the agent's UI, which the mod answers.
     inline: Option<Inline>,
+}
+
+/// A floating pane an agent's command opened.
+struct Float {
+    /// The pane it floats over.
+    over: String,
+    /// The file its script writes once the command has ended, in sand's own
+    /// directory for the sandbox, which the sandbox cannot reach: an agent
+    /// cannot make a busy pane look idle.
+    done: PathBuf,
+    /// When its last command ran, among sand's: the latest idle one is reused.
+    run: u64,
 }
 
 impl Worker {
@@ -1010,10 +1028,18 @@ impl Worker {
         if self.declined.get(&key).is_some_and(|at| at.elapsed() < DECLINE_COOLDOWN) {
             return Outcome::done(format!("running `{command}`: declined on the host a moment ago"));
         }
+        // A float an earlier command opened over the same pane, once that command
+        // has ended, takes this one rather than a new float piling up over it.
+        let reuse = if direction.is_none() { self.idle_float(&target, corner.as_deref()) } else { None };
+        let place = match reuse {
+            None => format!("in a new pane {placed}, then leaves your login shell open there"),
+            Some(id) => {
+                format!("in pane {id}, floating over {whose}, where an earlier command of the agent's has ended")
+            }
+        };
         let mut question = format!(
             "Sandbox '{}' asks to run a command on this computer, outside the sandbox:\n\n$ {command}\n\n\
-             in {shown}, in a new pane {placed}, then leaves your login shell open there; \
-             the agent can read its output.",
+             in {shown}, {place}; the agent can read its output.",
             self.sandbox
         );
         if let Some(reason) = reason.map(one_line).filter(|r| !r.is_empty()) {
@@ -1033,6 +1059,15 @@ impl Worker {
         let Some(tern) = &self.tern else { return not_in_tern() };
         // The user's login shell, so that what they run in their own panes (docker, podman, …) is found.
         let shell = std::env::var("SHELL").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "/bin/sh".into());
+        let q = |p: &Path| crate::sbx::shell_quote(&p.display().to_string());
+        // Where a float's script says that its command has ended.
+        let runs = self.dirs.sandbox_dir(&self.sandbox).join("runs");
+        self.runs += 1;
+        let done = runs.join(format!("{}-{}.done", std::process::id(), self.runs));
+        let marked = fs::create_dir_all(&runs).is_ok();
+        if let Some(id) = reuse {
+            return self.run_in_float(id, command, &shown, &done, &own, &whose);
+        }
         let side = direction.as_deref().unwrap_or("right");
         // A login shell after the command, always, on a line of its own so that
         // nothing in the command (a comment, a `;`) can keep it from starting: a
@@ -1042,7 +1077,12 @@ impl Worker {
         // command: without a trap the shell dies with it, the login shell never
         // starts and the pane closes. A handler (not an ignore, which the command
         // would inherit) lets the command be interrupted as usual and the script go on.
-        let script = format!("trap true INT\n{command}\nexec {} -l", crate::sbx::shell_quote(&shell));
+        // A float's says when the command has ended, so that a later one may reuse it.
+        let mark = match direction {
+            None if marked => format!(": > {}\n", q(&done)),
+            _ => String::new(),
+        };
+        let script = format!("trap true INT\n{command}\n{mark}exec {} -l", crate::sbx::shell_quote(&shell));
         let args = ["split", &target, side, "--json", "--cwd", &shown, "--", &shell, "-lc", &script];
         let split = tern(&args);
         let block = match split {
@@ -1061,6 +1101,9 @@ impl Worker {
                 pip.extend(["--corner", corner]);
             }
             let _ = tern(&pip);
+            if marked {
+                self.floats.insert(block, Float { over: target.clone(), done, run: self.runs });
+            }
         }
         let _ = tern(&["focus", &own]);
         // The person let it run there: reading what it prints needs no second question.
@@ -1081,6 +1124,75 @@ impl Worker {
                  It keeps running there; read its output with tern_capture and block \"{block}\" \
                  (scrollback true for all of it). {after} \
                  A later tern_run can place a pane beside it (beside \"{block}\"); tern_ls shows the layout."
+            ),
+        )
+    }
+
+    /// The latest float an agent's command opened over pane `over` (in `corner`,
+    /// when given) whose command has ended: only those, never a pane of the
+    /// user's. Forgets floats that closed.
+    fn idle_float(&mut self, over: &str, corner: Option<&str>) -> Option<u64> {
+        let tern = self.tern.as_ref()?;
+        let listed = tern(&["ls", "--json"]).ok().and_then(|json| panes::parse_ls(&json))?;
+        self.floats.retain(|id, float| {
+            let open = listed.iter().any(|p| p.id == *id);
+            if !open {
+                let _ = fs::remove_file(&float.done);
+                let _ = fs::remove_file(float.done.with_extension("sh"));
+            }
+            open
+        });
+        let owner = over.parse::<u64>().ok()?;
+        let floats_there = |id: u64| {
+            listed.iter().any(|p| {
+                p.id == id
+                    && !p.exited
+                    && p.pip.as_ref().is_some_and(|(o, c)| *o == owner && corner.is_none_or(|want| want == c))
+            })
+        };
+        self.floats
+            .iter()
+            .filter(|(id, float)| float.over == over && float.done.is_file() && floats_there(**id))
+            .max_by_key(|(_, float)| float.run)
+            .map(|(id, _)| *id)
+    }
+
+    /// Runs an allowed command in float `id`, whose earlier command has ended:
+    /// typed into the login shell waiting there, as a script in sand's own
+    /// directory that goes to `dir`, shows the command, runs it and marks `done`.
+    fn run_in_float(&mut self, id: u64, command: &str, dir: &str, done: &Path, own: &str, whose: &str) -> Outcome {
+        let Some(tern) = &self.tern else { return not_in_tern() };
+        let q = |s: &str| crate::sbx::shell_quote(s);
+        let shell = std::env::var("SHELL").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "/bin/sh".into());
+        let script = done.with_extension("sh");
+        let body = format!(
+            "trap true INT\ncd {} || exit 1\nprintf '%s\\n' {}\n{command}\n: > {}\n",
+            q(dir),
+            q(&format!("$ {command}")),
+            q(&done.display().to_string())
+        );
+        if let Err(err) = fs::write(&script, body) {
+            return Outcome::failed(format!("sand could not write the command's script: {err}"));
+        }
+        // Busy from now on, until this command ends.
+        let float = self.floats.get_mut(&id).expect("an idle float is one sand keeps");
+        let _ = fs::remove_file(&float.done);
+        let _ = fs::remove_file(float.done.with_extension("sh"));
+        float.done = done.to_path_buf();
+        float.run = self.runs;
+        let line = format!("{} {}", q(&shell), q(&script.display().to_string()));
+        if let Err(err) = tern(&["run", &id.to_string(), &line]) {
+            return Outcome::failed(format!("tern run failed: {err}"));
+        }
+        let _ = tern(&["focus", own]);
+        Outcome::read(
+            format!("started `{command}` in pane {id}"),
+            format!(
+                "Started `{command}` in {dir}, in Tern pane {id} floating over {whose}, on the user's computer: \
+                 the float an earlier tern_run opened, reused as its command had ended. \
+                 It keeps running there; read its output with tern_capture and block \"{id}\" \
+                 (scrollback true for all of it; the earlier command's output is above). \
+                 When the command ends, the user's login shell is back at its prompt in the pane."
             ),
         )
     }
@@ -1501,6 +1613,8 @@ mod tests {
             own_pane: None,
             readable: HashSet::new(),
             started: HashSet::new(),
+            floats: HashMap::new(),
+            runs: 0,
             inline: None,
         };
         worker.reset();
@@ -1803,6 +1917,84 @@ mod tests {
         assert_eq!(read["ok"], false, "the fake lists no pane 77: {read}");
         assert_eq!(asked.lock().unwrap().len(), 1);
         assert!(worker.readable.contains(&(77, true)));
+    }
+
+    #[test]
+    fn a_floating_command_reuses_an_idle_float_the_agent_opened() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut worker, asked) = worker(tmp.path(), Answer::Allow);
+        fs::create_dir_all(tmp.path().join("home")).unwrap();
+        worker.own_pane = Some("11".into());
+        let calls = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen = calls.clone();
+        let splits = std::sync::atomic::AtomicU64::new(0);
+        // Pane 90 is the user's own float over sand's; 77 the one the agent's command opens.
+        worker.tern = Some(Box::new(move |args: &[&str]| {
+            seen.lock().unwrap().push(args.join(" "));
+            if args[0] == "split" {
+                splits.fetch_add(1, Ordering::Relaxed);
+            }
+            let opened = splits.load(Ordering::Relaxed);
+            match args {
+                ["ls", "--json"] => Ok(format!(
+                    r#"{{"sessions":[{{"id":1,"name":"s","tabs":[{{"number":1,"blocks":[
+                    {{"id":11,"title":"Claude Code","focused":true}},
+                    {{"id":90,"title":"mine","pip":{{"owner":11,"corner":"br"}}}}{}]}}]}}]}}"#,
+                    if opened > 0 { r#",{"id":77,"title":"logs","pip":{"owner":11,"corner":"tr"}}"# } else { "" }
+                )),
+                ["split", "11", "right", ..] => Ok(format!(r#"{{"block": {}}}"#, 76 + opened)),
+                ["pip", ..] | ["focus", "11"] | ["run", "77", _] => Ok(String::new()),
+                _ => Err(format!("unexpected tern {}", args.join(" "))),
+            }
+        }));
+        let float = json!({"kind": "tern_run", "command": "make test", "layout": "float"});
+        let said = asked.clone();
+        worker.confirm = Box::new(move |q| {
+            said.lock().unwrap().push(q.to_string());
+            Answer::Allow
+        });
+
+        // The first opens a float, whose script marks when the command has ended.
+        let first = file(&mut worker, "f1", float.clone());
+        assert_eq!(first["ok"], true, "{first}");
+        let done = worker.floats[&77].done.clone();
+        let split = calls.lock().unwrap().iter().find(|c| c.starts_with("split")).cloned().unwrap();
+        assert!(
+            split
+                .contains(&format!("\nmake test\n: > {}\nexec ", crate::sbx::shell_quote(&done.display().to_string()))),
+            "{split}"
+        );
+        assert!(done.starts_with(tmp.path().join("data")), "in sand's own directory, out of the sandbox's reach");
+
+        // While it runs, another float opens beside it; the user's own float is never taken.
+        let busy = file(&mut worker, "f2", float.clone());
+        assert!(busy["text"].as_str().unwrap().contains("Tern pane 78"), "{busy}");
+        assert!(!calls.lock().unwrap().iter().any(|c| c.starts_with("run")));
+
+        // Once its command has ended, the next one runs there.
+        fs::write(&done, "").unwrap();
+        calls.lock().unwrap().clear();
+        let reused = file(&mut worker, "f3", json!({"kind": "tern_run", "command": "make lint", "layout": "float"}));
+        assert_eq!(reused["ok"], true, "{reused}");
+        assert!(reused["text"].as_str().unwrap().contains("Tern pane 77 floating over sand's"), "{reused}");
+        let q3 = asked.lock().unwrap()[2].clone();
+        assert!(q3.contains("in pane 77, floating over sand's, where an earlier command"), "{q3}");
+        let called = calls.lock().unwrap().clone();
+        assert!(!called.iter().any(|c| c.starts_with("split")), "{called:?}");
+        let run = called.iter().find(|c| c.starts_with("run 77 ")).unwrap();
+        let script = worker.floats[&77].done.with_extension("sh");
+        assert!(run.ends_with(&crate::sbx::shell_quote(&script.display().to_string())), "{run}");
+        let body = fs::read_to_string(&script).unwrap();
+        assert!(body.contains("\nmake lint\n: > ") && body.starts_with("trap true INT\ncd "), "{body}");
+        assert!(!done.exists(), "busy again until make lint ends");
+
+        // A split, or a float in another corner, opens a new pane.
+        fs::write(&worker.floats[&77].done, "").unwrap();
+        calls.lock().unwrap().clear();
+        let cornered =
+            file(&mut worker, "f4", json!({"kind": "tern_run", "command": "ls", "layout": "float", "corner": "bl"}));
+        assert_eq!(cornered["ok"], true, "{cornered}");
+        assert!(calls.lock().unwrap().iter().any(|c| c.starts_with("split")));
     }
 
     #[test]

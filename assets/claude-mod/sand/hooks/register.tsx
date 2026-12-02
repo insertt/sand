@@ -120,7 +120,8 @@ const RUN_SCHEMA = {
         "conversation; 'float' floats it picture-in-picture over that pane. Float a command whose output only you need " +
         "and the user will not work in, such as running the tests (mvn test) to read the logs; split for one the user " +
         "will want to watch or go on in, such as a dev server or commands you run to help them. " +
-        'Splitting panes earlier commands opened builds a layout.',
+        'Splitting panes earlier commands opened builds a layout. A float an earlier tern_run opened over the same pane, ' +
+        "once its command has ended, is reused for the next float rather than opening another (the earlier output stays above).",
     },
     beside: {
       type: 'string',

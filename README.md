@@ -766,7 +766,12 @@ as a test run it reads the logs of, and to split for one you will watch or go
 on in, such as a dev server or commands it runs to help you. Once the command
 ends, always, your login shell starts in the pane, in
 the same directory, so you can look into what the agent ran and go on there;
-the pane closes when you exit that shell. The agent gets the pane's id: it
+the pane closes when you exit that shell. A float an earlier `tern_run`
+opened, never one of yours, is reused for the next float over the same pane
+(and in the same corner, when one is asked for) once its command has
+ended: the command is typed into the login shell waiting there, as a script in sand's own directory that goes to its
+directory, shows it and runs it, and the card names that pane instead of a
+new one. A float still running, or a split, is never reused. The agent gets the pane's id: it
 reads the output with `tern_capture`, without a second question for that pane.
 The directory defaults to the primary workspace; `~/…` and paths relative to
 the workspace work as for mounts. A command must be one line of at most 300
