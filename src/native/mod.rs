@@ -38,7 +38,7 @@ use crate::mcp::McpStatus;
 use crate::runtime::ApiState;
 use crate::sbx::Sbx;
 use driver::Driver;
-pub use model::Limits;
+pub use model::{Confirm, Limits};
 pub use view::Info;
 use view::Msg;
 
@@ -60,10 +60,12 @@ pub enum Command {
     Chat(Box<ChatSpec>),
     /// Setup ended without a chat: close the surface.
     Close,
+    /// End the chat as if the person quit (sand restarts on a new image).
+    Quit,
     /// Something only the person may allow (a mount, a network host): the
     /// answer goes to `reply`.
     Confirm {
-        question: String,
+        ask: Confirm,
         reply: Sender<bool>,
     },
     /// Where answers to sbx's pending network approvals, and to hosts seen
@@ -93,6 +95,8 @@ pub enum Update {
     Mounts(Vec<String>),
     /// The network approvals sbx has pending for the sandbox.
     Pending(Vec<crate::network::Approval>),
+    /// How a newer image's download goes; `None` once there is nothing to show.
+    Image(Option<String>),
 }
 
 /// How to start the agent, and what to keep looking at while it runs.
@@ -263,7 +267,7 @@ pub fn bridge_hooks() -> Option<crate::network::Hooks> {
     let ask = send.clone();
     let confirm = Box::new(move |question: &str| {
         let (reply, answer) = mpsc::channel();
-        if !ask(Command::Confirm { question: question.to_string(), reply }) {
+        if !ask(Command::Confirm { ask: question.into(), reply }) {
             return Answer::Unavailable("the native session has ended".to_string());
         }
         match answer.recv_timeout(CONFIRM_TIMEOUT) {
@@ -282,6 +286,36 @@ pub fn bridge_hooks() -> Option<crate::network::Hooks> {
         send(Command::Told(asked.clone(), outcome.clone()));
     });
     Some(crate::network::Hooks { confirm, pending, answers, told })
+}
+
+/// The updater's way to the person on the native surface: its questions are
+/// cards there, the download shows in the status, and a restart ends the
+/// chat. `None` without a native surface.
+pub fn update_ui() -> Option<crate::update::Ui> {
+    let (tx, waker) = {
+        let host = host();
+        let host = host.as_ref()?;
+        (host.tx.clone(), host.waker.clone())
+    };
+    let send = move |command: Command| {
+        let sent = tx.send(command).is_ok();
+        waker.wake();
+        sent
+    };
+    let (ask, status) = (send.clone(), send.clone());
+    Some(crate::update::Ui {
+        ask: Box::new(move |question, yes, no| {
+            let (reply, answer) = mpsc::channel();
+            // Unanswered, the card stays; the chat's end drops it.
+            ask(Command::Confirm { ask: Confirm::new(question, yes, no), reply }).then(|| answer.recv().ok()).flatten()
+        }),
+        status: Box::new(move |image| {
+            status(Command::Update(Update::Image(image)));
+        }),
+        end: Box::new(move || {
+            send(Command::Quit);
+        }),
+    })
 }
 
 /// Whether a native surface shows the session (setup has not handed it over yet).

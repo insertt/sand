@@ -738,6 +738,7 @@ dependencies = [
  "jsonc-parser",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "tern-sdk",
  "toml",

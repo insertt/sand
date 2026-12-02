@@ -21,6 +21,7 @@ use crate::args;
 use crate::cli::{ConflictChoice, MountArgs, RunArgs};
 use crate::config::{Attach, Config, StatuslineKind};
 use crate::harness::{self, Profile};
+use crate::image;
 use crate::lock;
 use crate::log;
 use crate::mcp;
@@ -34,6 +35,7 @@ use crate::sbx::{KeepAlive, Sbx, shell_quote};
 use crate::state::{self, InternalMount, Kind, SandboxState};
 use crate::sync;
 use crate::template;
+use crate::update;
 use crate::vertex;
 
 /// Set while the agent owns the terminal: Ctrl-C then belongs to the agent and
@@ -263,70 +265,27 @@ fn reconcile(req: &Request, current: &SandboxState, args: &RunArgs) -> Result<De
     }
 }
 
-/// Checks whether a sandbox that should run the nightly image is still on an
-/// older build, and asks whether to recreate it. Returns the choice: `Replace`
-/// to recreate, `Merge` to keep the sandbox, `Abort` to stop.
-fn nightly_update(req: &Request, dirs: &Dirs, current: &mut SandboxState, args: &RunArgs) -> Result<ConflictChoice> {
-    let keep = Ok(ConflictChoice::Merge);
+/// Whether this sand was restarted to switch the sandbox to a newer nightly
+/// image the last session downloaded; the person chose it there, so nothing
+/// is asked. Launching never asks the registry: sessions look in the background.
+fn nightly_switch(req: &Request, dirs: &Dirs, current: &SandboxState) -> bool {
+    let Some(wanted) = update::switch_requested() else { return false };
     if !req.profile.nightly || req.template.is_some() {
-        return keep;
+        return false;
     }
-    let Some(image) = harness::nightly_image(&req.profile.agent) else { return keep };
-    // A sandbox created from a template of its own stays on that template.
-    let on_nightly = current.template.as_deref() == Some(image.as_str());
-    if current.template.is_some() && !on_nightly {
-        return keep;
+    let Some(image) = harness::nightly_image(&req.profile.agent) else { return false };
+    if current.template.as_ref().is_some_and(|t| *t != image) {
+        return false;
     }
-    let latest = match registry::digest(&image) {
-        Ok(digest) => digest,
-        Err(err) => {
-            log::info(format!("could not check for a newer nightly image: {err:#}"));
-            return keep;
-        }
-    };
-    if on_nightly && current.image_digest.as_deref() == Some(latest.as_str()) {
-        log::ok(format!("nightly image is up to date ({})", registry::short(&latest)));
-        return keep;
+    if current.template.as_deref() == Some(image.as_str()) && current.image_digest.as_deref() == Some(wanted.as_str()) {
+        return false;
     }
-
-    let found = if on_nightly {
-        let build = current.image_digest.as_deref().map(registry::short).unwrap_or("an unknown build");
-        format!(
-            "a newer nightly image is available: {image} is now {}, the sandbox has {build}",
-            registry::short(&latest)
-        )
-    } else {
-        format!("the sandbox was not created from the nightly image {image}")
-    };
-    let hint = "use --recreate to switch";
-    let choice = if let Some(choice) = args.on_conflict {
-        log::info(format!("{found}; --on-conflict {}: not asking", format!("{choice:?}").to_lowercase()));
-        choice
-    } else if current.declined_digest.as_deref() == Some(latest.as_str()) {
-        log::info(format!("{found}; you chose to keep the sandbox ({hint})"));
-        return keep;
-    } else if args.acp || !native::active() && (!std::io::stdin().is_terminal() || !std::io::stderr().is_terminal()) {
-        log::warn(format!("{found}; keeping the sandbox because there is no terminal to ask on ({hint})"));
-        return keep;
-    } else {
-        log::step(format!("Sandbox '{}' is not on the latest nightly image", req.name));
-        log::info(&found);
-        let items = [
-            (
-                ConflictChoice::Replace,
-                "Recreate — rebuild the sandbox from the new image (history is preserved, anything installed in it is lost)",
-            ),
-            (ConflictChoice::Merge, "Keep — stay on the current image and do not ask again for this build"),
-            (ConflictChoice::Abort, "Abort — leave everything as it is"),
-        ];
-        let labels: Vec<&str> = items.iter().map(|(_, label)| *label).collect();
-        select("How do you want to continue?", &labels)?.map_or(ConflictChoice::Abort, |i| items[i].0)
-    };
-    if choice == ConflictChoice::Merge {
-        current.declined_digest = Some(latest);
-        state::save(dirs, current)?;
+    if image::loaded(dirs, &image).as_deref() != Some(wanted.as_str()) {
+        log::warn(format!("the new build of {image} is not loaded any more; keeping the sandbox"));
+        return false;
     }
-    Ok(choice)
+    log::step(format!("Switching sandbox '{}' to the new nightly image ({})", req.name, registry::short(&wanted)));
+    true
 }
 
 /// A sandbox with this name exists but sand has no record of it.
@@ -547,6 +506,71 @@ fn vertex_env(profile: &Profile, name: &str) -> Option<String> {
     Some(format!("{env}={}", vertex::placeholder(name)))
 }
 
+/// Makes sure the latest build of a nightly image is in the sandbox runtime,
+/// downloading it with progress when it is not, and answers that build and
+/// how `sbx create` gets the image: from the runtime (`never`) or, when sand
+/// could not download it, by pulling it itself (`always`).
+fn prepare_nightly(sbx: &Sbx, dirs: &Dirs, image: &str) -> (Option<String>, template::Pull) {
+    use template::Pull;
+    let loaded = image::loaded(dirs, image);
+    // Restarted onto a build the last session downloaded: no need to ask the registry.
+    if let Some(wanted) = update::switch_requested()
+        && loaded.as_deref() == Some(wanted.as_str())
+    {
+        return (loaded, Pull::Never);
+    }
+    let latest = match registry::digest(image) {
+        Ok(digest) => digest,
+        Err(err) => {
+            if let Some(loaded) = loaded {
+                log::warn(format!(
+                    "cannot ask the registry about {image} ({err:#}); using the build sand downloaded ({})",
+                    registry::short(&loaded)
+                ));
+                return (Some(loaded), Pull::Never);
+            }
+            log::warn(format!("cannot tell which build of {image} this is: {err:#}"));
+            return (None, Pull::Always);
+        }
+    };
+    if loaded.as_deref() == Some(latest.as_str()) {
+        log::ok(format!("{image} ({}) is already downloaded", registry::short(&latest)));
+        return (Some(latest), Pull::Never);
+    }
+    image::clean(dirs);
+    let mut total = 0;
+    let downloaded = {
+        let mut bar = log::progress(format!("downloading {image}"));
+        image::download(dirs, image, &mut |done, all| {
+            total = all;
+            bar.set(done, all);
+        })
+    };
+    let archive = match downloaded {
+        Ok(archive) => archive,
+        Err(err) => {
+            log::warn(format!("sand could not download {image} ({err:#}); sbx pulls it instead"));
+            return (Some(latest), Pull::Always);
+        }
+    };
+    log::ok(format!("downloaded {image} ({}, {})", registry::short(&archive.digest), image::bytes(total)));
+    let loading = log::spinner("loading the image into the sandbox runtime");
+    let result = image::load(sbx, dirs, &archive);
+    drop(loading);
+    match result {
+        Ok(()) => (Some(archive.digest.clone()), Pull::Never),
+        Err(err) => {
+            log::warn(format!("sbx could not load the downloaded image ({err:#}); sbx pulls it instead"));
+            (Some(latest), Pull::Always)
+        }
+    }
+}
+
+/// Whether `sbx create` pulls the image itself.
+fn pulled_by_sbx(cmd: &[OsString]) -> bool {
+    !cmd.windows(2).any(|w| w[0] == "--pull" && w[1] == "never")
+}
+
 fn create_sandbox(sbx: &Sbx, dirs: &Dirs, config: &Config, req: &Request) -> Result<SandboxState> {
     log::step(format!("Creating sandbox '{}' for {}", req.name, req.profile.name));
     for line in req.mounts.describe() {
@@ -565,16 +589,11 @@ fn create_sandbox(sbx: &Sbx, dirs: &Dirs, config: &Config, req: &Request) -> Res
     } else if req.profile.nightly {
         match harness::nightly_image(&req.profile.agent) {
             Some(image) => {
-                image_digest = match registry::digest(&image) {
-                    Ok(digest) => Some(digest),
-                    Err(err) => {
-                        log::warn(format!("cannot tell which build of {image} this is: {err:#}"));
-                        None
-                    }
-                };
+                let (digest, pull) = prepare_nightly(sbx, dirs, &image);
+                image_digest = digest;
                 let build = image_digest.as_deref().map(|d| format!(" ({})", registry::short(d))).unwrap_or_default();
                 log::info(format!("nightly image: {image}{build}"));
-                cmd.extend(template::Resolved::nightly(image.clone()).create_args());
+                cmd.extend(template::Resolved { image: image.clone(), pull }.create_args());
                 template = Some(image);
             }
             None => {
@@ -594,7 +613,12 @@ fn create_sandbox(sbx: &Sbx, dirs: &Dirs, config: &Config, req: &Request) -> Res
         cmd.extend(req.mounts.extras.iter().map(Mount::create_arg));
         mounts.extras = req.mounts.extras.clone();
     }
-    sbx.run_slow(cmd, "waiting for sbx (downloading a new image can take a few minutes)")?;
+    let waiting = if pulled_by_sbx(&cmd) {
+        "waiting for sbx (downloading a new image can take a few minutes)"
+    } else {
+        "waiting for sbx"
+    };
+    sbx.run_slow(cmd, waiting)?;
     let state = SandboxState {
         name: req.name.clone(),
         harness: req.profile.name.clone(),
@@ -1013,28 +1037,22 @@ pub fn run(args: RunArgs, dirs: &Dirs, config: &Config) -> Result<i32> {
         current = None;
     }
 
-    // ACP mode cannot ask about a newer image, so it does not look for one.
-    if let (true, false, false, Some(state)) = (exists, args.resume, args.acp, current.as_mut()) {
-        match nightly_update(&req, dirs, state, &args)? {
-            ConflictChoice::Merge => {}
-            ConflictChoice::Replace => {
-                // Only the image changes: the new sandbox keeps the mounts and MCP
-                // servers of the old one, plus anything this command adds.
-                req.mounts = mounts::plan(&state.mounts, &req.mounts, Strategy::Merge).result;
-                for server in &state.mcp {
-                    if !req.mcp.contains(server) {
-                        req.mcp.push(server.clone());
-                    }
-                }
-                remove_sandbox(&sbx, dirs, &req.name, true)?;
-                exists = false;
-                current = None;
-            }
-            ConflictChoice::Abort => {
-                log::info("aborted; nothing was changed");
-                return Ok(1);
+    // A newer nightly image is looked for while the session runs (see `update`);
+    // this is the restart onto one the person chose there.
+    if let (true, Some(state)) = (exists, current.as_ref())
+        && nightly_switch(&req, dirs, state)
+    {
+        // Only the image changes: the new sandbox keeps the mounts and MCP
+        // servers of the old one, plus anything this command adds.
+        req.mounts = mounts::plan(&state.mounts, &req.mounts, Strategy::Merge).result;
+        for server in &state.mcp {
+            if !req.mcp.contains(server) {
+                req.mcp.push(server.clone());
             }
         }
+        remove_sandbox(&sbx, dirs, &req.name, true)?;
+        exists = false;
+        current = None;
     }
 
     mcp::ensure_registered(&sbx, config, &req.mcp)?;
@@ -1200,7 +1218,7 @@ pub fn run(args: RunArgs, dirs: &Dirs, config: &Config) -> Result<i32> {
     } else if let Some(handoff) = handoff {
         return open_in_tern(handoff, dirs, profile, &state, lock, keep_alive);
     } else {
-        attach(&sbx, dirs, &args, profile, &state, Some(keep_alive))?.code().unwrap_or(1)
+        attach(&sbx, dirs, Some(config), &args, profile, &state, Some(keep_alive))?.code().unwrap_or(1)
     };
     if disposal.is_some() {
         drop(disposal);
@@ -1306,6 +1324,7 @@ fn native_info(req: &Request, dirs: &Dirs) -> native::Info {
         branch: None,
         model,
         effort,
+        image: None,
     }
 }
 
@@ -1315,6 +1334,34 @@ fn tilde(path: &Path, home: &Path) -> String {
         Ok(rest) => format!("~/{}", rest.display()),
         Err(_) => path.display().to_string(),
     }
+}
+
+/// Looks for newer builds of the sandbox's nightly image while the agent runs,
+/// when the sandbox runs one (or sbx's default image, with `nightly` on).
+fn start_updater(
+    sbx: &Sbx,
+    dirs: &Dirs,
+    config: &Config,
+    profile: &Profile,
+    state: &SandboxState,
+    ui: update::Ui,
+) -> Option<update::Updater> {
+    if !profile.nightly {
+        return None;
+    }
+    let image = harness::nightly_image(&profile.agent)?;
+    if state.template.as_ref().is_some_and(|t| *t != image) {
+        return None;
+    }
+    let watch = update::Watch {
+        dirs: dirs.clone(),
+        sbx: sbx.quiet(),
+        sandbox: state.name.clone(),
+        image,
+        product: crate::tern::product_name(&profile.name).to_string(),
+        mode: config.nightly_updates.unwrap_or_default(),
+    };
+    update::start(watch, ui)
 }
 
 /// Runs the chat on the native surface that showed setup: sand starts the
@@ -1361,9 +1408,11 @@ fn attach_native(
     };
     let bridge = (hooks.is_some() || profile.network_prompts)
         .then(|| Bridge::start_with(sbx.clone(), dirs.clone(), state.name.clone(), hooks));
+    let updater = native::update_ui().and_then(|ui| start_updater(sbx, dirs, config, profile, state, ui));
     IN_SESSION.store(true, Ordering::SeqCst);
     let code = native::chat(spec).unwrap_or_else(|| Err(anyhow::anyhow!("the native session is gone")));
     IN_SESSION.store(false, Ordering::SeqCst);
+    drop(updater);
     let summary = bridge.map(Bridge::finish).unwrap_or_default();
     drop(keep_alive);
     let code = code?;
@@ -1433,6 +1482,7 @@ fn attach_shell(sbx: &Sbx, profile: &Profile, state: &SandboxState, keep_alive: 
 fn attach(
     sbx: &Sbx,
     dirs: &Dirs,
+    config: Option<&Config>,
     args: &RunArgs,
     profile: &Profile,
     state: &SandboxState,
@@ -1475,15 +1525,21 @@ fn attach(
     let runtime_dir = dirs.runtime_dir(&state.name);
     let refresher = (!args.acp).then(|| Refresher::start(sbx.clone(), runtime_dir, state.mcp.clone())).flatten();
     let bridge = profile.network_prompts.then(|| Bridge::start(sbx.clone(), dirs.clone(), state.name.clone()));
+    // A restart onto a newer image ends the agent's UI from here.
+    let end = Arc::new(AtomicBool::new(false));
+    let updater = config
+        .filter(|_| !args.acp)
+        .and_then(|config| start_updater(sbx, dirs, config, profile, state, update::terminal_ui(Arc::clone(&end))));
     IN_SESSION.store(true, Ordering::SeqCst);
     let status = match acp::PathMap::new(&state.mounts).filter(|_| args.acp) {
         Some(paths) => {
             let back = paths.clone();
             sbx.attach_filtered(launch, move |line| paths.to_sandbox(line), move |line| back.to_host(line))
         }
-        None => sbx.attach(launch),
+        None => sbx.attach_until(launch, &end),
     };
     IN_SESSION.store(false, Ordering::SeqCst);
+    drop(updater);
     drop(refresher);
     let summary = bridge.map(Bridge::finish).unwrap_or_default();
     drop(keep_alive);
@@ -1506,7 +1562,7 @@ fn attach_prepared(
     log::step(format!("sand: {} in sandbox '{}'", profile.name, state.name));
     log::ok("the session that opened this chat has set the sandbox up; starting the agent");
     let sbx = Sbx::prepared(false);
-    let status = attach(&sbx, dirs, args, profile, state, None)?;
+    let status = attach(&sbx, dirs, None, args, profile, state, None)?;
     Ok(status.code().unwrap_or(1))
 }
 

@@ -488,19 +488,45 @@ nightly = true          # every harness…
 nightly = false         # …except this one
 ```
 
-`sand` then creates the sandbox with `--template docker.io/sbx/<agent>-image:latest
---pull always` (`docker/sandbox-templates:<agent>-docker-nightly` for `gemini`
-and `shell`, which have no such image). A template, from `--template` or the
-harness's `template`, takes precedence.
+The image is `docker.io/sbx/<agent>-image:latest`
+(`docker/sandbox-templates:<agent>-docker-nightly` for `gemini` and `shell`,
+which have no such image). A template, from `--template` or the harness's
+`template`, takes precedence.
 
-The image is fixed when a sandbox is created, so on every launch `sand` asks
-the registry whether a newer build has been published since. If one has, it
-offers to recreate the sandbox from it: history is kept, anything you installed
-in the sandbox by hand is lost. Choosing to keep the sandbox is remembered
-until the next build. `--on-conflict replace` recreates without asking and
-`--on-conflict merge` keeps the sandbox; without a terminal the sandbox is
-kept and the log says a newer image exists. `--resume` and `--acp` skip the
-check, and a registry that cannot be reached never blocks a launch.
+`sand` downloads the image itself rather than leaving the pull to `sbx create`,
+which shows nothing while it runs. It asks the registry for this machine's
+build, streams the layers into an OCI archive under its data directory and
+checks each layer's digest. A bar shows how far the download is, its speed and
+the time left. The archive is then loaded with `sbx template load` and deleted,
+and the sandbox is created with `--template <image> --pull never`. A build
+that is already loaded is not downloaded again. If sand cannot download or
+load the image (for example, a private registry that needs credentials), it
+falls back to `--pull always` and sbx pulls the image as before.
+
+The image is fixed when a sandbox is created. Launching never asks the
+registry about newer builds: the session looks in the background while the
+agent runs, 20 seconds after it starts and then every three hours. When a newer
+build is out, `nightly_updates` decides what happens:
+
+```toml
+nightly_updates = "ask"    # the default: a card asks whether to download it
+nightly_updates = "auto"   # download it in the background without asking
+nightly_updates = "off"    # do not look
+```
+
+The download runs while you keep working; in a native Tern session the status
+row shows its progress. Once the image is loaded, a card asks whether to
+restart sand on it. **Restart now** stops the agent and runs sand again with
+the same arguments, which recreates the sandbox from the new image. The mounts,
+MCP servers and conversation history are kept; anything you installed in the
+sandbox by hand is lost. **Later** leaves the session alone, and the next
+session asks again (the image is already downloaded by then). **Skip this
+build** on the download card is remembered until a newer build comes out.
+
+The cards are the session's own: in a native Tern session they show in the
+pane; with the agent's terminal UI they show at the top of sand's Tern pane,
+or in the system dialog outside Tern. `--acp`, `--no-attach` and shell
+sessions do not look for newer images.
 
 ## Editors
 
@@ -707,6 +733,7 @@ commented examples if there is none) and checks it when the editor closes.
 ```toml
 default_harness = "codex"
 nightly = true                       # use nightly harness images (see Templates)
+nightly_updates = "auto"             # download newer nightly images without asking ("ask" is the default, "off")
 tern_native = false                  # keep the agent's terminal UI in Tern
 usage_limits = false                 # do not ask Anthropic for subscription limits (see Tern)
 attach = "shell"                     # open a shell in the sandbox instead of the agent ("harness" is the default)
@@ -755,7 +782,8 @@ Environment variables:
 | `SAND_CONFIG` | Path of the config file. |
 | `SAND_DATA_DIR` | Where sand keeps its state. |
 | `SAND_SBX` | The `sbx` binary to run. |
-| `SAND_REGISTRY` | Base URL of the registry asked about nightly images (a mirror). |
+| `SAND_REGISTRY` | Base URL of the registry nightly images are looked up in and downloaded from (a mirror). |
+| `SAND_UPDATE_DELAY` | Seconds a session waits before it first looks for a newer nightly image (default 20). |
 | `SAND_TERN_NATIVE` | `0` or `1`: draw sessions natively in Tern or not, over `tern_native`; `--native` and `--no-native` win. `TERN_TSP=0` turns it off too. |
 | `SAND_CONFIRM` | A command that replaces the native dialog that confirms a mount, an allowed host or a pane to read: it is run with the question as its last argument, and exit status 0 approves. |
 | `SAND_TERN_DIALOG` | `0`: in a Tern pane, ask in the system dialog rather than in sand's card (and leave Tern's plugins alone). |

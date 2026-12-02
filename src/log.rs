@@ -139,6 +139,94 @@ impl Drop for Spinner {
     }
 }
 
+/// A line that shows how far a download is: a bar, the bytes, the speed and
+/// the time left. Dropping it erases the line.
+pub struct Progress {
+    message: String,
+    started: Instant,
+    drawn: Option<Instant>,
+    /// Whether the line can be redrawn in place on stderr.
+    terminal: bool,
+    shown: bool,
+}
+
+/// How often the line is redrawn: often enough to move, rarely enough to stay cheap.
+const PROGRESS_EVERY: Duration = Duration::from_millis(120);
+const BAR_WIDTH: usize = 24;
+
+pub fn progress(message: impl AsRef<str>) -> Progress {
+    Progress {
+        message: message.as_ref().to_string(),
+        started: Instant::now(),
+        drawn: None,
+        terminal: console::user_attended_stderr(),
+        shown: false,
+    }
+}
+
+impl Progress {
+    pub fn set(&mut self, done: u64, total: u64) {
+        let now = Instant::now();
+        if self.drawn.is_some_and(|at| now.duration_since(at) < PROGRESS_EVERY) && done < total {
+            return;
+        }
+        self.drawn = Some(now);
+        let figures = progress_figures(done, total, self.started.elapsed());
+        if emit(|| Line::Wait(format!("{} {figures}", self.message))) {
+            return;
+        }
+        if !self.terminal {
+            return;
+        }
+        let bar = progress_bar(done, total, BAR_WIDTH);
+        let line = format!(
+            "\r    {} {} {} {}",
+            style("↓").cyan().for_stderr(),
+            self.message,
+            style(bar).cyan().for_stderr(),
+            style(figures).dim().for_stderr()
+        );
+        let term = Term::stderr();
+        let _ = term.clear_line();
+        let _ = term.write_str(&line);
+        self.shown = true;
+    }
+}
+
+impl Drop for Progress {
+    fn drop(&mut self) {
+        if self.shown {
+            let _ = Term::stderr().clear_line();
+        }
+    }
+}
+
+/// `████████░░░░░░░░`.
+fn progress_bar(done: u64, total: u64, width: usize) -> String {
+    let filled = if total == 0 { 0 } else { ((done.min(total) as f64 / total as f64) * width as f64) as usize };
+    format!("{}{}", "█".repeat(filled), "░".repeat(width - filled))
+}
+
+/// `412 MB / 1.31 GB · 31% · 22.4 MB/s · 40s left`.
+fn progress_figures(done: u64, total: u64, took: Duration) -> String {
+    let bytes = crate::image::bytes;
+    if total == 0 {
+        return bytes(done);
+    }
+    let percent = done.min(total) * 100 / total;
+    let mut figures = format!("{} / {} · {percent}%", bytes(done), bytes(total));
+    let secs = took.as_secs_f64();
+    if secs >= 1.0 && done > 0 {
+        let speed = done as f64 / secs;
+        figures.push_str(&format!(" · {}/s", bytes(speed as u64)));
+        if done < total {
+            let left = Duration::from_secs_f64((total - done) as f64 / speed);
+            figures.push_str(&format!(" · {} left", elapsed(left)));
+        }
+    }
+    figures
+}
+
 fn elapsed(duration: Duration) -> String {
     let secs = duration.as_secs();
     if secs < 60 { format!("{secs}s") } else { format!("{}m {:02}s", secs / 60, secs % 60) }
@@ -175,5 +263,18 @@ mod tests {
         assert_eq!(elapsed(Duration::from_secs(59)), "59s");
         assert_eq!(elapsed(Duration::from_secs(60)), "1m 00s");
         assert_eq!(elapsed(Duration::from_secs(605)), "10m 05s");
+    }
+
+    #[test]
+    fn progress_shows_bytes_speed_and_time_left() {
+        assert_eq!(progress_bar(1, 4, 8), "██░░░░░░");
+        assert_eq!(progress_bar(9, 4, 4), "████");
+        assert_eq!(progress_bar(0, 0, 3), "░░░");
+        assert_eq!(progress_figures(0, 1_000_000, Duration::ZERO), "0 B / 1.00 MB · 0%");
+        assert_eq!(
+            progress_figures(400_000_000, 1_200_000_000, Duration::from_secs(20)),
+            "400 MB / 1.20 GB · 33% · 20.0 MB/s · 40s left"
+        );
+        assert_eq!(progress_figures(5_000, 5_000, Duration::from_secs(1)), "5.00 kB / 5.00 kB · 100% · 5.00 kB/s");
     }
 }

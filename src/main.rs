@@ -5,6 +5,7 @@ mod cli;
 mod config;
 mod editor;
 mod harness;
+mod image;
 mod lock;
 mod log;
 mod mcp;
@@ -23,6 +24,7 @@ mod status;
 mod sync;
 mod template;
 mod tern;
+mod update;
 mod usage;
 mod vertex;
 
@@ -46,7 +48,14 @@ fn dispatch(cli: Cli) -> Result<i32> {
     }
     let config = Config::load(&dirs)?;
     match cli.command {
-        None => session::run(cli.run, &dirs, &config),
+        None => {
+            let code = session::run(cli.run, &dirs, &config)?;
+            // The person chose to restart on a newer nightly image the session downloaded.
+            match update::restart_requested() {
+                Some(digest) => update::restart(&digest),
+                None => Ok(code),
+            }
+        }
         Some(Command::Status(args)) => status::status(args, &dirs, &config),
         Some(Command::Allow(args)) => policy::allow(args, &dirs, &config),
         Some(Command::Mount(args)) => session::change_mounts(args, true, &dirs, &config),

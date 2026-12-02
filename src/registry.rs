@@ -1,15 +1,22 @@
 //! Asks an image registry which build a tag currently points at, so that a
-//! sandbox created from a nightly image can tell when a newer one is published.
+//! sandbox created from a nightly image can tell when a newer one is published,
+//! and downloads images for [`crate::image`].
 
 use std::env;
+use std::io::Read;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::Value;
-use ureq::Agent;
+use ureq::http::{Request, Response};
 use ureq::tls::{RootCerts, TlsConfig};
+use ureq::{Agent, Body};
 
 const TIMEOUT: Duration = Duration::from_secs(8);
+/// How long a blob download may stall before it fails.
+const BLOB_STALL: Duration = Duration::from_secs(60);
+/// Manifests are small; anything bigger is not one.
+const MANIFEST_LIMIT: u64 = 4 << 20;
 const MANIFEST_TYPES: &str = "application/vnd.oci.image.index.v1+json, \
     application/vnd.docker.distribution.manifest.list.v2+json, \
     application/vnd.oci.image.manifest.v1+json, \
@@ -49,6 +56,13 @@ impl Reference {
         };
         Ok(Self { registry, repository, tag: tag.to_string() })
     }
+
+    /// The full name an image store tags the image with.
+    fn name(&self) -> String {
+        let host = self.registry.trim_start_matches("https://").trim_start_matches("http://");
+        let host = if host == "registry-1.docker.io" { "docker.io" } else { host };
+        format!("{host}/{}:{}", self.repository, self.tag)
+    }
 }
 
 /// Value of `key` in a `WWW-Authenticate: Bearer key="value",…` challenge.
@@ -79,42 +93,111 @@ fn token(agent: &Agent, challenge: &str) -> Result<String> {
         .ok_or_else(|| anyhow!("{realm} returned no token"))
 }
 
+/// Talks to the registry of one image: an anonymous pull token is fetched
+/// when the registry asks for one, and again when it expires.
+pub struct Client {
+    image: String,
+    reference: Reference,
+    agent: Agent,
+    /// Without a global timeout: a layer can take minutes to download.
+    blobs: Agent,
+    bearer: Option<String>,
+}
+
+impl Client {
+    pub fn new(image: &str) -> Result<Self> {
+        let mut reference = Reference::parse(image)?;
+        // `$SAND_REGISTRY` points sand at a registry mirror.
+        if let Some(mirror) = env::var("SAND_REGISTRY").ok().filter(|m| !m.is_empty()) {
+            reference.registry = mirror.trim_end_matches('/').to_string();
+        }
+        let tls = || TlsConfig::builder().root_certs(RootCerts::PlatformVerifier).build();
+        let agent: Agent = Agent::config_builder()
+            .timeout_global(Some(TIMEOUT))
+            .http_status_as_error(false)
+            .tls_config(tls())
+            .build()
+            .into();
+        let blobs: Agent = Agent::config_builder()
+            .timeout_connect(Some(TIMEOUT))
+            .timeout_recv_response(Some(BLOB_STALL))
+            .timeout_per_read(Some(BLOB_STALL))
+            .http_status_as_error(false)
+            .tls_config(tls())
+            .build()
+            .into();
+        Ok(Self { image: image.to_string(), reference, agent, blobs, bearer: None })
+    }
+
+    /// The image's full name, the one an image store tags it with:
+    /// `docker.io/sbx/claude-image:latest`.
+    pub fn name(&self) -> String {
+        self.reference.name()
+    }
+
+    /// Sends a request, with a token if the registry answers 401 without one.
+    fn send(&mut self, method: &str, path: &str, accept: &str, blob: bool) -> Result<Response<Body>> {
+        let url = format!("{}/v2/{}/{path}", self.reference.registry, self.reference.repository);
+        let agent = if blob { &self.blobs } else { &self.agent };
+        let (registry, image) = (&self.reference.registry, &self.image);
+        let call = |bearer: Option<&str>| -> Result<Response<Body>> {
+            let mut request = Request::builder().method(method).uri(&url).header("Accept", accept);
+            if let Some(bearer) = bearer {
+                request = request.header("Authorization", format!("Bearer {bearer}"));
+            }
+            let request = request.body(()).map_err(|e| anyhow!(e))?;
+            agent.run(request).with_context(|| format!("asking {registry} about {image}"))
+        };
+        let mut response = call(self.bearer.as_deref())?;
+        if response.status().as_u16() == 401 {
+            let challenge =
+                response.headers().get("www-authenticate").and_then(|v| v.to_str().ok()).unwrap_or_default();
+            let token = token(&self.agent, challenge).context("getting a registry token")?;
+            response = call(Some(&token))?;
+            self.bearer = Some(token);
+        }
+        if !response.status().is_success() {
+            bail!("{registry} answered {} for {image}", response.status());
+        }
+        Ok(response)
+    }
+
+    /// Digest the tag points at right now.
+    pub fn digest(&mut self) -> Result<String> {
+        let path = format!("manifests/{}", self.reference.tag);
+        let response = self.send("HEAD", &path, MANIFEST_TYPES, false)?;
+        response
+            .headers()
+            .get("docker-content-digest")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string)
+            .ok_or_else(|| anyhow!("{} did not report a digest for {}", self.reference.registry, self.image))
+    }
+
+    /// The manifest (or index) the tag, or a digest, names: its media type and bytes.
+    pub fn manifest(&mut self, reference: Option<&str>) -> Result<(String, Vec<u8>)> {
+        let path = format!("manifests/{}", reference.unwrap_or(&self.reference.tag));
+        let mut response = self.send("GET", &path, MANIFEST_TYPES, false)?;
+        let media_type = response
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .map(|t| t.split(';').next().unwrap_or(t).trim().to_string())
+            .unwrap_or_default();
+        let body = response.body_mut().with_config().limit(MANIFEST_LIMIT).read_to_vec()?;
+        Ok((media_type, body))
+    }
+
+    /// A blob, read as it arrives.
+    pub fn blob(&mut self, digest: &str) -> Result<impl Read + use<>> {
+        let response = self.send("GET", &format!("blobs/{digest}"), "*/*", true)?;
+        Ok(response.into_body().into_reader())
+    }
+}
+
 /// Digest the tag of `image` points at in its registry right now.
 pub fn digest(image: &str) -> Result<String> {
-    let mut reference = Reference::parse(image)?;
-    // `$SAND_REGISTRY` points sand at a registry mirror.
-    if let Some(mirror) = env::var("SAND_REGISTRY").ok().filter(|m| !m.is_empty()) {
-        reference.registry = mirror.trim_end_matches('/').to_string();
-    }
-    let agent: Agent = Agent::config_builder()
-        .timeout_global(Some(TIMEOUT))
-        .http_status_as_error(false)
-        .tls_config(TlsConfig::builder().root_certs(RootCerts::PlatformVerifier).build())
-        .build()
-        .into();
-    let url = format!("{}/v2/{}/manifests/{}", reference.registry, reference.repository, reference.tag);
-    let head = |bearer: Option<&str>| {
-        let mut request = agent.head(&url).header("Accept", MANIFEST_TYPES);
-        if let Some(bearer) = bearer {
-            request = request.header("Authorization", format!("Bearer {bearer}"));
-        }
-        request.call().with_context(|| format!("asking {} about {image}", reference.registry))
-    };
-    let mut response = head(None)?;
-    if response.status().as_u16() == 401 {
-        let challenge = response.headers().get("www-authenticate").and_then(|v| v.to_str().ok()).unwrap_or_default();
-        let token = token(&agent, challenge).context("getting a registry token")?;
-        response = head(Some(&token))?;
-    }
-    if !response.status().is_success() {
-        bail!("{} answered {} for {image}", reference.registry, response.status());
-    }
-    response
-        .headers()
-        .get("docker-content-digest")
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string)
-        .ok_or_else(|| anyhow!("{} did not report a digest for {image}", reference.registry))
+    Client::new(image)?.digest()
 }
 
 /// A digest shortened for display: `sha256:0f6658689635`.
@@ -149,6 +232,8 @@ mod tests {
         );
         assert_eq!(parts("ghcr.io/acme/agent:3"), ("https://ghcr.io".into(), "acme/agent".into(), "3".into()));
         assert!(Reference::parse("ghcr.io/acme/agent@sha256:abc").is_err());
+        assert_eq!(Reference::parse("ubuntu").unwrap().name(), "docker.io/library/ubuntu:latest");
+        assert_eq!(Reference::parse("ghcr.io/acme/agent:3").unwrap().name(), "ghcr.io/acme/agent:3");
     }
 
     /// Needs network access: `cargo test -- --ignored`.

@@ -5,6 +5,7 @@ use std::env;
 use std::ffi::OsString;
 use std::io::{self, BufRead, BufReader, IsTerminal, Write};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -240,6 +241,25 @@ impl Sbx {
         self.command(&args).status().map_err(|e| self.spawn_error(e))
     }
 
+    /// Like [`Sbx::attach`], but ended early once `end` is set: sbx is asked
+    /// to stop, as a closed terminal would, and the terminal is put back the
+    /// way the agent's UI found it.
+    pub fn attach_until(&self, args: Vec<OsString>, end: &AtomicBool) -> Result<ExitStatus> {
+        log::command(format!("sbx {}", display(&args)));
+        let mut child = self.command(&args).spawn().map_err(|e| self.spawn_error(e))?;
+        loop {
+            if let Some(status) = child.try_wait().context("waiting for sbx")? {
+                return Ok(status);
+            }
+            if end.load(Ordering::SeqCst) {
+                let status = terminate(&mut child)?;
+                restore_terminal();
+                return Ok(status);
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+
     /// Like [`Sbx::attach`], but every line on stdin and stdout goes through a filter.
     pub fn attach_filtered<I, O>(&self, args: Vec<OsString>, input: I, output: O) -> Result<ExitStatus>
     where
@@ -412,6 +432,36 @@ pub fn run_host(program: &str, args: Vec<OsString>) -> Result<()> {
         bail!("`{program} {}` failed ({status})", display(&args));
     }
     Ok(())
+}
+
+/// Stops a child the way a closed terminal would (SIGHUP, then SIGTERM), and
+/// kills it if it is still there a few seconds later.
+fn terminate(child: &mut Child) -> Result<ExitStatus> {
+    #[cfg(unix)]
+    for signal in ["-HUP", "-TERM"] {
+        let _ = Command::new("kill").args([signal, &child.id().to_string()]).stderr(Stdio::null()).status();
+        let until = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < until {
+            if let Some(status) = child.try_wait()? {
+                return Ok(status);
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+    let _ = child.kill();
+    child.wait().context("waiting for sbx")
+}
+
+/// Leaves the alternate screen, shows the cursor and turns echo back on: a
+/// terminal UI stopped from outside cannot do it itself.
+fn restore_terminal() {
+    let mut err = io::stderr();
+    let _ = err.write_all(b"\x1b[?1049l\x1b[?25h\x1b[0m\r\n");
+    let _ = err.flush();
+    #[cfg(unix)]
+    if io::stdin().is_terminal() {
+        let _ = Command::new("stty").arg("sane").status();
+    }
 }
 
 #[cfg(test)]
