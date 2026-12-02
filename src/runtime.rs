@@ -173,7 +173,7 @@ pub fn banner(sandbox: &str, profile: &Profile, mounts: &MountSet, api: ApiState
 ///
 /// ```text
 /// 📦 <sandbox> │ ⎇ <branch> │ API ✓ │ MCP a ✓ b ✗
-/// 🤖 <model> │ ctx ████░░░░░░ 42% │ 5h 23% │ 7d 41%
+/// 🤖 <model> │ $<cost> │ ctx ████░░░░░░ 42% │ 5h 23% │ 7d 41%
 /// ```
 ///
 /// The second row comes from the session JSON the harness pipes to stdin
@@ -314,6 +314,12 @@ add() {{ usage="${{usage:+${{usage}}${{sep}}}}$1"; }}
 usage=""
 model=$(field model display_name)
 [ -n "$model" ] && add "🤖 $model"
+# Session cost so far, as Claude Code estimates it from token usage.
+cost=$(field cost total_cost_usd)
+case "$cost" in
+  ''|*[!0-9.eE+-]*) ;;
+  *) cost=$(awk -v c="$cost" 'BEGIN {{ printf "%.2f", c }}' 2>/dev/null) && add "\$${{cost}}" ;;
+esac
 used=$(percent context_window) && add "ctx $(level "$used")$(bar "$used")${{reset}} ${{used}}%"
 used=$(percent five_hour) && add "5h $(level "$used")${{used}}%${{reset}}"
 used=$(percent seven_day) && add "7d $(level "$used")${{used}}%${{reset}}"
@@ -371,6 +377,7 @@ mod tests {
 
         let input = r#"{
             "model": {"id": "claude-opus-5-5", "display_name": "Opus 5.5"},
+            "cost": {"total_cost_usd": 1.2345, "total_duration_ms": 45000},
             "workspace": {"current_dir": "/nonexistent", "project_dir": "/nonexistent"},
             "context_window": {"context_window_size": 200000, "used_percentage": 42.4, "remaining_percentage": 57.6,
                 "current_usage": {"input_tokens": 8500}},
@@ -379,7 +386,7 @@ mod tests {
         }"#;
         assert_eq!(
             run_statusline(tmp.path(), input),
-            "📦 claude-proj │ MCP none\n🤖 Opus 5.5 │ ctx ████░░░░░░ 42% │ 5h 23% │ 7d 91%\n"
+            "📦 claude-proj │ MCP none\n🤖 Opus 5.5 │ $1.23 │ ctx ████░░░░░░ 42% │ 5h 23% │ 7d 91%\n"
         );
 
         // API-key sessions have no rate limits, and the context is unknown until the first response.

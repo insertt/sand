@@ -242,12 +242,12 @@ under sand's data directory and bind-mounted into the sandbox, so they survive
 
 **Status.** For Claude Code, `sand` installs a status line with the sandbox,
 the git branch, agent API and MCP server status, and below it the model, the
-context window in use and how much of the 5-hour and weekly subscription limits
-is spent:
+session cost so far, the context window in use and how much of the 5-hour and
+weekly subscription limits is spent:
 
 ```text
 📦 claude-myproject │ ⎇ main │ Subscription ✓ │ MCP atlassian ✓ gitlab ⚠ auth
-🤖 Opus 5.5 │ ctx ████░░░░░░ 42% │ 5h 23% │ 7d 41%
+🤖 Opus 5.5 │ $1.23 │ ctx ████░░░░░░ 42% │ 5h 23% │ 7d 41%
 ```
 
 The API mark names how the agent signs in: `Subscription` when Claude Code
