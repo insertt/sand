@@ -7,18 +7,17 @@
 //! pane is asked about first, once per pane for the session.
 //!
 //! sand's questions (a host to allow, a directory to mount, a pane to read)
-//! are asked in Tern itself when it can: a small block floats over sand's
-//! pane, drawn natively by `sand tern-dialog`, and its answer comes back
-//! through a file only the host can reach.
+//! are asked in Tern itself when it can: a card at the top of sand's own
+//! pane, which sand draws and its Tern plugin (installed by sand) answers.
 
 use std::ffi::OsString;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::network::Answer;
 
@@ -176,134 +175,268 @@ fn one_line(text: &str, max: usize) -> String {
     }
 }
 
-/// Asks `question` in Tern, in a block floating over sand's pane; `None` when
-/// sand does not run in Tern or the block could not be shown, so that the
-/// caller asks another way.
+/// sand's Tern plugin: it answers the card's links and styles the card.
+const PLUGIN_ID: &str = "sand";
+const PLUGIN_FILES: &[(&str, &str)] = &[
+    ("plugin.toml", include_str!("../assets/tern-plugin/plugin.toml")),
+    ("window.luau", include_str!("../assets/tern-plugin/window.luau")),
+    ("styles.css", include_str!("../assets/tern-plugin/styles.css")),
+];
+const ASK_SUFFIX: &str = "sand-ask";
+const ANSWER_SUFFIX: &str = "sand-answer";
+const VIEW_SUFFIX: &str = "sand-view";
+/// The card's own style sheet, scoped to its surface.
+const CARD_CSS: &str = r#"
+[data-id="sa-ask"] {
+  position: absolute; left: 14px; right: 26px; top: 10px;
+  background: var(--pop-bg); box-shadow: 0 6px 24px rgba(0,0,0,.4);
+}
+[data-id="sa-allow"] { background: var(--ok); border-color: var(--ok); color: #fff; }
+[data-id="sa-deny"] { color: var(--bad); box-shadow: inset 0 0 0 1px rgb(from var(--bad) r g b / 45%); }
+[data-id="sa-pill"] {
+  position: absolute; top: 10px; right: 22px; width: 32px; height: 32px; border-radius: 16px;
+  color: var(--warn); background: var(--pop-bg);
+  box-shadow: 0 0 0 1px rgb(from var(--warn) r g b / 55%), 0 4px 14px rgba(0,0,0,.35);
+  animation: sa-pulse 1.6s ease-in-out infinite;
+}
+@keyframes sa-pulse {
+  0%, 100% { box-shadow: 0 0 0 1px rgb(from var(--warn) r g b / 55%), 0 4px 14px rgba(0,0,0,.35); }
+  50% { box-shadow: 0 0 0 4px rgb(from var(--warn) r g b / 30%), 0 4px 14px rgba(0,0,0,.35); }
+}
+"#;
+
+/// The plugin's version, as its manifest says it.
+fn plugin_version() -> &'static str {
+    PLUGIN_FILES[0]
+        .1
+        .lines()
+        .find_map(|l| l.strip_prefix("version = ").map(|v| v.trim().trim_matches('"')))
+        .unwrap_or_default()
+}
+
+/// Whether Tern lists plugin `sand` ready at this version, from `tern plugin list --json`.
+fn plugin_ready(listed: &str) -> bool {
+    let Ok(parsed) = serde_json::from_str::<Value>(listed) else { return false };
+    parsed["plugins"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|p| p["id"] == PLUGIN_ID && p["status"] == "ready" && p["version"].as_str() == Some(plugin_version()))
+}
+
+/// Makes sure Tern runs sand's plugin at this build's version: installs or
+/// updates it in Tern's plugins folder when not. A plugin `sand` already
+/// ready at this version (installed, or linked while developing) is left as is.
+fn ensure_plugin(tern: &Tern) -> Result<(), String> {
+    if tern(&["plugin", "list", "--json"]).is_ok_and(|l| plugin_ready(&l)) {
+        return Ok(());
+    }
+    let dir = tern(&["plugin", "dir", "--json"])?;
+    let dir: Value = serde_json::from_str(&dir).map_err(|e| format!("tern plugin dir: {e}"))?;
+    let plugins = PathBuf::from(dir["dir"].as_str().ok_or("tern plugin dir named no folder")?);
+    // Linked from elsewhere (`tern plugin link`, while developing): not sand's to overwrite.
+    if plugins.join(format!("{PLUGIN_ID}.path")).exists() {
+        return Err(format!("plugin {PLUGIN_ID} is linked at another version; `tern plugin unlink {PLUGIN_ID}`"));
+    }
+    let dir = plugins.join(PLUGIN_ID);
+    fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    // Files of an earlier version that this one no longer has would still load.
+    let _ = fs::remove_file(dir.join("host.luau"));
+    for (name, text) in PLUGIN_FILES {
+        fs::write(dir.join(name), text).map_err(|e| format!("{}: {e}", dir.join(name).display()))?;
+    }
+    tern(&["plugin", "reload", PLUGIN_ID])?;
+    if tern(&["plugin", "list", "--json"]).is_ok_and(|l| plugin_ready(&l)) {
+        Ok(())
+    } else {
+        Err("Tern did not load sand's plugin".into())
+    }
+}
+
+/// Whether sand's questions go to its card in Tern: sand runs in a Tern pane
+/// and `SAND_TERN_DIALOG=0` does not turn it off.
+pub fn asks_in_tern() -> bool {
+    own_pane().is_some() && !std::env::var("SAND_TERN_DIALOG").is_ok_and(|v| v == "0")
+}
+
+/// A question as the card shows it.
+#[derive(Debug, PartialEq)]
+struct Card {
+    icon: &'static str,
+    head: &'static str,
+    meta: String,
+    body: Vec<String>,
+}
+
+impl Card {
+    /// Reads sand's question: its first paragraph says who asks for what.
+    fn of(question: &str) -> Self {
+        let paragraphs: Vec<String> =
+            question.split("\n\n").map(|p| p.trim().to_string()).filter(|p| !p.is_empty()).collect();
+        let first = paragraphs.first().map(String::as_str).unwrap_or_default();
+        let (icon, head) = if first.contains("asks to mount") {
+            ("folder-plus", "Mount a directory")
+        } else if first.contains("asks to run a command") {
+            ("play", "Run a command")
+        } else if first.contains("asks to read a Tern pane") {
+            ("terminal", "Read a pane")
+        } else if first.contains("network access") {
+            ("globe", "Network access")
+        } else {
+            ("shield-alert", "sand asks")
+        };
+        let meta = first
+            .strip_prefix("Sandbox '")
+            .and_then(|rest| rest.split_once('\''))
+            .map(|(name, _)| name.to_string())
+            .unwrap_or_default();
+        Self { icon, head, meta, body: paragraphs }
+    }
+
+    /// The card's node, its buttons links the plugin answers.
+    fn node(&self, link: &dyn Fn(&str) -> String) -> Value {
+        let button = |id: &str, text: &str, icon: &str, variant: &str, said: &str| {
+            let mut p = json!({ "icon": icon, "variant": variant, "size": "sm", "href": link(said), "actions": { "click": "open" } });
+            if text.is_empty() {
+                p["title"] = json!("Minimize");
+            } else {
+                p["text"] = json!(text);
+            }
+            json!({ "id": id, "k": "button", "p": p })
+        };
+        let mut children = vec![json!({ "id": "sa-end", "k": "row", "p": { "gap": "sm" }, "c": [
+            button("sa-min", "", "minimize", "quiet", "hide"),
+            button("sa-deny", "Deny", "x", "quiet", "deny"),
+            button("sa-allow", "Allow", "check", "primary", "allow"),
+        ] })];
+        for (i, paragraph) in self.body.iter().enumerate() {
+            let id = format!("sa-p{i}");
+            children.push(if let Some(command) = paragraph.strip_prefix("$ ") {
+                json!({ "id": id, "k": "code", "p": { "text": command, "lang": "sh" } })
+            } else if let Some(said) = paragraph.strip_prefix("The agent says: ") {
+                json!({ "id": id, "k": "text", "p": { "spans": [
+                    { "t": "The agent says ", "s": "muted" }, { "t": said, "s": "em" },
+                ] } })
+            } else {
+                json!({ "id": id, "k": "text", "p": { "text": paragraph } })
+            });
+        }
+        json!({ "id": "sa-ask", "k": "card", "p": {
+            "icon": self.icon, "tone": "warning", "head": self.head, "meta": self.meta, "end": "sa-end",
+            "collapsible": true, "collapsed": true, "preview": 3,
+        }, "c": children })
+    }
+
+    /// The card minimized: an icon at the pane's top right.
+    fn pill(&self, link: &dyn Fn(&str) -> String) -> Value {
+        let title = if self.meta.is_empty() { self.head.to_string() } else { format!("{}: {}", self.meta, self.head) };
+        json!({ "id": "sa-pill", "k": "button", "p": {
+            "icon": "shield-alert", "title": format!("{title} (click to answer)"), "variant": "quiet", "size": "sm",
+            "href": link("show"), "actions": { "click": "open" },
+        } })
+    }
+}
+
+/// One Surface Protocol message.
+fn apc(verb: &str, body: &Value) -> String {
+    format!("\x1b_tsp;{verb};{body}\x1b\\")
+}
+
+/// A secret for one question: the plugin answers only a link that carries it.
+fn token() -> Option<String> {
+    let mut bytes = [0u8; 16];
+    std::io::Read::read_exact(&mut fs::File::open("/dev/urandom").ok()?, &mut bytes).ok()?;
+    Some(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// Asks `question` in a card at the top of sand's own pane, drawn by Tern
+/// from a surface sand writes there; `None` when sand does not run in Tern
+/// or cannot draw it, so that the caller asks another way.
+///
+/// sand only writes the surface (`listen: false`): the pane's input is the
+/// agent's. The card's buttons are links instead, `sand-answer://…` with a
+/// secret token, which sand's Tern plugin claims, checks against the request
+/// file and answers beside it. The card is a `screen` surface, the one kind
+/// Tern allows over a program on the alternate screen; the plugin's styles
+/// keep the program in sight under it and let the pointer through to it.
 pub fn ask_in_tern(question: &str) -> Option<Answer> {
-    let own = own_pane()?;
-    if std::env::var("SAND_TERN_DIALOG").is_ok_and(|v| v == "0") {
+    if !asks_in_tern() || !cfg!(unix) {
         return None;
     }
     let tern = host_tern()?;
-    let exe = std::env::current_exe().ok()?;
-    let answer = answer_file();
+    // Nothing is printed: the agent owns the terminal. The system dialog asks instead.
+    ensure_plugin(&tern).ok()?;
+    let (n, ask, answer, view) = request_files()?;
+    let token = token()?;
+    fs::write(&ask, json!({ "token": token }).to_string()).ok()?;
     let _ = fs::remove_file(&answer);
-    let shown = (|| {
-        let split = tern(&[
-            "split",
-            &own,
-            "down",
-            "--json",
-            "--",
-            exe.to_str()?,
-            "tern-dialog",
-            "--answer",
-            answer.to_str()?,
-            "--",
-            question,
-        ])
-        .ok()?;
-        let parsed: Value = serde_json::from_str(&split).ok()?;
-        let block = parsed.get("block").map(|b| b.as_str().map_or_else(|| b.to_string(), str::to_string))?;
-        Some(block)
-    })();
-    let Some(block) = shown else {
-        let _ = fs::remove_file(&answer);
-        return None;
+    let _ = fs::remove_file(&view);
+    let hex: String = ask.to_str()?.bytes().map(|b| format!("{b:02x}")).collect();
+    let link = move |said: &str| format!("sand-answer://{said}/{token}/{hex}");
+    let card = Card::of(question);
+    let sf = format!("sand-ask-{n}");
+    let mut tty = fs::OpenOptions::new().write(true).open("/dev/tty").ok()?;
+    let mut seq = 0u64;
+    let mut frame = |tty: &mut fs::File, ops: Value| {
+        seq += 1;
+        write_all(tty, &apc("f", &json!({ "sf": sf, "s": seq, "ops": ops })))
     };
-    // Floating over the agent's pane, with the keys, so that it is seen and answered there.
-    let _ = tern(&["pip", &block, "--over", &own]);
-    let _ = tern(&["focus", &block]);
-    let started = Instant::now();
-    let said = loop {
-        if let Some(said) = fs::read_to_string(&answer).ok().filter(|s| s.ends_with('\n')) {
-            break Some(said);
+    let opened = write_all(
+        &mut tty,
+        &(apc("o", &json!({ "id": sf, "mode": "screen", "listen": false, "role": "sand.ask" }))
+            + &apc("s", &json!({ "sf": sf, "name": "main", "css": CARD_CSS }))),
+    ) && frame(
+        &mut tty,
+        json!([
+            ["add", "main", sf, null, { "id": "main", "k": "col" }],
+            ["add", "layer", sf, null, { "id": "layer", "k": "col", "c": [card.node(&link)] }],
+        ]),
+    );
+    let said = opened.then(|| {
+        let started = Instant::now();
+        let mut minimized = false;
+        loop {
+            if let Some(said) = fs::read_to_string(&answer).ok().filter(|s| s.ends_with('\n')) {
+                return Some(said);
+            }
+            if started.elapsed() >= DIALOG_TIMEOUT {
+                return None;
+            }
+            let wanted = fs::read_to_string(&view).is_ok_and(|v| v.trim() == "hide");
+            if wanted != minimized {
+                minimized = wanted;
+                let (gone, shown) =
+                    if minimized { ("sa-ask", card.pill(&link)) } else { ("sa-pill", card.node(&link)) };
+                frame(&mut tty, json!([["del", gone], ["add", shown["id"], "layer", null, shown]]));
+            }
+            std::thread::sleep(Duration::from_millis(150));
         }
-        if started.elapsed() >= DIALOG_TIMEOUT {
-            break None;
-        }
-        // `tern wait` returns once the block's program exits, or within the second.
-        let exited = tern(&["wait", &block, "--until", "exit", "--timeout", "1"]).is_ok();
-        let gone = exited || !listed(&tern, &block);
-        if gone {
-            // Its program wrote the answer before exiting, or the block was closed by hand.
-            std::thread::sleep(Duration::from_millis(100));
-            break fs::read_to_string(&answer).ok();
-        }
-    };
-    let _ = fs::remove_file(&answer);
-    if said.is_none() {
-        let _ = tern(&["close", &block]);
+    });
+    let _ = write_all(&mut tty, &apc("x", &json!({ "id": sf, "keep": false })));
+    for file in [&ask, &answer, &view] {
+        let _ = fs::remove_file(file);
     }
-    let _ = tern(&["focus", &own]);
-    match said.as_deref().map(str::trim) {
-        Some("allow") => Some(Answer::Allow),
-        Some("unsupported") => None,
+    match said? {
+        Some(said) if said.trim() == "allow" => Some(Answer::Allow),
+        // Denied, or not answered in time.
         _ => Some(Answer::Deny),
     }
 }
 
-/// Whether the window still has `block` with its program running; true when
-/// that cannot be told, so that only the timeout ends the wait then.
-fn listed(tern: &Tern, block: &str) -> bool {
-    match tern(&["ls", "--json"]).ok().as_deref().and_then(parse_ls) {
-        Some(panes) => panes.iter().any(|p| p.id.to_string() == block && !p.exited),
-        None => true,
-    }
+/// Writes `text` in one call, so that the agent's output never lands inside it.
+fn write_all(tty: &mut fs::File, text: &str) -> bool {
+    std::io::Write::write_all(tty, text.as_bytes()).and_then(|()| std::io::Write::flush(tty)).is_ok()
 }
 
-/// A file of the host's own, never one a sandbox mounts.
-fn answer_file() -> PathBuf {
+/// A request's number, its file, its answer's and its view's, in a folder of
+/// the host's own that no sandbox mounts; numbered, so that no name depends on case.
+fn request_files() -> Option<(u64, PathBuf, PathBuf, PathBuf)> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let n = NEXT.fetch_add(1, Ordering::Relaxed);
-    std::env::temp_dir().join(format!("sand-dialog-{}-{n}.answer", std::process::id()))
-}
-
-/// `sand tern-dialog`: draws `question` with Allow and Deny in this Tern
-/// pane and writes `allow`, `deny` or `unsupported` to `answer`. Escape,
-/// Ctrl+C and closing the block deny.
-pub fn dialog(question: &str, answer: &Path) -> anyhow::Result<i32> {
-    use tern_sdk::ui::{self, Actions, Bound, Extent, View, html};
-    use tern_sdk::{AskOptions, Font};
-
-    let mut paragraphs = question.split("\n\n");
-    let head = paragraphs.next().unwrap_or_default().to_string();
-    let body: Vec<&str> = paragraphs.collect();
-    let icon = if head.contains("mount") {
-        "folder-plus"
-    } else if head.contains("pane") {
-        "terminal"
-    } else {
-        "globe"
-    };
-    let mut card = ui::card()
-        .key("card")
-        .role("agent.request")
-        .tone("warning")
-        .icon(icon)
-        .head(head)
-        .max(Bound::w(Extent::Ch(72.0)));
-    for (i, paragraph) in body.iter().enumerate() {
-        card = card.child(ui::text(paragraph.to_string()).key(format!("p{i}")));
-    }
-    let card = card.child(
-        ui::row()
-            .key("answers")
-            .gap("sm")
-            .child(ui::button("Allow").key("allow").variant("primary").actions(Actions::new().click("submit")))
-            .child(ui::button("Deny").key("deny").actions(Actions::new().click("submit"))),
-    );
-    let view: View<()> = View::new().main([html::form().key("sand").child(card)]);
-    let said = match tern_sdk::ask(view, AskOptions::new().font(Font::Sans))? {
-        tern_sdk::Answer::Submitted(s) if s.id == "allow" || s.id.ends_with(".allow") => "allow",
-        tern_sdk::Answer::Unsupported => "unsupported",
-        _ => "deny",
-    };
-    // Through a temporary file, so the host never reads half an answer.
-    let tmp = answer.with_extension("tmp");
-    fs::write(&tmp, format!("{said}\n"))?;
-    fs::rename(&tmp, answer)?;
-    Ok(0)
+    let dir = std::env::temp_dir().join(format!("sand-{}", std::process::id()));
+    fs::create_dir_all(&dir).ok()?;
+    let file = |suffix: &str| dir.join(format!("{n}.{suffix}"));
+    Some((n, file(ASK_SUFFIX), file(ANSWER_SUFFIX), file(VIEW_SUFFIX)))
 }
 
 #[cfg(test)]
@@ -338,6 +471,42 @@ mod tests {
         assert!(text.contains("- 43: ") && text.contains("focused, runs tail -F eko.log, in /w/logs]"), "{text}");
         assert!(text.contains("- 7: ") && text.contains("[exited]"), "{text}");
         assert_eq!(listing(&[], None), "Tern shows no panes in this window.");
+    }
+
+    #[test]
+    fn the_plugin_is_used_only_when_ready_at_this_version() {
+        assert!(!plugin_version().is_empty());
+        let listed = |status: &str, version: &str| {
+            serde_json::json!({"plugins": [{"id": "sand", "status": status, "version": version}]}).to_string()
+        };
+        assert!(plugin_ready(&listed("ready", plugin_version())));
+        assert!(!plugin_ready(&listed("ready", "0.0.0")), "an older one is updated");
+        assert!(!plugin_ready(&listed("failed: boom", plugin_version())));
+        assert!(!plugin_ready(r#"{"plugins":[]}"#));
+        assert!(!plugin_ready("not json"));
+    }
+
+    #[test]
+    fn questions_become_cards() {
+        let card = Card::of(
+            "Sandbox 'claude-proj' asks for network access to pypi.org.\n\n\
+             The agent says: \u{201c}pip install\u{201d}\n\nAllow it for this sandbox?",
+        );
+        assert_eq!((card.icon, card.head, card.meta.as_str()), ("globe", "Network access", "claude-proj"));
+        assert_eq!(card.body.len(), 3);
+        let node = card.node(&|said| format!("sand-answer://{said}/t/00"));
+        assert_eq!(node["k"], "card");
+        assert_eq!(node["p"]["collapsible"], true);
+        let buttons = &node["c"][0]["c"];
+        assert_eq!(buttons[2]["p"]["href"], "sand-answer://allow/t/00");
+        assert_eq!(buttons[0]["p"]["href"], "sand-answer://hide/t/00");
+        assert_eq!(node["c"][2]["p"]["spans"][0]["t"], "The agent says ");
+        assert_eq!(card.pill(&|said| said.to_string())["p"]["href"], "show");
+
+        let mount = Card::of("Sandbox 'x' asks to mount a directory of this computer:\n\n/tmp\n\n$ ls\n\nMount it?");
+        assert_eq!(mount.head, "Mount a directory");
+        assert_eq!(mount.node(&|s| s.to_string())["c"][3]["k"], "code");
+        assert_eq!(Card::of("Sandbox 'x' asks to read a Tern pane:\n\nx").head, "Read a pane");
     }
 
     #[test]

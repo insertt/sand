@@ -65,6 +65,9 @@ impl Env {
             .env_remove("all_proxy")
             .env_remove("CODEX_HOME")
             .env_remove("SAND_CONFIRM")
+            // A Tern pane running the tests is not the session sand starts in.
+            .env_remove("TERN_PANE")
+            .env_remove("SAND_TERN_DIALOG")
             .env("TERM", "xterm-256color")
             .env_remove("TERM_PROGRAM")
             .env_remove("TERM_PROGRAM_VERSION")

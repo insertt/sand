@@ -105,6 +105,20 @@ const bridgeDir = async ($: EngineInterface) => (await $.env.get('SAND_POLICY_DI
 const requestsDir = async ($: EngineInterface) =>
   (await $.env.get('SAND_REQUESTS_DIR')) ?? `${await home($)}/.sand-requests`
 
+/** sand asks in its Tern dialog: requests are filed at once, with no row to choose in first. */
+const asksOnHost = async ($: EngineInterface) => (await $.env.get('SAND_ASK_ON_HOST')) === '1'
+
+/** Files a request for `block` and marks it sent; false when it could not be filed. */
+const file = async ($: EngineInterface, block: Block, request: Record<string, unknown>) => {
+  try {
+    await $.fs.write(`${await requestsDir($)}/${block.id}.json`, JSON.stringify(request))
+    return true
+  } catch (err) {
+    $.ui.toast(`Could not ask sand: ${String(err)}`)
+    return false
+  }
+}
+
 const readJson = async <T,>($: EngineInterface, path: string): Promise<T | undefined> => {
   const text = await $.fs.read(path).catch(() => undefined)
   if (text === undefined) return undefined
@@ -130,14 +144,23 @@ const report = async ($: EngineInterface, hosts: string[], ruled: string[]) => {
   const known = new Set((await read($, blocks)).map(b => b.host))
   const added = [...new Set([...hosts, ...ruled])].filter(host => !known.has(host))
   if (added.length === 0) return added
-  await update($, blocks, list => [
-    ...list,
-    ...added.map((host): Block => {
-      const isRuled = ruled.includes(host)
-      return { id: crypto.randomUUID(), host, choices: isRuled ? RULED : SCOPED, status: 'open', isRuled }
-    }),
-  ])
-  $.ui.toast(`Sandbox blocked ${added.join(', ')}: allow or dismiss it above the prompt`, { timeoutMs: 8000 })
+  const onHost = await asksOnHost($)
+  const fresh = added.map((host): Block => {
+    const isRuled = ruled.includes(host)
+    return { id: crypto.randomUUID(), host, choices: isRuled ? RULED : SCOPED, status: 'open', isRuled }
+  })
+  if (onHost) {
+    for (const block of fresh) {
+      if (await file($, block, { host: block.host, approval: null, option: null })) block.status = 'sent'
+    }
+  }
+  await update($, blocks, list => [...list, ...fresh])
+  $.ui.toast(
+    onHost
+      ? `Sandbox blocked ${added.join(', ')}: answer in sand's dialog`
+      : `Sandbox blocked ${added.join(', ')}: allow or dismiss it above the prompt`,
+    { timeoutMs: 8000 },
+  )
   await notify($, added)
   return added
 }
@@ -150,12 +173,7 @@ const choose = async ($: EngineInterface, block: Block, choice: Choice) => {
   const request = block.mount
     ? { kind: 'mount', path: block.host, mode: choice.id, reason: block.mount.reason ?? null }
     : { host: block.host, approval: block.approval ?? null, option: block.approval ? choice.id : null }
-  try {
-    await $.fs.write(`${await requestsDir($)}/${block.id}.json`, JSON.stringify(request))
-  } catch (err) {
-    $.ui.toast(`Could not ask sand to change the policy: ${String(err)}`)
-    return
-  }
+  if (!(await file($, block, request))) return
   await update($, blocks, list => list.map(b => (b.id === block.id ? { ...b, status: 'sent' } : b)))
 }
 
@@ -262,8 +280,13 @@ export const register: Register = on => {
     const known = (await read($, blocks)).some(b => b.mount && b.host === path && b.status === 'open')
     if (!known) {
       const block: Block = { id: crypto.randomUUID(), host: path, choices: mountChoices(mode), status: 'open', mount: { reason } }
+      const onHost = await asksOnHost($)
+      if (onHost && (await file($, block, { kind: 'mount', path, mode, reason: reason ?? null }))) block.status = 'sent'
       await update($, blocks, list => [...list, block])
-      $.ui.toast(`The agent asks to mount ${path}: answer it above the prompt`, { timeoutMs: 8000 })
+      $.ui.toast(
+        onHost ? `The agent asks to mount ${path}: answer in sand's dialog` : `The agent asks to mount ${path}: answer it above the prompt`,
+        { timeoutMs: 8000 },
+      )
       const sandbox = (await $.env.get('SANDBOX_NAME')) ?? 'The sandbox'
       await $.ui.notify(`${sandbox} asks to mount ${path}. Answer in Claude Code.`).catch(() => undefined)
     }
@@ -314,7 +337,7 @@ export const register: Register = on => {
             <Text color={block.mount ? 'yellow' : 'red'}>{block.mount ? '📁' : '⛔'}</Text>
             <Text bold>{block.host}</Text>
             {block.status === 'sent' ? (
-              <Text dimColor>waiting for you to confirm on the host…</Text>
+              <Text dimColor>waiting for your answer in sand's dialog…</Text>
             ) : (
               <Text dimColor>
                 {block.mount

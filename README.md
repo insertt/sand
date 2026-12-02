@@ -399,8 +399,8 @@ and sets `TERM_PROGRAM` from `TERM` for Ghostty and kitty reached over SSH.
 
 Choosing an option in Claude Code only files a request. `sand` answers it on
 the host while the session runs: allowing anything first needs your
-confirmation in a native dialog (in a [Tern](#tern) pane, a card floating over
-sand's pane; elsewhere `osascript` on macOS, `zenity` or `kdialog` on Linux, a
+confirmation in a native dialog (in a [Tern](#tern) pane, a card at the top
+of sand's pane; elsewhere `osascript` on macOS, `zenity` or `kdialog` on Linux, a
 message box on Windows), which the agent cannot answer, and only
 then does `sand` run `sbx policy approval respond` or
 `sbx policy allow network --sandbox <name>`. Refusing an approval needs no
@@ -626,10 +626,24 @@ rather than Tern's, which would run on the host.
 
 When sand runs in a Tern pane but does not draw the session itself (the
 terminal UI, or ACP), its questions (a host to allow, a directory to mount, a
-pane to read) come up in Tern too: a small block floats over sand's pane with
-the question and Allow and Deny buttons, drawn by `sand tern-dialog`, and Esc
-or closing it denies. Its answer comes back through a file only the host can
-reach. When Tern cannot show it, the system dialog asks instead;
+pane to read) come up in Tern too: a card at the top of sand's own pane, over
+the agent's UI, which stays in sight and usable around it. The card says what
+is asked and by which sandbox, with any command as code and the agent's
+reason; a long one folds to three lines with a button for the rest. Deny and
+Allow answer it; minimize shrinks it to a pulsing icon at the pane's top
+right, which brings it back. While the pointer is on the pane but not on the
+card, the card fades, so more of the agent shows. A session sand draws
+natively asks in a card in its own transcript instead.
+
+The card is a surface sand writes into its pane; sand never reads the pane's
+input, which stays the agent's. Its buttons are links carrying a secret
+token for that one question, which a small Tern plugin, `sand`, answers:
+sand installs it into Tern's plugins folder (and updates it) the first time
+it asks, and the plugin writes the answer beside sand's request, in a folder
+of the host's own. In Claude Code's own UI the mod sends a blocked host or a
+mount the agent asks for straight to the card, rather than offering it in a
+row above the prompt first; sbx approvals with options of their own keep
+their row. When the card cannot be drawn, the system dialog asks instead;
 `SAND_TERN_DIALOG=0` always uses the system dialog.
 
 ### Reading Tern panes
@@ -722,7 +736,7 @@ Environment variables:
 | `SAND_REGISTRY` | Base URL of the registry asked about nightly images (a mirror). |
 | `SAND_TERN_NATIVE` | `0` or `1`: draw sessions natively in Tern or not, over `tern_native`; `--native` and `--no-native` win. `TERN_TSP=0` turns it off too. |
 | `SAND_CONFIRM` | A command that replaces the native dialog that confirms a mount, an allowed host or a pane to read: it is run with the question as its last argument, and exit status 0 approves. |
-| `SAND_TERN_DIALOG` | `0`: in a Tern pane, ask in the system dialog rather than in a block floating over sand's pane. |
+| `SAND_TERN_DIALOG` | `0`: in a Tern pane, ask in the system dialog rather than in sand's card (and leave Tern's plugins alone). |
 | `SAND_TERN` | The `tern` command sand runs on the host for the agent's pane requests and its dialogs (default `tern`). |
 | `SAND_VERSION`, `SAND_INSTALL_DIR` | Read by the install scripts only. |
 
@@ -746,5 +760,8 @@ The Claude Code mod that `sand` ships into sandboxes lives in
 `request_mount`, `tern_ls` and `tern_capture` in `assets/mcp/sand.mjs`; both
 are compiled into the binary. The mod's Tern tools run that server's
 `call` mode (`node sand.mjs call <tool> <arguments>`), since a hook may not
-wait minutes for the answer. Run the mod's tests with
+wait minutes for the answer. The Tern plugin that answers sand's cards is in
+`assets/tern-plugin`; `tern plugin link assets/tern-plugin` runs it from the
+checkout while developing (bump its `version` with every change, as sand
+installs its own copy over any other version). Run the mod's tests with
 `claude plugin test assets/claude-mod/sand`.

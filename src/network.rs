@@ -91,14 +91,18 @@ pub fn working_directories(mounts: &MountSet) -> Option<Value> {
 
 /// Settings that load the mod and tell it where the bridge directory is.
 /// Claude Code reads `CLAUDE_CODE_PLUGIN_DIRS` from the user settings' `env`.
+/// `SAND_ASK_ON_HOST` tells the mod that sand asks in its Tern dialog, so
+/// that it files requests at once instead of offering them in a row first.
 pub fn settings(sandbox_home: &str) -> Value {
-    json!({
-        "env": {
-            "CLAUDE_CODE_PLUGIN_DIRS": format!("{sandbox_home}/{MOD_DIR}"),
-            "SAND_POLICY_DIR": format!("{sandbox_home}/{POLICY_DIR_NAME}"),
-            "SAND_REQUESTS_DIR": format!("{sandbox_home}/{REQUESTS_DIR_NAME}"),
-        },
-    })
+    let mut env = json!({
+        "CLAUDE_CODE_PLUGIN_DIRS": format!("{sandbox_home}/{MOD_DIR}"),
+        "SAND_POLICY_DIR": format!("{sandbox_home}/{POLICY_DIR_NAME}"),
+        "SAND_REQUESTS_DIR": format!("{sandbox_home}/{REQUESTS_DIR_NAME}"),
+    });
+    if panes::asks_in_tern() {
+        env["SAND_ASK_ON_HOST"] = json!("1");
+    }
+    json!({ "env": env })
 }
 
 const POLL: Duration = Duration::from_millis(500);
@@ -321,7 +325,7 @@ fn write_json(path: &Path, value: &impl Serialize) -> std::io::Result<()> {
 
 /// Asks the person on the host. `SAND_CONFIRM` replaces the native dialog: a
 /// command run with the question as its last argument, exit status 0 allowing.
-/// In a Tern pane the question floats over sand's pane in Tern itself
+/// In a Tern pane the question opens in a split under sand's pane, in Tern itself
 /// (`SAND_TERN_DIALOG=0` turns that off); elsewhere, or when Tern cannot show
 /// it, the system's dialog asks.
 pub fn confirm(question: &str) -> Answer {

@@ -11,8 +11,14 @@ const REQUESTS = '/home/agent/.sand-requests'
 const BLOCKED = 'Blocked by network policy: domain example.com:443\n  detail: no matching allow rule'
 
 /** The bridge directory as files in memory; what the mod writes lands there too. */
-const bridge = (on: On, files: Record<string, string>, toasts: string[] = [], notes: string[] = []) => {
-  mock.env(on, { HOME: '/home/agent', SANDBOX_NAME: 'claude-proj' })
+const bridge = (
+  on: On,
+  files: Record<string, string>,
+  toasts: string[] = [],
+  notes: string[] = [],
+  env: Record<string, string> = {},
+) => {
+  mock.env(on, { HOME: '/home/agent', SANDBOX_NAME: 'claude-proj', ...env })
   on('ui.notify', (_, e) => {
     notes.push(e.text)
     return { value: { isSent: true, channel: 'iterm2' } }
@@ -53,7 +59,7 @@ test('a blocked host gets a row, the model is told to wait, and Allow asks sand'
   const [path, request] = Object.entries(files).find(([p]) => p.startsWith(`${REQUESTS}/`)) ?? []
   expect(path).toMatch(new RegExp(`^${REQUESTS}/[0-9a-f-]+\\.json$`))
   expect(JSON.parse(request as string)).toEqual({ host: 'example.com:443', approval: null, option: null })
-  expect(await ui.find({ type: 'Text', text: /confirm on the host/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /answer in sand's dialog/ })).toBeDefined()
   await ui.unmount()
 })
 
@@ -180,4 +186,26 @@ test("Tern panes are read through sand's MCP server, which waits for the answer"
   const bad = await $.tool.call({ tool: 'mcp__sand__tern_capture', block: 'eko-logs/tail' })
   expect(bad.deny).toBe('Give the pane id from tern_ls as `block`.')
   expect(runs).toHaveLength(3)
+})
+
+test("when sand asks in its Tern dialog, blocked hosts and mounts go to it at once", async ($, on) => {
+  const toasts: string[] = []
+  const files = bridge(on, {}, toasts, [], { SAND_ASK_ON_HOST: '1' })
+  on('tool.call', () => ({ result: {}, text: BLOCKED }))
+  await $.tool.call({ tool: 'Bash', command: 'curl https://example.com' })
+  await $.tool.call({ tool: 'mcp__sand__request_mount', path: '~/notes:ro', reason: 'the docs' })
+
+  const filed = Object.entries(files)
+    .filter(([p]) => p.startsWith(`${REQUESTS}/`))
+    .map(([, text]) => JSON.parse(text))
+  expect(filed).toEqual([
+    { host: 'example.com:443', approval: null, option: null },
+    { kind: 'mount', path: '~/notes', mode: 'ro', reason: 'the docs' },
+  ])
+  expect(toasts.filter(t => t.includes("answer in sand's dialog"))).toHaveLength(2)
+
+  const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  expect(await ui.findAll({ type: 'Button' })).toHaveLength(0)
+  expect(await ui.findAll({ type: 'Text', text: /answer in sand's dialog/ })).toHaveLength(2)
+  await ui.unmount()
 })
