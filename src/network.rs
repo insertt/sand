@@ -1601,7 +1601,9 @@ mod tests {
             let (requests, results) = (requests.clone(), results.clone());
             thread::spawn(move || {
                 let mut answered = 0;
-                for _ in 0..200 {
+                // A deadline, not a count: starting node can take seconds on a slow runner.
+                let deadline = Instant::now() + Duration::from_secs(60);
+                while Instant::now() < deadline {
                     for entry in fs::read_dir(&requests).unwrap().flatten() {
                         let Ok(text) = fs::read_to_string(entry.path()) else { continue };
                         let Ok(request) = serde_json::from_str::<Request>(&text) else { continue };
