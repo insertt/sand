@@ -1,18 +1,20 @@
 //! Draws the session in the shape of Tern's chat skin (the roles omp's
 //! transcript and composer carry, which Tern styles itself), after
-//! tern-agents-ui: setup as a rail of steps that folds once the agent starts,
-//! your messages as cards, each agent turn grouped with its thoughts, inline
-//! tool cards and a usage footer, and in the dock the plan, a working line and
-//! a floating composer with a context bar and the status line's facts:
-//! sandbox, branch, API, MCP servers, mode, model and cost. A function of the
-//! state alone: the SDK sends only what changed.
+//! omp's own TUI: setup as a rail of steps that folds once the agent starts,
+//! then the transcript as omp lays it out (your messages as cards, each reply
+//! a column of its text and thoughts, tools as blocks between replies, reads
+//! in a row on one line, commands as runs with their foot, the turn's usage
+//! closing its last reply), and in the dock the plan, a working line that
+//! stops the turn, what waits its turn, and a floating composer with the tool
+//! waiting for permission over its editor, a context bar and the status
+//! line's facts: sandbox, branch, API, MCP servers, mode, model and cost. A
+//! function of the state alone: the SDK sends only what changed.
 
 use std::time::Duration;
 
 use serde_json::{Value, json};
 use tern_sdk::ui::{
-    self, Ask, AskAlways, Bound, ChecklistItem, Extent, Node, Phase, Span, Thresholds, ToolButton, ToolPreview,
-    TraceLine, View,
+    self, Bound, ChecklistItem, Extent, Node, Phase, Span, Thresholds, ToolButton, ToolPreview, TraceLine, View,
 };
 
 use super::commands::{self, SlashCommand};
@@ -20,7 +22,7 @@ use super::composer::Composer;
 use super::files;
 use super::model::{
     Approval, Blocked, Entry, Image, Permission, Question, SessionPicker, Setting, Setup, StepStatus, TargetKind,
-    ToolCall, ToolContent, ToolStatus, Transcript, Turn, TurnUsage,
+    Thought, ToolCall, ToolContent, ToolStatus, Transcript, Turn, TurnUsage,
 };
 use crate::mcp::{McpState, McpStatus};
 use crate::runtime::ApiState;
@@ -147,6 +149,16 @@ pub const STYLE: &str = r#"
 	background: var(--l2);
 	font: 12.5px/1.4 var(--sans);
 }
+/* A tool waiting for permission, over the editor as omp asks: set apart from it by a hairline. */
+[data-role='sand.approval'] {
+	padding: 2px 0 10px;
+	gap: 8px !important;
+	border-bottom: 1px solid color-mix(in srgb, var(--t1) 10%, transparent);
+	font: 13px/1.4 var(--sans);
+}
+[data-role='omp.approval.details'] { font: 12px/1.3 var(--mono); }
+[data-role='sand.approval'] [data-role='omp.actions'] { gap: 8px; }
+[data-role='omp.queue.item'] { min-width: 0; }
 /* Room under the last turn, so that its footer clears the floating composer. */
 .sf-spacer[data-role='sand.tail'] { height: calc(2 * var(--sf-lh, 18px)) !important; }
 /* The composer sits at the pane's bottom: its menus open upward, over the chip. */
@@ -180,6 +192,9 @@ pub const STYLE: &str = r#"
 /// The composer's id: region `dock`, then `composer`, then `input`.
 pub const EDITOR: &str = "dock.composer.input";
 
+/// The composer's id, which the nodes in it are named under.
+const COMPOSER: &str = "dock.composer";
+
 /// Lines of context around a change in a diff.
 const CONTEXT: usize = 3;
 
@@ -195,6 +210,10 @@ pub enum Msg {
     Focus,
     /// An approval button of the tool waiting for permission.
     Answer(Approval),
+    /// An option of the waiting permission, by index, from the approval's list.
+    AnswerOption(usize),
+    /// The person folded (`true`) or opened a tool or thought, by node key.
+    Toggle(String, bool),
     /// An option of setup's question.
     Choose(usize),
     /// A choice picked in the model or effort chip.
@@ -341,8 +360,8 @@ fn floating(t: &Transcript, composer: &Composer, info: &Info) -> Vec<Node<Msg>> 
     let selected = composer.pick.min(completions.len() - 1);
     let items = completions.iter().enumerate().map(|(i, completion)| match completion {
         Completion::Command(command) => {
-            let mut item =
-                ui::item(format!("/{}", command.name)).key(format!("c{i}")).detail(command.description.clone());
+            let label = marked(&format!("/{}", command.name), composer.draft.trim_start());
+            let mut item = ui::item(label).key(format!("c{i}")).detail(command.description.clone());
             if let Some(hint) = &command.hint {
                 item = item.value(hint.clone());
             }
@@ -352,7 +371,9 @@ fn floating(t: &Transcript, composer: &Composer, info: &Info) -> Vec<Node<Msg>> 
             item
         }
         Completion::File(path, _) => {
-            ui::item(path.clone()).key(format!("c{i}")).icon(if path.ends_with('/') { "folder" } else { "file" })
+            let query = composer.mention().map(|(_, query)| query).unwrap_or_default();
+            let icon = if path.ends_with('/') { "folder" } else { "file" };
+            ui::item(marked(path, &query)).key(format!("c{i}")).icon(icon)
         }
     });
     let list = ui::list()
@@ -371,6 +392,18 @@ fn floating(t: &Transcript, composer: &Composer, info: &Info) -> Vec<Node<Msg>> 
             .child(list)
             .into(),
     ]
+}
+
+/// A completion's label with what was typed of it marked, as omp's popup draws it.
+fn marked(label: &str, typed: &str) -> Vec<Span> {
+    match label.get(..typed.len()).filter(|head| !typed.is_empty() && head.eq_ignore_ascii_case(typed)) {
+        Some(head) => {
+            let mut parts = vec![Span::new(head).style("mark")];
+            parts.extend((label.len() > head.len()).then(|| Span::new(&label[head.len()..])));
+            parts
+        }
+        None => vec![Span::new(label)],
+    }
 }
 
 /// The sessions `/sessions` and `/resume` offer, newest first as the agent lists them.
@@ -456,6 +489,27 @@ fn cost(usd: f64) -> String {
     if usd < 0.005 { "<$0.01".to_string() } else { format!("${usd:.2}") }
 }
 
+/// One block of the transcript as omp lays it out: an assistant reply (its
+/// text, thoughts, errors and the turn's usage), or a node of its own (a
+/// tool, a group of reads, a message, a notice).
+enum Block {
+    Reply(String, Vec<Node<Msg>>),
+    Node(Node<Msg>),
+}
+
+/// Whether `entry` is a read that can join a group of reads: not one waiting for permission.
+fn groupable_read<'a>(entry: &'a Entry, t: &Transcript) -> Option<&'a ToolCall> {
+    match entry {
+        Entry::Tool(tool) if tool.kind == "read" && t.permission.as_ref().is_none_or(|p| p.tool != tool.id) => {
+            Some(tool)
+        }
+        _ => None,
+    }
+}
+
+/// The transcript as omp sends it to Tern: a flat run of blocks, where each
+/// reply is a column of its own and tools sit between replies rather than in
+/// them, so that Tern spaces and settles each block as its own.
 fn transcript(t: &Transcript, info: &Info) -> Vec<Node<Msg>> {
     let mut nodes = Vec::new();
     if !t.setup.steps.is_empty() {
@@ -464,62 +518,123 @@ fn transcript(t: &Transcript, info: &Info) -> Vec<Node<Msg>> {
     if t.entries.is_empty() && !matches!(t.turn, Turn::Setup) {
         nodes.push(welcome(t, info));
     }
-    // Everything the agent does until the next message is one turn.
-    let mut turn: Vec<Node<Msg>> = Vec::new();
-    let mut turn_key = String::new();
-    let flush = |nodes: &mut Vec<Node<Msg>>, turn: &mut Vec<Node<Msg>>, key: &mut String| {
-        if !turn.is_empty() {
-            nodes.push(ui::col().key(key.clone()).role("omp.assistant").children(std::mem::take(turn)).into());
-        }
-        key.clear();
-    };
+    let mut blocks: Vec<Block> = Vec::new();
+    // A reply is being written: until a tool, a message or a notice comes between.
+    let mut open = false;
     let last = t.entries.len().saturating_sub(1);
-    for (i, entry) in t.entries.iter().enumerate() {
+    let mut i = 0;
+    while i < t.entries.len() {
+        let entry = &t.entries[i];
         let key = format!("e{i}");
-        if let Entry::User(text, images) = entry {
-            flush(&mut nodes, &mut turn, &mut turn_key);
-            nodes.push(user(key, text, images));
-            continue;
-        }
-        if let Entry::Resumed(title) = entry {
-            flush(&mut nodes, &mut turn, &mut turn_key);
-            let label = if title.is_empty() { "Resumed".to_string() } else { format!("Resumed · {title}") };
-            nodes.push(ui::rule().key(key).role("agent.resumed").label(label).into());
-            continue;
-        }
-        if turn_key.is_empty() {
-            turn_key = format!("turn{i}");
-        }
         let streaming = i == last && t.turn == Turn::Working;
-        turn.push(match entry {
-            Entry::User(..) | Entry::Resumed(_) => unreachable!("handled above"),
-            Entry::Agent(text) => ui::md(text.clone()).key(key).prop("stream", streaming).into(),
-            Entry::Thought(thought) => {
-                let head = match thought.took {
-                    None => vec![Span::new("Thinking…").style("muted").fx("shimmer")],
-                    Some(took) => spans(&[(&format!("Thought for {}", duration(took)), "muted")]),
-                };
-                let role = if thought.took.is_none() { "omp.thinking.live" } else { "omp.thinking" };
-                ui::section()
-                    .key(key)
-                    .role(role)
-                    .head(head)
-                    .collapsible(true)
-                    .collapsed(true)
-                    .child(ui::md(thought.text.clone()).key("t"))
-                    .into()
+        match entry {
+            Entry::User(text, images) => {
+                open = false;
+                blocks.push(Block::Node(user(key, text, images)));
             }
-            Entry::Tool(tool) => tool_node(key, tool, t.permission.as_ref().filter(|p| p.tool == tool.id)),
-            Entry::Notice(text) => ui::text(spans(&[(text, "warning")])).key(key).role("omp.notice").into(),
-            Entry::Error { text, detail } => error(key, text, detail.as_deref()),
-            Entry::TurnEnd(usage) => usage_footer(key, usage),
-        });
+            Entry::Resumed(title) => {
+                open = false;
+                let label = if title.is_empty() { "Resumed".to_string() } else { format!("Resumed · {title}") };
+                blocks.push(Block::Node(ui::rule().key(key).role("agent.resumed").label(label).into()));
+            }
+            Entry::Tool(tool) => {
+                open = false;
+                // Reads in a row share one line, as omp groups them.
+                let reads: Vec<&ToolCall> = t.entries[i..].iter().map_while(|e| groupable_read(e, t)).collect();
+                if reads.len() > 1 {
+                    blocks.push(Block::Node(read_group(key, &reads)));
+                    i += reads.len();
+                    continue;
+                }
+                let permission = t.permission.as_ref().filter(|p| p.tool == tool.id);
+                blocks.push(Block::Node(tool_node(key, tool, permission, t)));
+            }
+            Entry::Notice(text) => {
+                open = false;
+                blocks.push(Block::Node(notice(key, text)));
+            }
+            Entry::TurnEnd(usage) => {
+                // The turn's usage closes its last reply, or stands alone after a tool.
+                let footer = usage_footer(key, usage);
+                match blocks.last_mut() {
+                    Some(Block::Reply(_, children)) if open => children.push(footer),
+                    _ => blocks.push(Block::Reply(format!("r{i}"), vec![footer])),
+                }
+                open = false;
+            }
+            Entry::Agent(_) | Entry::Thought(_) | Entry::Error { .. } => {
+                let child = match entry {
+                    Entry::Agent(text) => ui::md(text.clone()).key(key).prop("stream", streaming).into(),
+                    Entry::Thought(thought) => thought_node(key, thought, streaming, t),
+                    Entry::Error { text, detail } => error(key, text, detail.as_deref()),
+                    _ => unreachable!("matched above"),
+                };
+                match blocks.last_mut() {
+                    Some(Block::Reply(_, children)) if open => children.push(child),
+                    _ => blocks.push(Block::Reply(format!("r{i}"), vec![child])),
+                }
+                open = true;
+            }
+        }
+        i += 1;
     }
-    flush(&mut nodes, &mut turn, &mut turn_key);
+    nodes.extend(blocks.into_iter().map(|block| match block {
+        Block::Reply(key, children) => ui::col().key(key).role("omp.assistant").children(children).into(),
+        Block::Node(node) => node,
+    }));
     // Room under the last turn, so that its end and its tooltips clear the floating composer.
     // (A spacer: Tern hides an empty row, whatever its size.)
     nodes.push(ui::node("spacer").key("tail").role("sand.tail").prop("size", "lg"));
     nodes
+}
+
+/// How long a thought took, as omp says it: whole seconds, at least one, under a minute.
+fn thought_label(took: Duration) -> String {
+    let ms = took.as_millis();
+    if ms < 60_000 {
+        format!("Thought for {}s", ((ms + 500) / 1000).max(1))
+    } else {
+        format!("Thought for {}", duration(took))
+    }
+}
+
+/// A thought as omp's: open, with a spinner and its clock, while it streams;
+/// folded to "Thought for 4s" once anything follows it.
+fn thought_node(key: String, thought: &Thought, streaming: bool, t: &Transcript) -> Node<Msg> {
+    let live = thought.took.is_none();
+    let collapsed = t.folds.get(&key).copied().unwrap_or(!live);
+    let section = ui::section()
+        .key(key.clone())
+        .role(if live { "omp.thinking.live" } else { "omp.thinking" })
+        .collapsible(true)
+        .collapsed(collapsed)
+        .on_toggle(move |collapsed| Msg::Toggle(key.clone(), collapsed));
+    let section = match thought.took {
+        None => section.head(
+            ui::row()
+                .key("head")
+                .gap("sm")
+                .align("center")
+                .child(ui::spinner().style("starburst").role("omp.thinking.spin").key("spin"))
+                .child(ui::text(spans(&[("Thinking…", "muted")])).key("label"))
+                .child(ui::elapsed().since(thought.started).format("short").key("time")),
+        ),
+        Some(took) => section.head(spans(&[(&thought_label(took), "muted")])).prop("took", millis(took)),
+    };
+    section.child(ui::md(thought.text.clone()).key("body").prop("stream", live && streaming)).into()
+}
+
+/// Something sand says in the transcript (a cancelled turn), as omp's notice: an icon and its text.
+fn notice(key: String, text: &str) -> Node<Msg> {
+    ui::row()
+        .key(key)
+        .role("omp.notice.warning")
+        .tone("warning")
+        .gap("sm")
+        .align("start")
+        .child(ui::icon("warning").key("icon"))
+        .child(ui::text(text.to_string()).key("text").prop("wrap", "word").grow(1.0))
+        .into()
 }
 
 /// Setup as a rail of steps while it runs; one folded summary line once the agent starts.
@@ -689,7 +804,7 @@ fn mcp_mark(state: McpState) -> (&'static str, &'static str) {
 
 /// A sent message, as omp's user card, with the images sent with it.
 fn user(key: String, text: &str, images: &[Image]) -> Node<Msg> {
-    let mut card = ui::card().key(key).role("omp.user");
+    let mut card = ui::card().key(key).role("omp.user").tone("user");
     if !images.is_empty() {
         card = card.child(attachments("images", images, false));
     }
@@ -723,29 +838,49 @@ fn attachments(key: &str, images: &[Image], removable: bool) -> Node<Msg> {
     ui::row().key(key).role("sand.attachments").gap("sm").wrap(true).children(tiles).into()
 }
 
+/// What went wrong, as omp's error card: the message strong, then what the
+/// agent said, clamped to a few lines until opened.
 fn error(key: String, text: &str, detail: Option<&str>) -> Node<Msg> {
-    let mut card = ui::card()
-        .key(key)
-        .role("omp.error")
-        .tone("error")
-        .child(ui::text(spans(&[(text, "error strong")])).key("head").prop("wrap", "word"));
+    let head = ui::row()
+        .key("head")
+        .gap("sm")
+        .align("center")
+        .child(ui::text(spans(&[(text, "error strong")])).key("t").prop("wrap", "word"));
+    let mut card = ui::card().key(key).role("omp.error").tone("error").child(head);
     if let Some(detail) = detail {
-        card = card.child(ui::code(detail.to_string()).lang("text").key("detail"));
+        card = card.child(
+            ui::text(spans(&[(detail, "mono")]))
+                .key("detail")
+                .role("omp.error.message")
+                .prop("wrap", "word")
+                .prop("lines", 8),
+        );
     }
     card.into()
 }
 
-/// The quiet line under a finished turn: time, tokens, cost, and why it stopped early.
+/// The quiet line under a finished turn, as omp words it (`12.0s · 3.4k tok ·
+/// $0.02 this turn`), the exact tokens on hover, and why it stopped early.
 fn usage_footer(key: String, usage: &TurnUsage) -> Node<Msg> {
     let mut parts = vec![duration(usage.took)];
-    parts.extend(usage.tokens.map(|n| format!("{} tokens", thousands(n))));
-    parts.extend(usage.cost.map(cost));
+    parts.extend(usage.tokens.map(|n| format!("{} tok", compact(n))));
+    parts.extend(usage.cost.filter(|usd| *usd > 0.0).map(cost));
+    let mut exact = vec![duration(usage.took)];
+    exact.extend(usage.tokens.map(|n| format!("{} tokens", thousands(n))));
+    exact.extend(usage.cost.filter(|usd| *usd > 0.0).map(cost));
     let mut text = vec![Span::new(format!("{} this turn", parts.join(" · "))).style("muted")];
     if let Some(stopped) = &usage.stopped {
         text.push(Span::new(" · ").style("muted"));
         text.push(Span::new(stopped.clone()).style("warning"));
     }
-    ui::row().key(key).role("omp.turn.usage").gap("xs").align("center").child(ui::text(text).key("t")).into()
+    ui::row()
+        .key(key)
+        .role("omp.turn.usage")
+        .gap("xs")
+        .align("center")
+        .title(format!("This turn: {}", exact.join(" · ")))
+        .child(ui::text(text).key("t"))
+        .into()
 }
 
 /// The `tool` icon names Tern knows, by ACP tool kind.
@@ -776,7 +911,8 @@ fn verb(kind: &str) -> &'static str {
     }
 }
 
-/// `+added −removed` over a tool's diffs.
+/// `+added −removed` over a tool's diffs, without a side that is zero, as omp
+/// writes it; `None` without diffs.
 fn diff_stat(content: &[ToolContent]) -> Option<String> {
     let (mut added, mut removed, mut any) = (0usize, 0usize, false);
     for item in content {
@@ -792,12 +928,40 @@ fn diff_stat(content: &[ToolContent]) -> Option<String> {
             }
         }
     }
-    any.then(|| format!("+{added} −{removed}"))
+    if !any {
+        return None;
+    }
+    let mut parts = Vec::new();
+    if added > 0 {
+        parts.push(format!("+{added}"));
+    }
+    if removed > 0 {
+        parts.push(format!("−{removed}"));
+    }
+    Some(if parts.is_empty() { "no changes".to_string() } else { parts.join(" ") })
 }
 
-fn tool_node(key: String, tool: &ToolCall, permission: Option<&Permission>) -> Node<Msg> {
+/// The status Tern draws a tool with.
+fn tool_status(status: ToolStatus) -> &'static str {
+    match status {
+        ToolStatus::Pending => "pending",
+        ToolStatus::Running => "running",
+        ToolStatus::Done => "done",
+        ToolStatus::Failed => "error",
+        ToolStatus::Cancelled => "cancelled",
+    }
+}
+
+/// Tools omp draws without a ring, as a line in the flow (a command, a read,
+/// a search); the rest (edits and anything else) are cards.
+fn inline_tool(kind: &str) -> bool {
+    matches!(kind, "execute" | "read" | "search" | "fetch" | "think")
+}
+
+fn tool_node(key: String, tool: &ToolCall, permission: Option<&Permission>, t: &Transcript) -> Node<Msg> {
     let name = tool_name(&tool.kind);
-    let mut node = ui::tool(name).key(key).role(format!("omp.tool.{name}"));
+    let execute = tool.kind == "execute";
+    let mut node = ui::tool(name).key(key.clone()).role(format!("omp.tool.{name}"));
     // ACP titles often repeat the target, so the head reads verb and target,
     // and the agent's title is the tooltip.
     node = match &tool.target {
@@ -808,43 +972,62 @@ fn tool_node(key: String, tool: &ToolCall, permission: Option<&Permission>) -> N
                 TargetKind::Pattern => "pattern",
                 TargetKind::Query => "query",
             };
+            if execute {
+                // What the head's Copy command copies.
+                node = node.prop("command", target.clone());
+            }
             node.title(verb(&tool.kind)).target(target.clone()).target_kind(kind).intent(tool.title.clone())
         }
         None if tool.title.is_empty() => node.title(verb(&tool.kind)),
         None => node.title(tool.title.clone()),
     };
     let failed = tool.status == ToolStatus::Failed;
-    let status = match tool.status {
-        _ if permission.is_some() => "ask",
-        ToolStatus::Pending => "pending",
-        ToolStatus::Running => "running",
-        ToolStatus::Done => "done",
-        ToolStatus::Failed => "error",
-        ToolStatus::Cancelled => "cancelled",
-    };
-    // Framed as Tern's own tool steps: a ring, a status bar and a tint while
-    // it runs, waits or fails.
-    node = node.status(status).frame("card");
+    let live = !tool.status.settled();
+    // Waiting for permission, it rings as asking; the approval itself is above the composer.
+    let status = if permission.is_some() { "ask" } else { tool_status(tool.status) };
+    node = node.status(status).frame(if inline_tool(&tool.kind) { "inline" } else { "card" });
+    // Tern counts on from the first `age` it gets (an unchanged one sends
+    // nothing); a call that has not started yet has no clock.
     node = match tool.finished {
-        // Tern counts on from the first `age` it gets; an unchanged one sends nothing.
-        None => node.age(0i64),
+        None if tool.status == ToolStatus::Running => node.age(0i64),
+        None => node,
         Some(end) => node.took(millis(end.saturating_duration_since(tool.started))),
     };
+    if tool.status == ToolStatus::Cancelled {
+        node = node.note("cancelled");
+    }
     let stat = diff_stat(&tool.content);
     if let Some(stat) = &stat {
         node = node.meta(vec![stat.clone().into()]);
     }
-    if !tool.content.is_empty() {
-        let (collapsed, preview) = match stat {
-            // Edits stay open, clamped; other output folds once done.
-            Some(_) => (false, ToolPreview::Lines(14)),
-            None => (tool.status.settled() && !failed, ToolPreview::Tail(4)),
+    let has_body = !tool.content.is_empty() || (execute && tool.status != ToolStatus::Pending);
+    if has_body {
+        // As omp: everything starts folded to its preview but an edit, which
+        // stays open while it is written; a failure stays open; what the person
+        // folded or opened stays so.
+        let default = if failed {
+            false
+        } else if stat.is_some() {
+            !live
+        } else {
+            true
         };
-        node = node.collapsible(true).collapsed(collapsed).preview(preview).tools(vec![ToolButton {
-            id: "copy".into(),
-            label: Some("Copy".into()),
-            keys: Vec::new(),
-        }]);
+        let collapsed = t.folds.get(&key).copied().unwrap_or(default);
+        node = node.collapsible(true).collapsed(collapsed).on_toggle({
+            let key = key.clone();
+            move |collapsed| Msg::Toggle(key.clone(), collapsed)
+        });
+        node = match tool.kind.as_str() {
+            // The command and its output clamp themselves.
+            "execute" => node.prop("preview", "children"),
+            // A read's contents are the agent's business: the head says what it read.
+            "read" => node.prop("preview", "none"),
+            "search" => node.preview(ToolPreview::Lines(12)),
+            _ => node.preview(ToolPreview::Lines(10)),
+        };
+        if stat.is_none() && !execute {
+            node = node.tools(vec![ToolButton { id: "copy".into(), label: Some("Copy".into()), keys: Vec::new() }]);
+        }
     }
     if let Some(approval) = tool.approval {
         node = node.approved(match approval {
@@ -853,26 +1036,14 @@ fn tool_node(key: String, tool: &ToolCall, permission: Option<&Permission>) -> N
             Approval::Denied => "denied",
         });
     }
-    if let Some(permission) = permission {
-        let label = |kinds: &[&str]| permission.option(kinds).map(|o| o.name.clone()).filter(|n| !n.is_empty());
-        let always = match label(&["allow_always"]) {
-            Some(name) => AskAlways::Label(name),
-            None => AskAlways::Hidden,
-        };
-        let ask =
-            Ask { allow: label(&["allow_once"]), deny: label(&["reject_once", "reject_always"]), ..Ask::default() };
-        node = node
-            .confirm("card")
-            .ask(ask.always(always))
-            .on_action("allow", Msg::Answer(Approval::Once))
-            .on_action("always", Msg::Answer(Approval::Always))
-            .on_action("deny", Msg::Answer(Approval::Denied));
+    if execute {
+        if has_body {
+            node = node.child(run(tool));
+        }
+        return node.into();
     }
     for (i, content) in tool.content.iter().enumerate() {
         let child: Node<Msg> = match content {
-            ToolContent::Text(text) if tool.kind == "execute" => {
-                ui::ansi(text.trim_matches('`').trim().to_string()).key(i).into()
-            }
             ToolContent::Text(text) => ui::md(text.clone()).key(i).into(),
             ToolContent::Diff { path, old, new } => {
                 ui::diff().key(i).path(path.clone()).prop("hunks", hunks(old.as_deref(), new)).into()
@@ -880,25 +1051,119 @@ fn tool_node(key: String, tool: &ToolCall, permission: Option<&Permission>) -> N
         };
         node = node.child(child);
     }
-    // A command ends with how it ended, as omp draws it.
-    if tool.kind == "execute" && tool.status.settled() {
-        let (icon, word, tone) = match tool.status {
-            ToolStatus::Failed => ("x", "Failed", "error"),
-            ToolStatus::Cancelled => ("slash-circle", "Stopped", "warning"),
-            _ => ("check", "Done", "success"),
+    node.into()
+}
+
+/// A command's body as omp's run: the command when it takes more than a
+/// line, its output following the tail, and a foot with how it ended and its clock.
+fn run(tool: &ToolCall) -> Node<Msg> {
+    let tone = match tool.status {
+        ToolStatus::Failed => Some("error"),
+        ToolStatus::Cancelled => Some("warning"),
+        _ => None,
+    };
+    let mut col = ui::col().key("run").role("omp.run").gap("none");
+    if let Some(tone) = tone {
+        col = col.tone(tone);
+    }
+    if let Some((command, _)) = tool.target.as_ref().filter(|(command, _)| command.contains('\n')) {
+        col = col.child(
+            ui::code(command.clone())
+                .key("command")
+                .role("omp.tool.bash.command")
+                .lang("bash")
+                .prop("preview", json!({"lines": 6})),
+        );
+    }
+    for (i, content) in tool.content.iter().enumerate() {
+        let child: Node<Msg> = match content {
+            ToolContent::Text(text) => ui::ansi(text.trim_matches('`').trim().to_string())
+                .key(i)
+                .role("omp.tool.bash.output")
+                .follow(!tool.status.settled())
+                .preview(10)
+                .into(),
+            ToolContent::Diff { path, old, new } => {
+                ui::diff().key(i).path(path.clone()).prop("hunks", hunks(old.as_deref(), new)).into()
+            }
         };
-        let mut footer = ui::row()
-            .key("status")
-            .role("omp.run.status")
-            .gap("sm")
-            .align("center")
-            .child(ui::icon(icon).tone(tone).key("icon"))
-            .child(ui::text(word).tone(tone).key("word"));
-        if let Some(end) = tool.finished {
-            let took = duration(end.saturating_duration_since(tool.started));
-            footer = footer.child(ui::text(spans(&[(&took, "dim mono")])).key("took"));
+        col = col.child(child);
+    }
+    let (state, tone) = match tool.status {
+        ToolStatus::Pending | ToolStatus::Running => ("Running", "pending"),
+        ToolStatus::Done => ("Done", "success"),
+        ToolStatus::Failed => ("Failed", "error"),
+        ToolStatus::Cancelled => ("Cancelled", "muted"),
+    };
+    let clock = match tool.finished {
+        None => ui::elapsed().age(0i64),
+        Some(end) => {
+            let took = millis(end.saturating_duration_since(tool.started));
+            ui::elapsed().age(i64::try_from(took).unwrap_or(i64::MAX)).stopped(took)
         }
-        node = node.child(footer);
+    };
+    let foot = ui::row()
+        .key("foot")
+        .role("omp.run.foot")
+        .gap("sm")
+        .align("center")
+        .child(ui::text(state).key("state").role("omp.run.state").tone(tone))
+        .child(clock.key("time").role("omp.run.time").format("short"));
+    col.child(foot).into()
+}
+
+/// Reads in a row, as omp groups them: one inline line, `Read 3 files`, with
+/// a row per file, the directory faint and the name strong.
+fn read_group(key: String, reads: &[&ToolCall]) -> Node<Msg> {
+    let status = if reads.iter().any(|r| r.status == ToolStatus::Failed) {
+        ToolStatus::Failed
+    } else if reads.iter().any(|r| !r.status.settled()) {
+        ToolStatus::Running
+    } else if reads.iter().all(|r| r.status == ToolStatus::Cancelled) {
+        ToolStatus::Cancelled
+    } else {
+        ToolStatus::Done
+    };
+    let mut node = ui::tool("read")
+        .key(key)
+        .role("omp.tool.read")
+        .title("Read")
+        .target(format!("{} files", reads.len()))
+        .target_kind("text")
+        .status(tool_status(status))
+        .frame("inline");
+    if status == ToolStatus::Failed {
+        node = node.tone("error");
+    }
+    let started = reads.iter().map(|r| r.started).min();
+    let finished = reads.iter().map(|r| r.finished).collect::<Option<Vec<_>>>().and_then(|f| f.into_iter().max());
+    node = match (started, finished) {
+        (Some(start), Some(end)) if status.settled() => node.took(millis(end.saturating_duration_since(start))),
+        _ if status == ToolStatus::Running => node.age(0i64),
+        _ => node,
+    };
+    for (i, read) in reads.iter().enumerate() {
+        let path = read.target.as_ref().map_or(read.title.as_str(), |(target, _)| target.as_str());
+        let (dir, base) = match path.rsplit_once('/') {
+            Some((dir, base)) => (format!("{dir}/"), base),
+            None => (String::new(), path),
+        };
+        let (icon, tone) = match read.status {
+            ToolStatus::Failed => ("x-circle", Some("error")),
+            ToolStatus::Pending | ToolStatus::Running => ("file", Some("pending")),
+            _ => ("file", None),
+        };
+        let mut row =
+            ui::row().key(i).role("omp.tool.file").gap("sm").align("center").child(ui::icon(icon).key("icon")).child(
+                ui::text(spans(&[(&dir, "dim"), (base, "strong")]))
+                    .key("path")
+                    .prop("lines", 1)
+                    .prop("truncate", "middle"),
+            );
+        if let Some(tone) = tone {
+            row = row.tone(tone);
+        }
+        node = node.child(row);
     }
     node.into()
 }
@@ -940,17 +1205,19 @@ fn dock(t: &Transcript, composer: &Composer, info: &Info) -> Vec<Node<Msg>> {
     for blocked in t.blocked.iter().filter(|b| !t.network.iter().any(|a| a.host == b.host)) {
         nodes.push(blocked_card(blocked, info));
     }
-    if !t.plan.is_empty() {
-        nodes.push(plan(t));
-    }
     if !t.notes.is_empty() {
         nodes.push(notes(t));
     }
-    if !t.queue.is_empty() {
-        nodes.push(queue(t));
+    // As omp's dock: the activity (the plan, the working line), then what
+    // waits its turn right over the composer.
+    if !t.plan.is_empty() {
+        nodes.push(plan(t));
     }
     if let Some(working) = working(t, info) {
         nodes.push(working);
+    }
+    if !t.queue.is_empty() {
+        nodes.push(queue(t));
     }
     nodes.push(composer_node(t, composer, info));
     nodes
@@ -995,31 +1262,31 @@ fn queue(t: &Transcript) -> Node<Msg> {
                 if n == 1 { "" } else { "s" }
             ));
         }
+        // As omp's queue: an arrow into the composer, the line cut to fit, and
+        // on the first row how many wait.
+        let mut row = ui::row()
+            .key(i)
+            .role("omp.queue.item")
+            .gap("sm")
+            .align("center")
+            .child(ui::icon("corner-down-right").tone("muted").key("i"))
+            .child(ui::text(line).key("t").prop("wrap", "none").prop("truncate", "end").grow(1.0));
+        if i == 0 && total > 1 {
+            row = row.child(ui::badge(format!("{total} queued")).key("n").role("omp.queue.count"));
+        }
         col = col.child(
-            ui::row()
-                .key(i)
-                .role("sand.queued")
-                .gap("sm")
-                .align("center")
-                .child(ui::text(spans(&[("queued · ", "muted"), (&line, "")])).key("t").grow(1.0))
-                .child(ui::text(spans(&[(&format!("{}/{total}", i + 1), "muted mono")])).key("n"))
-                .child(
-                    ui::button("Send now")
-                        .key("force")
-                        .variant("quiet")
-                        .size("sm")
-                        .icon("send")
-                        .title("Stop the current turn and send this now (Ctrl+Enter sends the draft now)")
-                        .on_click(Msg::ForceQueued(i)),
-                )
-                .child(
-                    ui::button("✕")
-                        .key("drop")
-                        .variant("quiet")
-                        .size("sm")
-                        .title("Take back")
-                        .on_click(Msg::Unqueue(i)),
-                ),
+            row.child(
+                ui::button("Send now")
+                    .key("force")
+                    .variant("quiet")
+                    .size("sm")
+                    .icon("send")
+                    .title("Stop the current turn and send this now (Ctrl+Enter sends the draft now)")
+                    .on_click(Msg::ForceQueued(i)),
+            )
+            .child(
+                ui::button("✕").key("drop").variant("quiet").size("sm").title("Take back").on_click(Msg::Unqueue(i)),
+            ),
         );
     }
     if t.queue_paused {
@@ -1175,7 +1442,16 @@ fn plan(t: &Transcript) -> Node<Msg> {
             note: None,
         })
         .collect();
-    ui::checklist().key("plan").mode("hud").phases(vec![Phase { id: "plan".into(), items, ..Phase::default() }]).into()
+    // A plan that is all done folds to its title, as omp's todo phases do.
+    let collapsed = t.plan.iter().all(|e| e.status == "completed");
+    let done = t.plan.iter().filter(|e| e.status == "completed").count();
+    let phase = Phase {
+        id: "plan".into(),
+        title: Some(format!("Plan · {done}/{}", t.plan.len()).into()),
+        collapsed: Some(collapsed),
+        items,
+    };
+    ui::checklist().key("plan").role("omp.hud.todo").mode("hud").phases(vec![phase]).into()
 }
 
 /// The live line above the composer, as omp's loader: spinner, elapsed, what is going on.
@@ -1206,19 +1482,33 @@ fn working(t: &Transcript, info: &Info) -> Option<Node<Msg>> {
         _ => return None,
     };
     let label: String = label.chars().take(60).collect();
-    Some(
-        ui::row()
-            .key("working")
-            .role("omp.working")
-            .align("center")
-            .gap("sm")
-            .child(ui::spinner().style("starburst").tone("accent").key("spinner"))
-            .child(ui::elapsed().age(0i64).format("short").key(key))
-            .child(ui::text("·").role("omp.working.sep").key("sep"))
-            .child(ui::shimmer(label).role("omp.working.label").key("label"))
-            .child(ui::row().grow(1.0).key("fill"))
-            .into(),
-    )
+    let row = ui::row()
+        .key("working")
+        .role("omp.working")
+        .align("center")
+        .gap("sm")
+        .child(ui::spinner().style("starburst").tone("accent").key("spinner"))
+        .child(ui::elapsed().age(0i64).format("short").key(key))
+        .child(ui::text("·").role("omp.working.sep").key("sep"))
+        .child(ui::shimmer(label).role("omp.working.label").key("label"))
+        .child(ui::row().grow(1.0).key("fill"));
+    // As omp's loader: what stops the turn, at the line's end.
+    let row = if t.turn == Turn::Working {
+        row.child(
+            ui::row()
+                .key("stop")
+                .role("omp.working.stop")
+                .gap("xs")
+                .align("center")
+                .title("Stop the turn")
+                .child(ui::kbd(["esc"]).key("k"))
+                .child(ui::text(spans(&[("Stop", "muted")])).key("t"))
+                .on_click(Msg::Stop),
+        )
+    } else {
+        row
+    };
+    Some(row.into())
 }
 
 /// The floating composer: the context bar, the editor, and a bar of the
@@ -1270,15 +1560,20 @@ fn composer_node(t: &Transcript, composer: &Composer, info: &Info) -> Node<Msg> 
         _ => editor,
     };
     let mut col = ui::col().key("composer").role("sand.composer");
+    if let Some(node) = t.permission.as_ref().and_then(|p| approval(t, p)) {
+        col = col.child(node);
+    }
     if let Some((used, size)) = t.context.filter(|(_, size)| *size > 0) {
         let fraction = (used as f64 / size as f64).min(1.0);
+        // As omp: a warning from half the window or 150k tokens, trouble from 90% or 500k.
+        let share = |tokens: f64| (tokens / size as f64).min(1.0);
         col = col.child(
             ui::meter()
                 .key("context")
                 .role("sand.composer.context")
                 .title(format!("{} of {} tokens of context", compact(used), compact(size)))
                 .value(fraction)
-                .thresholds(Thresholds { warn: Some(0.75), bad: Some(0.9) })
+                .thresholds(Thresholds { warn: Some(share(150_000.0).min(0.5)), bad: Some(share(500_000.0).min(0.9)) })
                 .label(format!("{:.0}%", fraction * 100.0))
                 .total(compact(size)),
         );
@@ -1287,6 +1582,69 @@ fn composer_node(t: &Transcript, composer: &Composer, info: &Info) -> Node<Msg> 
         col = col.child(attachments("images", &composer.images, true));
     }
     col.child(editor).child(bar(t, info)).child(facts(t, info)).into()
+}
+
+/// The tool waiting for permission, asked as omp asks it: over the editor,
+/// which keeps the typing, a list of the agent's options (↑↓ choose, Enter
+/// picks) and Deny and Approve.
+fn approval(t: &Transcript, permission: &Permission) -> Option<Node<Msg>> {
+    let tool = t.entries.iter().rev().find_map(|e| match e {
+        Entry::Tool(tool) if tool.id == permission.tool => Some(tool),
+        _ => None,
+    })?;
+    let title = match &tool.target {
+        Some((target, _)) => format!("{} {target}", verb(&tool.kind)),
+        None if tool.title.is_empty() => verb(&tool.kind).to_string(),
+        None => tool.title.clone(),
+    };
+    let mut node = ui::col().key("approval").role("sand.approval").gap("md").child(
+        ui::text(spans(&[("Allow ", ""), (&title, "strong"), ("?", "")]))
+            .key("title")
+            .role("omp.approval.title")
+            .tone("accent"),
+    );
+    if !tool.title.is_empty() && tool.title != title {
+        node = node.child(
+            ui::text(spans(&[(&tool.title, "muted")]))
+                .key("details")
+                .role("omp.approval.details")
+                .prop("truncate", "end"),
+        );
+    }
+    let selected = permission.selected.min(permission.options.len().saturating_sub(1));
+    if !permission.options.is_empty() {
+        let items = permission.options.iter().enumerate().map(|(i, option)| {
+            let deny = option.kind.starts_with("reject");
+            let label = if option.name.is_empty() { option.kind.replace('_', " ") } else { option.name.clone() };
+            ui::item(label).key(format!("o{i}")).role("omp.approval.choice").tone(if deny { "error" } else { "accent" })
+        });
+        node = node.child(
+            ui::list()
+                .key("choices")
+                .role("omp.approval.choices")
+                .selected(format!("{COMPOSER}.approval.choices.o{selected}"))
+                .children(items)
+                .on_activate(|item| Msg::AnswerOption(item_index(item))),
+        );
+    }
+    let approve = if permission.options.is_empty() { Msg::Answer(Approval::Once) } else { Msg::AnswerOption(selected) };
+    let actions = ui::row()
+        .key("actions")
+        .role("omp.actions")
+        .align("center")
+        .gap("sm")
+        .child(ui::text(spans(&[("↑↓ choose · Enter picks · Esc denies", "muted")])).key("hint"))
+        .child(ui::row().key("fill").grow(1.0))
+        .child(
+            ui::button("Deny")
+                .key("deny")
+                .variant("danger")
+                .size("sm")
+                .keys(["esc"])
+                .on_click(Msg::Answer(Approval::Denied)),
+        )
+        .child(ui::button("Approve").key("approve").variant("primary").size("sm").keys(["enter"]).on_click(approve));
+    Some(node.child(actions).into())
 }
 
 /// The model or effort: a picker of the agent's choices once it offers
@@ -1661,22 +2019,33 @@ mod tests {
         t.turn_ended(Some("end_turn"), &json!({"totalTokens": 18000}), now + Duration::from_secs(8));
         let v = view(&t, &Composer::default(), &info());
         let main = region(&v, 0);
-        assert_eq!(main[0].props()["role"], "omp.user");
-        let turn = &main[1];
-        assert_eq!(turn.props()["role"], "omp.assistant");
-        let kinds: Vec<&str> = turn.child_nodes().iter().map(Node::kind).collect();
-        assert_eq!(kinds, ["tool", "tool", "md", "row"]);
-        let bash = &turn.child_nodes()[0];
-        assert_eq!((bash.props()["title"].as_str(), bash.props()["frame"].as_str()), (Some("Bash"), Some("card")));
-        assert_eq!(bash.child_nodes()[0].props()["text"], "ok");
-        assert_eq!(bash.child_nodes()[1].props()["role"], "omp.run.status");
-        let edit = &turn.child_nodes()[1];
-        assert_eq!(edit.props()["meta"], json!(["+2 −1"]));
-        assert_eq!(edit.props()["collapsed"], false);
         assert_eq!(
-            find(turn.child_nodes(), "omp.turn.usage").unwrap().child_nodes()[0].props()["spans"][0]["t"],
-            "8.0s · 18,000 tokens · $0.04 this turn"
+            (main[0].props()["role"].as_str(), main[0].props()["tone"].as_str()),
+            (Some("omp.user"), Some("user"))
         );
+        // As omp: tools are blocks of their own, between replies.
+        let kinds: Vec<&str> = main[1..4].iter().map(Node::kind).collect();
+        assert_eq!(kinds, ["tool", "tool", "col"]);
+        let bash = &main[1];
+        assert_eq!((bash.props()["title"].as_str(), bash.props()["frame"].as_str()), (Some("Bash"), Some("inline")));
+        assert_eq!(
+            (bash.props()["command"].as_str(), bash.props()["preview"].as_str()),
+            (Some("cargo test"), Some("children"))
+        );
+        let run = &bash.child_nodes()[0];
+        assert_eq!(run.props()["role"], "omp.run");
+        assert_eq!(run.child_nodes()[0].props()["text"], "ok");
+        let foot = find(run.child_nodes(), "omp.run.foot").expect("the run's foot");
+        assert_eq!(foot.child_nodes()[0].props()["text"], "Done");
+        let edit = &main[2];
+        assert_eq!(edit.props()["frame"], "card");
+        assert_eq!(edit.props()["meta"], json!(["+2 −1"]));
+        assert_eq!(edit.props()["collapsed"], true, "an edit folds once written");
+        let reply = &main[3];
+        assert_eq!(reply.props()["role"], "omp.assistant");
+        let usage = find(reply.child_nodes(), "omp.turn.usage").expect("the usage closes the reply");
+        assert_eq!(usage.child_nodes()[0].props()["spans"][0]["t"], "8.0s · 18k tok · $0.04 this turn");
+        assert_eq!(usage.props()["title"], "This turn: 8.0s · 18,000 tokens · $0.04");
 
         let dock = region(&v, 1);
         let context = find(dock, "sand.composer.context").expect("a context bar");
@@ -1763,13 +2132,66 @@ mod tests {
                         {"optionId": "n", "name": "Reject", "kind": "reject_once"}]});
         t.ask(json!(1), &params, now);
         let v = view(&t, &Composer::default(), &info());
-        let tool = &region(&v, 0)[0].child_nodes()[0];
+        let tool = &region(&v, 0)[0];
         assert_eq!((tool.props()["status"].as_str(), tool.props()["frame"].as_str()), (Some("ask"), Some("card")));
-        assert_eq!(tool.props()["ask"], json!({"allow": "Allow", "deny": "Reject", "always": false}));
         let dock = region(&v, 1);
         assert!(find(dock, "omp.working").is_none());
         let composer = find(dock, "sand.composer").unwrap();
-        assert_eq!(composer.child_nodes()[0].props()["placeholder"], "Enter allows · Esc denies");
+        // As omp: the approval sits over the editor, a choice per option of the agent's.
+        let approval = &composer.child_nodes()[0];
+        assert_eq!(approval.props()["role"], "sand.approval");
+        let choices = find(approval.child_nodes(), "omp.approval.choices").unwrap();
+        let labels: Vec<&str> = choices.child_nodes().iter().map(|i| i.props()["label"].as_str().unwrap()).collect();
+        assert_eq!(labels, ["Allow", "Reject"]);
+        assert_eq!(choices.child_nodes()[1].props()["tone"], "error");
+        assert_eq!(choices.props()["selected"], "dock.composer.approval.choices.o0");
+        let editor = composer.child_nodes().iter().find(|n| n.kind() == "editor").unwrap();
+        assert_eq!(editor.props()["placeholder"], "Enter allows · Esc denies");
+
+        // ↓ then Enter picks Reject.
+        t.permission.as_mut().unwrap().selected = 1;
+        let v = view(&t, &Composer::default(), &info());
+        let choices = find(region(&v, 1), "omp.approval.choices").unwrap();
+        assert_eq!(choices.props()["selected"], "dock.composer.approval.choices.o1");
+        assert_eq!(t.answer_option(1), Some((json!(1), Some("n".to_string()))));
+        assert!(t.permission.is_none());
+    }
+
+    #[test]
+    fn reads_in_a_row_share_a_line_and_thoughts_fold_once_done() {
+        let (mut t, now) = (Transcript::default(), Instant::now());
+        t.turn = Turn::Working;
+        t.prompt(&super::super::model::Prompt::text("look"), now);
+        t.apply(&json!({"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "hmm"}}), now);
+        let v = view(&t, &Composer::default(), &info());
+        let thought = &region(&v, 0)[1].child_nodes()[0];
+        assert_eq!(
+            (thought.props()["role"].as_str(), thought.props()["collapsed"].as_bool()),
+            (Some("omp.thinking.live"), Some(false))
+        );
+        for (id, path) in [("r1", "/w/src/a.rs"), ("r2", "/w/src/b.rs")] {
+            t.apply(
+                &json!({"sessionUpdate": "tool_call", "toolCallId": id, "kind": "read", "status": "completed",
+                    "locations": [{"path": path}]}),
+                now,
+            );
+        }
+        let v = view(&t, &Composer::default(), &info());
+        let main = region(&v, 0);
+        let thought = &main[1].child_nodes()[0];
+        assert_eq!(
+            (thought.props()["role"].as_str(), thought.props()["collapsed"].as_bool()),
+            (Some("omp.thinking"), Some(true))
+        );
+        let group = &main[2];
+        assert_eq!((group.kind(), group.props()["target"].as_str()), ("tool", Some("2 files")));
+        assert_eq!(group.props()["frame"], "inline");
+        assert_eq!(group.child_nodes().len(), 2);
+        assert_eq!(group.child_nodes()[1].child_nodes()[1].props()["spans"][1]["t"], "b.rs");
+        // A fold the person makes stays.
+        t.folds.insert("e1".into(), false);
+        let v = view(&t, &Composer::default(), &info());
+        assert_eq!(region(&v, 0)[1].child_nodes()[0].props()["collapsed"], false);
     }
 
     #[test]
@@ -1791,8 +2213,14 @@ mod tests {
         assert_eq!(overlay.props()["anchor"], json!({"caret": EDITOR}));
         let list = &overlay.child_nodes()[0];
         assert_eq!(list.props()["selected"], "layer.complete.list.c1");
-        let labels: Vec<&str> = list.child_nodes().iter().map(|i| i.props()["label"].as_str().unwrap()).collect();
+        let labels: Vec<String> = list
+            .child_nodes()
+            .iter()
+            .map(|i| i.props()["label"].as_array().unwrap().iter().map(|s| s["t"].as_str().unwrap()).collect())
+            .collect();
         assert_eq!(labels, ["/resume", "/review"]);
+        // What was typed is marked, as omp's popup marks it.
+        assert_eq!(list.child_nodes()[1].props()["label"][0], json!({"t": "/re", "s": "mark"}));
         assert_eq!(list.child_nodes()[1].props()["detail"], "Review a PR");
         assert_eq!(list.child_nodes()[1].props()["value"], "PR number");
         composer.dismissed = true;
@@ -1823,8 +2251,10 @@ mod tests {
         let mut composer = Composer::default();
         composer.insert("/ses");
         let v = view(&t, &composer, &info());
-        let editor = &find(region(&v, 1), "sand.composer").unwrap().child_nodes()[0];
+        let composer_node = find(region(&v, 1), "sand.composer").unwrap();
+        let editor = composer_node.child_nodes().iter().find(|n| n.kind() == "editor").unwrap();
         assert_eq!(editor.props()["ghost"], "sions");
+        assert!(find(region(&v, 1), "omp.working.stop").is_some(), "the working line stops the turn");
 
         t.queue = vec![
             super::super::model::Prompt::text("then the docs"),
@@ -1839,7 +2269,12 @@ mod tests {
         assert_eq!(notes.child_nodes()[0].child_nodes()[0].child_nodes()[1].props()["text"], "Claude Code finished");
         let queue = find(dock, "sand.queue").expect("the queue");
         assert_eq!(queue.child_nodes().len(), 3, "two follow-ups and the paused choice");
-        assert_eq!(queue.child_nodes()[0].child_nodes()[0].props()["spans"][1]["t"], "then the docs");
+        assert_eq!(queue.child_nodes()[0].props()["role"], "omp.queue.item");
+        assert_eq!(queue.child_nodes()[0].child_nodes()[1].props()["text"], "then the docs");
+        assert_eq!(find(queue.child_nodes(), "omp.queue.count").unwrap().props()["text"], "2 queued");
+        // What waits sits right over the composer.
+        let roles: Vec<&str> = dock.iter().filter_map(|n| n.props()["role"].as_str()).collect();
+        assert_eq!(roles[roles.len() - 2..], ["sand.queue", "sand.composer"]);
         assert_eq!(queue.child_nodes()[2].child_nodes()[1].props()["text"], "Continue queue");
     }
 
