@@ -29,6 +29,9 @@ use crate::log::Line;
 use crate::network::{Answered, Asked, Outcome};
 use crate::sbx::Sbx;
 
+/// Said in the transcript when host actions start being approved without asking.
+const AUTO_ON: &str = "Host actions are approved without asking until you turn it off with the icon at the top right";
+
 /// Follow-ups that can wait for the agent at once.
 const QUEUE: usize = 8;
 
@@ -1212,6 +1215,29 @@ impl Driver {
                 ),
             },
             Msg::DismissHost(host) => self.t.blocked.retain(|b| b.host != host),
+            Msg::AutoApprove => {
+                if let Some(on) = self.t.auto_approve.map(|on| !on) {
+                    crate::network::set_auto_approve(on);
+                    self.t.auto_approve = Some(on);
+                    let said = if on { AUTO_ON } else { "Host actions ask first again" };
+                    self.t.entries.push(Entry::Notice(said.to_string()));
+                }
+            }
+            Msg::Confirm(index, ConfirmAnswer::AllowAll) => {
+                if index < self.t.confirms.len() {
+                    // This one, and the host actions still waiting: from now on none is asked about.
+                    crate::network::set_auto_approve(true);
+                    self.t.auto_approve = Some(true);
+                    self.t.entries.push(Entry::Notice(AUTO_ON.to_string()));
+                    let answered: Vec<usize> = (0..self.t.confirms.len())
+                        .filter(|&i| i == index || self.t.confirms[i].all.is_some())
+                        .collect();
+                    for i in answered.into_iter().rev() {
+                        self.t.confirms.remove(i);
+                        let _ = self.confirm_replies.remove(i).send(ConfirmAnswer::Allow);
+                    }
+                }
+            }
             Msg::Confirm(index, allow) => {
                 if index < self.t.confirms.len() {
                     self.t.confirms.remove(index);
@@ -1638,6 +1664,36 @@ mod tests {
         d.msg(Msg::Network("a1".into(), "once".into()));
         assert_eq!(answered.recv().unwrap(), Answered::Approval("a1".into(), "once".into()));
         assert!(d.t.network.is_empty());
+    }
+
+    #[test]
+    fn allow_all_approves_waiting_host_actions_and_shows_the_toggle() {
+        let mut d = idle();
+        assert_eq!(d.t.auto_approve, None, "no toggle until Allow all");
+        d.msg(Msg::AutoApprove);
+        assert!(!crate::network::auto_approve(), "a toggle not shown flips nothing");
+        let mut replies = Vec::new();
+        for ask in [
+            "Sandbox 'x' asks to mount a directory:\n\n/src/lib\n\nMount it?",
+            "Sandbox 'x' asks to run a command on this computer:\n\n$ docker ps\n\nRun it?",
+            "Sandbox 'x' asks to read a Tern pane:\n\n\u{201c}logs\u{201d}\n\nLet it read the pane?",
+        ] {
+            let (reply, answer) = std::sync::mpsc::channel();
+            d.command(Command::Confirm { ask: ask.into(), reply });
+            replies.push(answer);
+        }
+        assert_eq!(d.t.confirms[0].all, None, "a mount has no Allow all");
+        assert!(d.t.confirms[1].all.is_some() && d.t.confirms[2].all.is_some());
+        d.msg(Msg::Confirm(1, ConfirmAnswer::AllowAll));
+        assert_eq!(replies[1].try_recv().unwrap(), ConfirmAnswer::Allow);
+        assert_eq!(replies[2].try_recv().unwrap(), ConfirmAnswer::Allow, "the waiting host action too");
+        assert!(replies[0].try_recv().is_err(), "the mount still asks");
+        assert_eq!(d.t.confirms.len(), 1);
+        assert_eq!(d.t.auto_approve, Some(true));
+        assert!(crate::network::auto_approve());
+        d.msg(Msg::AutoApprove);
+        assert_eq!(d.t.auto_approve, Some(false), "the toggle stays, off");
+        assert!(!crate::network::auto_approve());
     }
 
     #[test]

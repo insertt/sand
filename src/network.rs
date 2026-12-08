@@ -252,6 +252,22 @@ impl Outcome {
     }
 }
 
+/// Host actions (commands run on the host, Tern panes read) approved without
+/// asking: turned on by a card's "Allow all", then off and on by the toggle at
+/// the top right of sand's pane. Only the person flips it, in a UI the agent
+/// cannot reach, and it starts off in every session.
+static AUTO_APPROVE: AtomicBool = AtomicBool::new(false);
+
+/// Whether host actions are approved without asking.
+pub fn auto_approve() -> bool {
+    AUTO_APPROVE.load(Ordering::Relaxed)
+}
+
+/// Turns approving host actions without asking on or off.
+pub fn set_auto_approve(on: bool) {
+    AUTO_APPROVE.store(on, Ordering::Relaxed);
+}
+
 /// What the person answered in the host dialog.
 #[derive(Debug, PartialEq)]
 pub enum Answer {
@@ -679,6 +695,7 @@ impl Bridge {
             waiting: Vec::new(),
             runs: 0,
             inline: inline.clone(),
+            auto: &AUTO_APPROVE,
         };
         if let Some(hooks) = hooks {
             worker.confirm = hooks.confirm;
@@ -704,6 +721,8 @@ impl Bridge {
         if let Some(inline) = &self.inline {
             inline.close();
         }
+        panes::AutoToggle::end();
+        set_auto_approve(false);
         // Here, not in the worker: it is not joined, and sand may exit before it next looks.
         self.jobs.stop_all();
         std::mem::take(&mut *self.summary.lock().unwrap_or_else(PoisonError::into_inner))
@@ -752,6 +771,8 @@ struct Worker {
     runs: u64,
     /// The question asked in the agent's UI, which the mod answers.
     inline: Option<Inline>,
+    /// Whether host actions are approved without asking: `AUTO_APPROVE`, which the toggle flips.
+    auto: &'static AtomicBool,
 }
 
 /// Exit status of a background host command.
@@ -1373,6 +1394,9 @@ impl Worker {
         };
         let shown = dir.display().to_string();
         let key = format!("run:{shown}:{command}");
+        if self.auto.load(Ordering::Relaxed) {
+            return self.start_background_run(req_id, request, command, &dir, &shown, wait);
+        }
         if self.declined.get(&key).is_some_and(|at| at.elapsed() < DECLINE_COOLDOWN) {
             return RunOutcome::Immediate(Outcome::done(format!(
                 "running `{command}`: declined on the host a moment ago"
@@ -1920,7 +1944,11 @@ impl Worker {
         };
         let label = pane.label();
         let key = format!("pane:{id}");
-        if !self.readable.contains(&(id, scrollback)) && !self.readable.contains(&(id, true)) {
+        // Auto-approved reads are not remembered: once the toggle is off, the pane is asked about again.
+        if !self.auto.load(Ordering::Relaxed)
+            && !self.readable.contains(&(id, scrollback))
+            && !self.readable.contains(&(id, true))
+        {
             if self.declined.get(&key).is_some_and(|at| at.elapsed() < DECLINE_COOLDOWN) {
                 return Outcome::done(format!("reading pane {label}: declined on the host a moment ago"));
             }
@@ -2341,6 +2369,8 @@ mod tests {
             waiting: Vec::new(),
             runs: 0,
             inline: None,
+            // Each test its own: the global one is the session's.
+            auto: Box::leak(Box::new(AtomicBool::new(false))),
         };
         worker.reset();
         (worker, asked)
@@ -2802,6 +2832,43 @@ mod tests {
         fs::write(runs.join("1-2.done"), "0").unwrap();
         worker.reset();
         assert!(!runs.join("1-1.out").exists() && runs.join("1-2.done").exists());
+    }
+
+    #[test]
+    fn with_auto_approve_on_commands_run_and_panes_are_read_without_asking() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut worker, asked) = worker(tmp.path(), Answer::Deny);
+        let (tern, calls) = fake_tern("pane text");
+        worker.tern = Some(tern);
+        worker.auto.store(true, Ordering::Relaxed);
+        fs::create_dir_all(tmp.path().join("home/proj")).unwrap();
+
+        fs::write(
+            worker.inbox.join("a1.json"),
+            json!({"kind": "host_run", "command": "echo auto-ran", "path": "~/proj", "wait": 5}).to_string(),
+        )
+        .unwrap();
+        let result_path = worker.dir.join("results/a1.json");
+        let start = Instant::now();
+        while !result_path.exists() {
+            assert!(start.elapsed() < Duration::from_secs(5), "background command did not finish in time");
+            worker.round(&AtomicBool::new(false));
+            thread::sleep(Duration::from_millis(20));
+        }
+        let ran: Value = serde_json::from_str(&fs::read_to_string(&result_path).unwrap()).unwrap();
+        assert_eq!(ran["ok"], true, "{ran}");
+        assert!(ran["text"].as_str().unwrap().contains("auto-ran"), "{ran}");
+
+        let read = file(&mut worker, "a2", json!({"kind": "host_capture", "id": "42"}));
+        assert_eq!(read["ok"], true, "{read}");
+        assert!(calls.lock().unwrap().iter().any(|c| c.starts_with("capture 42")), "{:?}", calls.lock().unwrap());
+        assert!(asked.lock().unwrap().is_empty(), "nothing was asked");
+
+        // Off again: the pane read while it was on is asked about (and here denied).
+        worker.auto.store(false, Ordering::Relaxed);
+        let again = file(&mut worker, "a3", json!({"kind": "host_capture", "id": "42"}));
+        assert!(again["message"].as_str().unwrap().contains("declined"), "{again}");
+        assert_eq!(asked.lock().unwrap().len(), 1);
     }
 
     #[test]

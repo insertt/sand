@@ -180,6 +180,21 @@ pub const STYLE: &str = r#"
 .sf-tool > .sf-tool-head > :is(.sf-tool-ic, .sf-tool-line, .sf-tool-time, .sf-tool-st, .sf-chev) { align-self: center; }
 .sf-tool > .sf-tool-head > .sf-tool-ic { display: inline-flex; align-items: center; }
 [data-role='omp.run.status'] { align-items: center; }
+/* The auto-approve toggle: at the pane's top right, amber while it is on. */
+[data-role='sand.auto'] {
+	position: absolute !important;
+	top: 10px;
+	right: 26px;
+	z-index: 5;
+	width: 28px; height: 28px;
+	border-radius: 14px !important;
+	background: var(--card);
+	box-shadow: 0 0 0 1px color-mix(in srgb, var(--t1) 14%, transparent), 0 4px 14px rgba(0, 0, 0, 0.25);
+}
+[data-role='sand.auto'][aria-pressed='true'], [data-role='sand.auto'].on {
+	color: var(--sf-warn, var(--warn, #d97706)) !important;
+	box-shadow: 0 0 0 1px color-mix(in srgb, var(--sf-warn, var(--warn, #d97706)) 60%, transparent), 0 4px 14px rgba(0, 0, 0, 0.25);
+}
 .sf-row[data-role='omp.working'] {
 	width: calc(100% - 24px);
 	max-width: 736px;
@@ -251,6 +266,8 @@ pub enum Msg {
     DismissHost(String),
     /// The person's answer to question `index` (a mount, a host, a command).
     Confirm(usize, super::ConfirmAnswer),
+    /// The toggle at the top right: approve host actions without asking, or ask again.
+    AutoApprove,
 }
 
 /// What the session runs in: what the status line shows besides the agent's own facts.
@@ -340,6 +357,9 @@ pub fn completions(t: &Transcript, composer: &Composer) -> Vec<Completion> {
 /// for a while after a long paste, that pasting it again expands it.
 fn layer(t: &Transcript, composer: &Composer, info: &Info) -> Vec<Node<Msg>> {
     let mut nodes = floating(t, composer, info);
+    if let Some(on) = t.auto_approve {
+        nodes.push(auto_approve(on));
+    }
     if let Some(id) = composer.expand_hint().filter(|_| t.exit_armed.is_none()) {
         nodes.push(ui::toast("Paste again to expand").key(format!("paste-{id}")).ttl(8000u64).into());
     }
@@ -394,6 +414,26 @@ fn floating(t: &Transcript, composer: &Composer, info: &Info) -> Vec<Node<Msg>> 
             .child(list)
             .into(),
     ]
+}
+
+/// The toggle at the pane's top right: whether host actions (commands run on
+/// the host, Tern panes read) are approved without asking.
+fn auto_approve(on: bool) -> Node<Msg> {
+    let (icon, title) = if on {
+        ("bolt", "Host actions are approved without asking (click to ask first again)")
+    } else {
+        ("shield", "Host actions ask first (click to approve them without asking)")
+    };
+    ui::button("")
+        .key("auto-approve")
+        .role("sand.auto")
+        .icon(icon)
+        .variant("quiet")
+        .size("sm")
+        .on(on)
+        .title(title)
+        .on_click(Msg::AutoApprove)
+        .into()
 }
 
 /// A completion's label with what was typed of it marked, as omp's popup draws it.
@@ -1335,6 +1375,15 @@ fn confirm_card(index: usize, ask: &super::Confirm) -> Node<Msg> {
             .size("sm")
             .on_click(Msg::Confirm(index, super::ConfirmAnswer::Allow)),
     );
+    if let Some(all) = &ask.all {
+        answers = answers.child(
+            ui::button(all.clone())
+                .key("all")
+                .size("sm")
+                .title("Allow this, and approve the next host actions without asking (toggle it at the top right)")
+                .on_click(Msg::Confirm(index, super::ConfirmAnswer::AllowAll)),
+        );
+    }
     if let Some(alt) = &ask.alt {
         answers = answers.child(
             ui::button(alt.clone())

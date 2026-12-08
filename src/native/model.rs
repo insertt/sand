@@ -433,6 +433,10 @@ pub struct Transcript {
     /// Hosts a tool's output says the policy blocked with no approval to
     /// answer, waiting for the person.
     pub blocked: Vec<Blocked>,
+    /// Whether host actions (commands on the host, Tern panes read) are
+    /// approved without asking: `None` while this session answers none (it
+    /// runs no bridge, another session sharing the sandbox does).
+    pub auto_approve: Option<bool>,
     /// (tool call, host) pairs already offered, so that a tool's output
     /// sent again, or a dismissed host, is not offered twice.
     blocked_seen: HashSet<(String, String)>,
@@ -501,6 +505,7 @@ impl Default for Transcript {
             files: Vec::new(),
             above: None,
             blocked: Vec::new(),
+            auto_approve: None,
             blocked_seen: HashSet::new(),
             checks: Vec::new(),
             checking: HashMap::new(),
@@ -1036,6 +1041,8 @@ impl Transcript {
 pub enum ConfirmAnswer {
     Allow,
     AllowInPane,
+    /// Allowed, and the host actions after it approved without asking.
+    AllowAll,
     Deny,
 }
 
@@ -1045,12 +1052,15 @@ pub struct Confirm {
     pub question: String,
     pub yes: String,
     pub alt: Option<String>,
+    /// For a host action (a command, a pane to read): the button that allows
+    /// it and approves the ones after it without asking.
+    pub all: Option<String>,
     pub no: String,
 }
 
 impl Confirm {
     pub fn new(question: impl Into<String>, yes: impl Into<String>, no: impl Into<String>) -> Self {
-        Self { question: question.into(), yes: yes.into(), alt: None, no: no.into() }
+        Self { question: question.into(), yes: yes.into(), alt: None, all: None, no: no.into() }
     }
 }
 
@@ -1062,8 +1072,11 @@ impl From<&str> for Confirm {
                 question: question.into(),
                 yes: "Run".into(),
                 alt: crate::panes::own_pane().map(|_| "Run in pane".into()),
+                all: Some(crate::panes::ALLOW_ALL.into()),
                 no: "Deny".into(),
             }
+        } else if question.contains("asks to read a Tern pane") {
+            Self { all: Some(crate::panes::ALLOW_ALL.into()), ..Self::new(question, "Allow", "Deny") }
         } else {
             Self::new(question, "Allow", "Deny")
         }
