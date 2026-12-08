@@ -190,7 +190,9 @@ $ sand claude --resume . ../shared-lib:ro
 ```
 
 In Claude Code you can also just ask the agent: "mount ~/notes read-only", or
-in the command line's syntax, "mount ~/notes:ro" or "mount ../shared-lib:rw".
+in the command line's syntax, "mount ~/notes:ro" or "mount ../shared-lib:rw",
+or type `/mount ../shared-lib:ro`, a command the mod adds that has the agent
+pass the path on as written.
 The `sand` mod gives it a `request_mount` tool; the request shows up above the
 prompt with **Mount read-write**, **Mount read-only** and **Dismiss**, and
 choosing a mount has `sand` confirm it in a dialog on the host (see

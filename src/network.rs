@@ -58,6 +58,7 @@ const MOD_FILES: &[(&str, &str)] = &[
     (".claude-plugin/plugin.json", include_str!("../assets/claude-mod/sand/.claude-plugin/plugin.json")),
     ("hooks/hooks.json", include_str!("../assets/claude-mod/sand/hooks/hooks.json")),
     ("hooks/register.tsx", include_str!("../assets/claude-mod/sand/hooks/register.tsx")),
+    ("commands/mount.md", include_str!("../assets/claude-mod/sand/commands/mount.md")),
     ("types/index.d.ts", include_str!("../assets/claude-mod/sand/types/index.d.ts")),
 ];
 

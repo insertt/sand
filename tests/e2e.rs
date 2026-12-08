@@ -408,6 +408,7 @@ fn network_prompts_are_confirmed_on_the_host_and_applied_for_that_sandbox() {
     assert!(mounted("/home/agent/.sand-requests", "rw", &inbox), "{:#?}", env.state("claude-proj"));
     let staged = env.sandbox_dir("claude-proj").join("runtime/sync/home/.local/share/sand/mods/sand");
     assert!(staged.join("hooks/register.tsx").is_file() && staged.join(".claude-plugin/plugin.json").is_file());
+    assert!(staged.join("commands/mount.md").is_file());
 
     // Only this sandbox's approvals are listed for the mod.
     wait_for(&dir.join("pending.json"), "no pending list");
