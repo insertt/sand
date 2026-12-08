@@ -1,6 +1,7 @@
 //! sand — a wrapper around Docker Sandboxes (`sbx`) for day-to-day agent work.
 
 mod acp;
+mod attention;
 mod cli;
 mod config;
 mod editor;

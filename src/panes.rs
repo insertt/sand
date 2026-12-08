@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
+use crate::attention;
 use crate::network::Answer;
 
 /// Runs `tern` on the host with these arguments; answers its standard output.
@@ -540,8 +541,13 @@ impl Card {
     }
 
     /// The card minimized: its icon at the pane's top right, which says what waits.
+    /// What the card asks, with the sandbox it asks for: `claude-sand: Mount a directory`.
+    fn title(&self) -> String {
+        if self.meta.is_empty() { self.head.to_string() } else { format!("{}: {}", self.meta, self.head) }
+    }
+
     fn pill(&self, n: u64, link: &dyn Fn(&str) -> String) -> Value {
-        let title = if self.meta.is_empty() { self.head.to_string() } else { format!("{}: {}", self.meta, self.head) };
+        let title = self.title();
         json!({ "id": format!("sa-pill-{n}"), "k": "button", "p": {
             "icon": self.icon, "title": format!("{title} (click to answer)"), "variant": "quiet", "size": "sm",
             "href": link("show"), "actions": { "click": "open" },
@@ -595,6 +601,11 @@ pub fn ask_in_tern_with(question: &str, yes: &str, no: &str) -> Option<Option<bo
     let link = move |said: &str| format!("sand-answer://{said}/{token}/{hex}");
     let card = Card { yes: yes.to_string(), no: no.to_string(), ..Card::of(question) };
     let opened = board().show(&card.node(n, &link), true);
+    if opened {
+        // Tern's inbox, and a notification while its window is in the background.
+        let kind = if card.icon == "download" { attention::Kind::Question } else { attention::Kind::Permission };
+        attention::asking(n, kind, &card.title(), question);
+    }
     let mut minimized = false;
     let said = opened.then(|| {
         let started = Instant::now();
@@ -620,6 +631,7 @@ pub fn ask_in_tern_with(question: &str, yes: &str, no: &str) -> Option<Option<bo
     });
     if opened {
         board().remove(&format!("sa-{}-{n}", if minimized { "pill" } else { "ask" }));
+        attention::answered(n);
     }
     for file in [&ask, &answer, &view] {
         let _ = fs::remove_file(file);

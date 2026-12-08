@@ -712,6 +712,23 @@ row above the prompt first; sbx approvals with options of their own keep
 their row. When the card cannot be drawn, the system dialog asks instead;
 `SAND_TERN_DIALOG=0` always uses the system dialog.
 
+#### Notifications in Tern
+
+Tern sees only sand running in the pane, so sand tells it what the session
+is doing with Tern's program status reports (OSC 7501). An open card, such as
+a newer image to download, a host to allow or a directory to mount, reports
+the pane as waiting for you. So does Claude Code waiting on a permission
+prompt, a question or a dialog, which the `sand` mod reports from inside the
+sandbox. A session at work shows as working, and a finished turn as done.
+Waiting panes go to Tern's needs-attention inbox, and while Tern is in the
+background they raise a system notification, as Settings › Agents ›
+Notifications says (Needs attention, Turn finished). When several sessions
+share a sandbox, each reports to its own pane. Once a pane reports, Tern
+asks before closing it only while it is working or waiting, so closing an idle
+session no longer asks. `SAND_PROGRAM_STATUS=0` turns the reports off. Other
+terminals get Claude Code's own notifications, as sand passes it the
+terminal's variables.
+
 ### Reading Tern panes
 
 When sand runs in a Tern pane, the agent gets two more tools, from the mod in
@@ -849,6 +866,7 @@ Environment variables:
 | `SAND_TERN_NATIVE` | `0` or `1`: draw sessions natively in Tern or not, over `tern_native`; `--native` and `--no-native` win. `TERN_TSP=0` turns it off too. |
 | `SAND_CONFIRM` | A command that replaces the native dialog that confirms a mount, an allowed host or a pane to read: it is run with the question as its last argument, and exit status 0 approves. |
 | `SAND_TERN_DIALOG` | `0`: in a Tern pane, ask in the system dialog rather than in sand's card (and leave Tern's plugins alone). |
+| `SAND_PROGRAM_STATUS` | `0`: in a Tern pane, do not report the session's status (working, waiting for you, done) to Tern, which raises its notifications by it. |
 | `SAND_TERN` | The `tern` command sand runs on the host for the agent's pane requests and its dialogs (default `tern`). |
 | `SAND_VERSION`, `SAND_INSTALL_DIR` | Read by the install scripts only. |
 
