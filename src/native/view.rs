@@ -249,8 +249,8 @@ pub enum Msg {
     /// A host a tool saw blocked, allowed for this sandbox or put away.
     AllowHost(String),
     DismissHost(String),
-    /// The person's answer to question `index` (a mount, a host).
-    Confirm(usize, bool),
+    /// The person's answer to question `index` (a mount, a host, a command).
+    Confirm(usize, super::ConfirmAnswer),
 }
 
 /// What the session runs in: what the status line shows besides the agent's own facts.
@@ -1316,6 +1316,8 @@ fn confirm_card(index: usize, ask: &super::Confirm) -> Node<Msg> {
         ("download", "info")
     } else if head.contains("mount") {
         ("folder-plus", "warning")
+    } else if head.contains("run a command") {
+        ("play", "warning")
     } else if head.contains("pane") {
         ("terminal", "warning")
     } else {
@@ -1326,20 +1328,25 @@ fn confirm_card(index: usize, ask: &super::Confirm) -> Node<Msg> {
     if !body.is_empty() {
         card = card.child(ui::md(body.join("\n\n")).key("body"));
     }
-    card.child(
-        ui::row()
-            .key("answers")
-            .gap("sm")
-            .child(
-                ui::button(ask.yes.clone())
-                    .key("allow")
-                    .variant("primary")
-                    .size("sm")
-                    .on_click(Msg::Confirm(index, true)),
-            )
-            .child(ui::button(ask.no.clone()).key("deny").size("sm").on_click(Msg::Confirm(index, false))),
-    )
-    .into()
+    let mut answers = ui::row().key("answers").gap("sm").child(
+        ui::button(ask.yes.clone())
+            .key("allow")
+            .variant("primary")
+            .size("sm")
+            .on_click(Msg::Confirm(index, super::ConfirmAnswer::Allow)),
+    );
+    if let Some(alt) = &ask.alt {
+        answers = answers.child(
+            ui::button(alt.clone())
+                .key("pane")
+                .size("sm")
+                .on_click(Msg::Confirm(index, super::ConfirmAnswer::AllowInPane)),
+        );
+    }
+    answers = answers.child(
+        ui::button(ask.no.clone()).key("deny").size("sm").on_click(Msg::Confirm(index, super::ConfirmAnswer::Deny)),
+    );
+    card.child(answers).into()
 }
 
 /// Network access sbx blocked and holds for the person, with its own options.

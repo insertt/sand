@@ -20,10 +20,11 @@
 //
 //   ~/.sand-requests/<id>.json        this mod: { kind: 'status', status, waiting, session, seq }
 //
-// Its tern_ls and tern_capture tools read the panes of the Tern window sand runs
-// in on the host, and tern_run runs a command there in a new pane. They wait for sand's answer (the person is asked before a pane
-// is read), longer than a hook may run, so the MCP server sand ships beside the
-// mod files the request and waits: `node sand.mjs call <tool> <arguments>`.
+// Its host_run, host_capture, host_stop and tern_ls tools run commands on the host (in
+// the background by default, or in a Tern pane when the person chooses that on
+// Tern) and read their output or Tern panes. They wait for sand's answer,
+// longer than a hook may run, so the MCP server sand ships beside the mod
+// files the request and waits: `node sand.mjs call <tool> <arguments>`.
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, SessionState, ToolCallResult } from 'claude-code'
 
@@ -72,41 +73,49 @@ const MOUNT_SCHEMA = {
   required: ['path'],
 }
 const LS_TOOL = 'mcp__sand__tern_ls'
-const CAPTURE_TOOL = 'mcp__sand__tern_capture'
+const CAPTURE_TOOL = 'mcp__sand__host_capture'
 const LS_DESCRIPTION =
   'List the panes of the Tern terminal window the user runs this sandbox from, on their own computer (the host): ' +
   'id, title, session, the program each runs and its directory, and tab by tab how they are laid out: the splits, ' +
-  "each pane's size, which float, and which tern_run opened (usable as its beside). Use it to find a pane to read with tern_capture, " +
-  'such as a server log, a build or a test run the user has open, or to plan where tern_run puts a pane. It reads no pane.'
+  "each pane's size, which float, and which host_run opened (usable as its beside). Use it to find a pane to read with host_capture, " +
+  'such as a server log, a build or a test run the user has open, or to plan where host_run puts a pane if the user chooses to run in a pane. It reads no pane.'
 const CAPTURE_DESCRIPTION =
-  "Read the text a pane of the user's Tern terminal window shows, on the host: a server's log, a build, a test run. " +
-  'Take the id from tern_ls. The user is asked on the host before a pane is read the first time, so this can ' +
-  'take a while; once allowed, the same pane can be read again without asking for the rest of the session. ' +
-  'Without scrollback it returns what the pane shows now; with it, the earlier output too, by default its last 200 lines. ' +
+  'Read output from a host command started by host_run (using its run id, e.g. "run-1") or from a pane of the ' +
+  "user's Tern terminal window (using its numeric pane id from tern_ls or host_run). " +
+  'Background commands and panes opened by host_run can be read immediately without asking again; reading a Tern pane ' +
+  'the user opened asks them once for the session. ' +
+  'Returns the last 200 lines by default for background runs and Tern scrollback (or the visible screen for a Tern pane without scrollback). ' +
   'Ask for only as much as you need with lines and page back with offset; a note before the text says which lines came back.'
 const CAPTURE_SCHEMA = {
   type: 'object',
   properties: {
-    block: { type: 'string', description: 'The pane id, as tern_ls lists it.' },
-    scrollback: { type: 'boolean', description: 'Include the scrollback, not only the visible screen (default false).' },
+    id: { type: 'string', description: 'The run id from host_run (e.g. "run-1") or numeric Tern pane id from tern_ls / host_run.' },
+    scrollback: { type: 'boolean', description: 'For a Tern pane, include the scrollback, not only the visible screen (default false).' },
     lines: {
       type: 'integer',
       minimum: 1,
       description:
-        'How many of the last lines to return (default: all of the screen; 200 with scrollback). Keep it small, such as 50 ' +
-        'for the end of a test run, and ask for more only when they do not show what you need.',
+        'How many of the last lines to return (default: 200 for background runs and Tern scrollback; all visible lines for Tern screen). ' +
+        'Keep it small, such as 50 for the end of a test run, and ask for more only when they do not show what you need.',
     },
     offset: {
       type: 'integer',
       minimum: 0,
       description: 'How many lines before the last the returned ones end (default 0), to page back through a long log.',
     },
-    reason: { type: 'string', description: 'One short sentence on why, shown to the user when they are asked.' },
+    reason: { type: 'string', description: 'One short sentence on why, shown to the user when reading a Tern pane they opened.' },
   },
-  required: ['block'],
+  required: ['id'],
 }
-const RUN_TOOL = 'mcp__sand__tern_run'
-const RUN_DESCRIPTION = "Run a command on the user's own computer (the host), outside this sandbox, in a new pane of their Tern terminal, split below this session (or floating over it), or beside a pane an earlier tern_run opened (layout, beside), to build a layout of panes. Once the command ends, the user's login shell always starts in its pane, so they can look into what it did and go on there. Use it when the work needs something the sandbox does not have: docker or podman (compose up, logs, ps), the user's local servers and their logs, host-only tools, or the user's own environment. The user approves each command in a card in their terminal; it then keeps running there, and the tool returns the pane's id, whose output tern_capture reads (scrollback true for what scrolled away, lines for how much). One plain line, at most 300 characters; prefer commands that observe (logs -f, ps, status) over ones that change things, and say why in reason."
+const RUN_TOOL = 'mcp__sand__host_run'
+const RUN_DESCRIPTION =
+  "Run a command on the user's own computer (the host), outside this sandbox. " +
+  "Use it when the work needs something the sandbox does not have: docker or podman (compose up, logs, ps), " +
+  "the user's local servers and their logs, host-only tools, or the user's own environment. " +
+  'The user approves each command on the host; by default it runs in the background on the host (on Tern, the user can also choose "Run in pane" to open a terminal pane for it). ' +
+  'It waits up to `wait` seconds (default 5, max 30) and returns the exit status and output directly if the command finishes in time; ' +
+  'if it is still running, it returns the id (e.g. "run-1" or a Tern pane id) and any output so far, and you can read more later with host_capture. ' +
+  'One plain line, at most 300 characters; prefer commands that observe (logs, ps, status) over ones that change things, and say why in reason.'
 const RUN_SCHEMA = {
   type: 'object',
   properties: {
@@ -117,34 +126,60 @@ const RUN_SCHEMA = {
         "The directory on the host to run it in: absolute, ~/... for the host user's home, or relative to this " +
         "sandbox's primary workspace (the default). Host paths of mounted directories are the same as in the sandbox.",
     },
+    wait: {
+      type: 'integer',
+      minimum: 0,
+      maximum: 30,
+      description:
+        'Seconds to wait for the command to finish and return its output directly (default 5, max 30; 0 to return immediately without waiting).',
+    },
     layout: {
       type: 'string',
       enum: ['float', 'right', 'down'],
       description:
-        "Where the pane opens: 'down' (the default) or 'right' splits the pane in beside, so it stays next to the " +
-        "conversation; 'float' floats it picture-in-picture over that pane. Float a command whose output only you need " +
-        "and the user will not work in, such as running the tests (mvn test) to read the logs; split for one the user " +
-        "will want to watch or go on in, such as a dev server or commands you run to help them. " +
-        'Splitting panes earlier commands opened builds a layout. A float an earlier tern_run opened over the same pane, ' +
-        "once its command has ended, is reused for the next float rather than opening another (the earlier output stays above).",
+        "Optional Tern pane hint if the user chooses \"Run in pane\": 'down' (default) or 'right' splits the pane in beside; " +
+        "'float' floats it picture-in-picture over that pane. Ignored when run in the background.",
     },
     beside: {
       type: 'string',
       description:
-        'The pane to split or float over: this session (the default) or the id of a pane an earlier tern_run opened. ' +
-        "The user's other panes cannot be used.",
+        'Optional Tern pane id to split or float over if the user chooses "Run in pane": this session (default) or a pane an earlier host_run opened.',
     },
     corner: {
       type: 'string',
       enum: ['tl', 'tr', 'bl', 'br'],
-      description: 'For a floating pane only: the corner it floats in (Tern picks one by default).',
+      description: 'For a floating Tern pane only: the corner it floats in (Tern picks one by default).',
     },
     reason: { type: 'string', description: 'One short sentence on why, shown to the user when they are asked.' },
   },
   required: ['command'],
 }
-/** What the agent is told about the Tern tools, when sand asks in Tern. */
-const HOST_CONTEXT = "# Commands on the user's computer (sand)\n\nYou run inside a sandbox. Commands that need the user's own computer, such as docker or podman (compose up, logs, ps), the user's local servers and their logs, or tools only installed on the host, do not work here. When the work needs one, do not give up and do not ask the user to run it by hand: propose it with the tern_run tool. The user approves each command in a card in their terminal; it then runs on their computer in a new pane split below this session (split panes it opened to lay out several; tern_ls shows the current layout and sizes), with the user's login shell left open there once it ends, and tern_capture with the pane id tern_run returns reads its output. When only you need the output and the user will not work in the pane, such as running the tests to read their logs, float it over this session instead (layout float); split it when the user will want to watch it or go on in it, such as a dev server or commands you run to help them.\n\nThe user may already have such things open: tern_ls lists the panes of their terminal window (servers, logs, builds), and tern_capture reads one after the user allows it once.\n\nKeep tern_run commands to one plain line, prefer ones that observe over ones that change things, and give the reason in a sentence. Do not use these tools to get around a network access or a mount the user declined."
+const STOP_TOOL = 'mcp__sand__host_stop'
+const STOP_DESCRIPTION =
+  "Stop a command host_run started in the background on the user's computer, using its run id (e.g. \"run-1\"), " +
+  'together with what it started. Its output can still be read with host_capture. Use it for a server, a watcher or a ' +
+  'log you follow that you no longer need, or a command that hangs; what still runs is stopped anyway when the session ends. ' +
+  'A command the user chose to run in a Tern pane is not stopped here: the user closes its pane.'
+const STOP_SCHEMA = {
+  type: 'object',
+  properties: { id: { type: 'string', description: 'The run id from host_run (e.g. "run-1").' } },
+  required: ['id'],
+}
+/** What the agent is told about running host commands. */
+const HOST_CONTEXT =
+  "# Commands on the user's computer (sand)\n\n" +
+  "You run inside a sandbox. Commands that need the user's own computer, such as docker or podman (compose up, logs, ps), " +
+  "the user's local servers and their logs, or tools only installed on the host, do not work here. " +
+  'When the work needs one, do not give up and do not ask the user to run it by hand: propose it with the host_run tool. ' +
+  'The user approves each command on the host; by default it runs in the background and returns its output directly if it finishes within the wait window (default 5s, up to 30s). ' +
+  'If it is still running or produces more output, use host_capture with the id host_run returns, and host_stop to stop it once you no longer need it.\n\n' +
+  'Keep host_run commands to one plain line, prefer ones that observe over ones that change things, and give the reason in a sentence. ' +
+  'Do not use these tools to get around a network access or a mount the user declined.'
+
+const TERN_HOST_CONTEXT =
+  `${HOST_CONTEXT}\n\n` +
+  'When the user runs in Tern, the permission card also lets them choose "Run in pane" to open a terminal pane for the command (you can pass layout/beside/corner hints). ' +
+  'The user may already have servers, logs or builds open: tern_ls lists the panes of their Tern window, and host_capture reads one after the user allows it once.'
 
 /** Where sand copies its MCP server, relative to the sandbox home. */
 const MCP_SERVER = '.local/share/sand/mcp/sand.mjs'
@@ -403,13 +438,17 @@ export const register: Register = on => {
       .catch(() => undefined)
     for (const tool of [
       { name: 'tern_ls', description: LS_DESCRIPTION, inputSchema: { type: 'object', properties: {} } },
-      { name: 'tern_capture', description: CAPTURE_DESCRIPTION, inputSchema: CAPTURE_SCHEMA },
+      { name: 'host_capture', description: CAPTURE_DESCRIPTION, inputSchema: CAPTURE_SCHEMA },
     ]) {
       await $.tool.register({ ...tool, isDeferred: false, isReadOnly: true }).catch(() => undefined)
     }
     // Not read-only: it runs a command on the host, once the user allows it there.
     await $.tool
-      .register({ name: 'tern_run', description: RUN_DESCRIPTION, inputSchema: RUN_SCHEMA, isDeferred: false })
+      .register({ name: 'host_run', description: RUN_DESCRIPTION, inputSchema: RUN_SCHEMA, isDeferred: false })
+      .catch(() => undefined)
+    // Not read-only either: it stops a command host_run started.
+    await $.tool
+      .register({ name: 'host_stop', description: STOP_DESCRIPTION, inputSchema: STOP_SCHEMA, isDeferred: false })
       .catch(() => undefined)
     let isBusy = false
     $.clock.every(1500, () => {
@@ -456,12 +495,13 @@ export const register: Register = on => {
   }))
 
   on('tool.call', { tool: CAPTURE_TOOL }, ($, e) => {
-    const block = typeof e.block === 'string' || typeof e.block === 'number' ? String(e.block).trim() : ''
-    if (!/^\d+$/.test(block)) return { deny: 'Give the pane id from tern_ls as `block`.' }
+    const raw = e.id ?? e.block
+    const id = typeof raw === 'string' || typeof raw === 'number' ? String(raw).trim() : ''
+    if (!/^(?:\d+|run-\d+)$/.test(id)) return { deny: 'Give a run id from host_run (e.g. "run-1") or a pane id from tern_ls as `id`.' }
     const reason = typeof e.reason === 'string' ? e.reason.slice(0, 300) : undefined
     const count = (v: unknown) => (typeof v === 'number' && Number.isInteger(v) && v >= 0 ? v : undefined)
     const [lines, offset] = [count(e.lines), count(e.offset)]
-    return ternTool($, 'tern_capture', { block, scrollback: e.scrollback === true, lines, offset, reason })
+    return ternTool($, 'host_capture', { id, scrollback: e.scrollback === true, lines, offset, reason })
   }).catch(() => ({ deny: 'sand could not be asked.' }))
 
   on('tool.call', { tool: RUN_TOOL }, ($, e) => {
@@ -469,9 +509,16 @@ export const register: Register = on => {
     if (command === '') return { deny: 'Give the command to run as `command`.' }
     const cwd = typeof e.cwd === 'string' && e.cwd.trim() !== '' ? e.cwd.trim() : undefined
     const word = (v: unknown) => (typeof v === 'string' || typeof v === 'number') && String(v).trim() !== '' ? String(v).trim() : undefined
+    const wait = typeof e.wait === 'number' && Number.isInteger(e.wait) && e.wait >= 0 ? e.wait : undefined
     const [layout, beside, corner] = [word(e.layout), word(e.beside), word(e.corner)]
     const reason = typeof e.reason === 'string' ? e.reason.slice(0, 300) : undefined
-    return ternTool($, 'tern_run', { command, cwd, layout, beside, corner, reason })
+    return ternTool($, 'host_run', { command, cwd, wait, layout, beside, corner, reason })
+  }).catch(() => ({ deny: 'sand could not be asked.' }))
+
+  on('tool.call', { tool: STOP_TOOL }, ($, e) => {
+    const id = typeof e.id === 'string' ? e.id.trim() : ''
+    if (!/^run-\d+$/.test(id)) return { deny: 'Give a run id from host_run (e.g. "run-1") as `id`.' }
+    return ternTool($, 'host_stop', { id })
   }).catch(() => ({ deny: 'sand could not be asked.' }))
 
   on('session.state', async ($, e, next) => {
@@ -480,11 +527,11 @@ export const register: Register = on => {
     return echoed
   }).catch(($, e, next) => next(e))
 
-  // The agent hears when to use the Tern tools, while sand can ask in Tern.
+  // The agent hears about host_run / host_capture (and Tern panes when in Tern).
   on('prompt.compose', async ($, e, next) => {
     const composed = await next(e)
-    if (!(await asksOnHost($))) return composed
-    return { sections: [...composed.sections, { id: 'sand:host', text: HOST_CONTEXT, scope: 'session' as const }] }
+    const text = (await asksOnHost($)) ? TERN_HOST_CONTEXT : HOST_CONTEXT
+    return { sections: [...composed.sections, { id: 'sand:host', text, scope: 'session' as const }] }
   }).catch(($, e, next) => next(e))
 
   on('tool.call', async ($, e, next) => {

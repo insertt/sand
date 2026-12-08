@@ -1,7 +1,7 @@
 //! Tern panes for the agent, and Tern's own dialog for sand's questions.
 //!
 //! When sand runs in a Tern pane, the agent can ask for the panes of that
-//! window (`tern_ls`) and for the text one of them shows (`tern_capture`).
+//! window (`tern_ls`) and for the text one of them shows (`host_capture`).
 //! sand runs the `tern` command line on the host for it; the sandbox has
 //! neither `tern` nor Tern's socket. Listing shows names alone; reading a
 //! pane is asked about first, once per pane for the session.
@@ -198,16 +198,16 @@ pub fn parse_window(json: &str) -> Option<Window> {
 
 /// The listing the agent reads: tab by tab, how its panes are laid out, one
 /// pane a line with its id first; `started` are the panes the agent's own
-/// commands opened, which tern_run can place new ones beside.
+/// commands opened, which host_run can place new ones beside.
 pub fn listing(window: &Window, own: Option<&str>, started: &HashSet<u64>) -> String {
     if window.panes.is_empty() {
         return "Tern shows no panes in this window.".into();
     }
     let mut out = String::from(
         "Panes of the Tern window sand runs in, tab by tab, laid out as Tern shows them (sizes in columns×rows). \
-         Read one with tern_capture and its id; the user is asked first. tern_run places a new pane beside this \
-         agent's own pane or one marked \"beside\": \"right\" splits it in half side by side, \"down\" in half \
-         one above the other, \"float\" floats over it.\n",
+         Read one with host_capture and its id; the user is asked first. host_run places a new pane beside this \
+         agent's own pane or one marked \"beside\" when the user chooses to run it in a pane: \"right\" splits it in \
+         half side by side, \"down\" in half one above the other, \"float\" floats over it.\n",
     );
     let line = |pane: &Pane| {
         let mut notes = Vec::new();
@@ -215,7 +215,7 @@ pub fn listing(window: &Window, own: Option<&str>, started: &HashSet<u64>) -> St
             notes.push("this agent's own pane".to_string());
         }
         if started.contains(&pane.id) {
-            notes.push("opened by tern_run, usable as beside".into());
+            notes.push("opened by host_run, usable as beside".into());
         }
         if let Some((owner, corner)) = &pane.pip {
             let corner = match corner.as_str() {
@@ -234,7 +234,7 @@ pub fn listing(window: &Window, own: Option<&str>, started: &HashSet<u64>) -> St
             notes.push("exited".into());
         }
         if let Some(program) = &pane.program {
-            // A line break shown as one: tern_run puts the shell after the command on a line of its own.
+            // A line break shown as one: host_run puts the shell after the command on a line of its own.
             notes.push(format!("runs {}", one_line(&program.replace('\n', " \u{21b5} "), 80)));
         }
         if let Some(cwd) = &pane.cwd {
@@ -384,6 +384,7 @@ const CARD_CSS: &str = r#"
   100% { box-shadow: 0 6px 24px rgba(0,0,0,.4); }
 }
 [data-id^="sa-allow-"] { background: var(--ok); border-color: var(--ok); color: #fff; }
+[data-id^="sa-pane-"] { color: var(--ok); box-shadow: inset 0 0 0 1px rgb(from var(--ok) r g b / 45%); }
 [data-id^="sa-deny-"] { color: var(--bad); box-shadow: inset 0 0 0 1px rgb(from var(--bad) r g b / 45%); }
 [data-id^="sa-pill-"] {
   width: 32px; height: 32px; border-radius: 16px;
@@ -475,6 +476,8 @@ struct Card {
     /// What the buttons say.
     yes: String,
     no: String,
+    /// Optional third button for running a command in a Tern pane instead of the background.
+    pane: Option<String>,
 }
 
 impl Card {
@@ -483,11 +486,12 @@ impl Card {
         let paragraphs: Vec<String> =
             question.split("\n\n").map(|p| p.trim().to_string()).filter(|p| !p.is_empty()).collect();
         let first = paragraphs.first().map(String::as_str).unwrap_or_default();
+        let is_run = first.contains("asks to run a command");
         let (icon, head) = if first.contains("nightly image") {
             ("download", "New sandbox image")
         } else if first.contains("asks to mount") {
             ("folder-plus", "Mount a directory")
-        } else if first.contains("asks to run a command") {
+        } else if is_run {
             ("play", "Run a command")
         } else if first.contains("asks to read a Tern pane") {
             ("terminal", "Read a pane")
@@ -501,7 +505,8 @@ impl Card {
             .and_then(|rest| rest.split_once('\''))
             .map(|(name, _)| name.to_string())
             .unwrap_or_default();
-        Self { icon, head, meta, body: paragraphs, yes: "Allow".into(), no: "Deny".into() }
+        let (yes, pane) = if is_run { ("Run".into(), Some("Run in pane".into())) } else { ("Allow".into(), None) };
+        Self { icon, head, meta, body: paragraphs, yes, no: "Deny".into(), pane }
     }
 
     /// The card's node for question `n`, its buttons links the plugin answers.
@@ -517,11 +522,15 @@ impl Card {
             json!({ "id": id, "k": "button", "p": p })
         };
         let end = format!("sa-end-{n}");
-        let mut children = vec![json!({ "id": end, "k": "row", "p": { "gap": "sm" }, "c": [
+        let mut actions = vec![
             button(&format!("sa-min-{n}"), "", "minimize", "quiet", "hide"),
             button(&format!("sa-deny-{n}"), &self.no, "x", "quiet", "deny"),
-            button(&format!("sa-allow-{n}"), &self.yes, "check", "primary", "allow"),
-        ] })];
+        ];
+        if let Some(label) = &self.pane {
+            actions.push(button(&format!("sa-pane-{n}"), label, "terminal", "quiet", "pane"));
+        }
+        actions.push(button(&format!("sa-allow-{n}"), &self.yes, "check", "primary", "allow"));
+        let mut children = vec![json!({ "id": end, "k": "row", "p": { "gap": "sm" }, "c": actions })];
         for (i, paragraph) in self.body.iter().enumerate() {
             let id = format!("sa-p{i}-{n}");
             children.push(if let Some(command) = paragraph.strip_prefix("$ ") {
@@ -578,14 +587,24 @@ fn token() -> Option<String> {
 /// Tern allows over a program on the alternate screen; the plugin's styles
 /// keep the program in sight under it and let the pointer through to it.
 pub fn ask_in_tern(question: &str) -> Option<Answer> {
+    let card = Card::of(question);
     // Not answered in time counts as denied.
-    let said = ask_in_tern_with(question, "Allow", "Deny")?;
-    Some(if said == Some(true) { Answer::Allow } else { Answer::Deny })
+    let said = ask_in_tern_card(question, card)?;
+    Some(match said.as_deref() {
+        Some("allow") => Answer::Allow,
+        Some("pane") => Answer::AllowInPane,
+        _ => Answer::Deny,
+    })
 }
 
 /// [`ask_in_tern`] with buttons that say `yes` and `no`: `Some(None)` when the
 /// question was not answered in time.
 pub fn ask_in_tern_with(question: &str, yes: &str, no: &str) -> Option<Option<bool>> {
+    let card = Card { yes: yes.to_string(), no: no.to_string(), pane: None, ..Card::of(question) };
+    Some(ask_in_tern_card(question, card)?.map(|said| said == "allow"))
+}
+
+fn ask_in_tern_card(question: &str, card: Card) -> Option<Option<String>> {
     if !asks_in_tern() || !cfg!(unix) {
         return None;
     }
@@ -599,7 +618,6 @@ pub fn ask_in_tern_with(question: &str, yes: &str, no: &str) -> Option<Option<bo
     let _ = fs::remove_file(&view);
     let hex: String = ask.to_str()?.bytes().map(|b| format!("{b:02x}")).collect();
     let link = move |said: &str| format!("sand-answer://{said}/{token}/{hex}");
-    let card = Card { yes: yes.to_string(), no: no.to_string(), ..Card::of(question) };
     let opened = board().show(&card.node(n, &link), true);
     if opened {
         // Tern's inbox, and a notification while its window is in the background.
@@ -636,7 +654,7 @@ pub fn ask_in_tern_with(question: &str, yes: &str, no: &str) -> Option<Option<bo
     for file in [&ask, &answer, &view] {
         let _ = fs::remove_file(file);
     }
-    Some(said?.map(|said| said.trim() == "allow"))
+    Some(said?.map(|said| said.trim().to_string()))
 }
 
 /// The one surface in sand's pane that shows every open question: the cards
@@ -812,14 +830,14 @@ mod tests {
         assert_eq!(lines[2], "    - one above the other, top 50% / bottom 50%:");
         assert!(
             lines[3]
-                .starts_with("      - 77: \u{201c}npm run dev\u{201d} 140×40 [opened by tern_run, usable as beside")
+                .starts_with("      - 77: \u{201c}npm run dev\u{201d} 140×40 [opened by host_run, usable as beside")
         );
         assert!(lines[4].starts_with("      - 78: \u{201c}logs\u{201d} 140×40"), "{tab}");
         assert!(!lines[4].contains("beside"), "the user's pane is not offered: {tab}");
         assert!(lines[4].contains("runs /bin/zsh -lc 'make \u{21b5} exec /bin/zsh -l'"), "{tab}");
         assert!(
             lines[5].starts_with(
-                "  - 90: \u{201c}untitled\u{201d} 70×40 [opened by tern_run, usable as beside, \
+                "  - 90: \u{201c}untitled\u{201d} 70×40 [opened by host_run, usable as beside, \
                  floating over 10 in the bottom right corner"
             ),
             "{tab}"
@@ -901,6 +919,13 @@ mod tests {
         assert_eq!(mount.head, "Mount a directory");
         assert_eq!(mount.node(7, &|s| s.to_string())["c"][3]["k"], "code");
         assert_eq!(Card::of("Sandbox 'x' asks to read a Tern pane:\n\nx").head, "Read a pane");
+
+        let run = Card::of("Sandbox 'x' asks to run a command on this computer:\n\n$ docker ps\n\nRun it?");
+        assert_eq!((run.head, run.yes.as_str(), run.pane.as_deref()), ("Run a command", "Run", Some("Run in pane")));
+        let run_buttons = &run.node(9, &|said| format!("sand-answer://{said}/t/00"))["c"][0]["c"];
+        assert_eq!(run_buttons.as_array().unwrap().len(), 4);
+        assert_eq!(run_buttons[2]["p"]["href"], "sand-answer://pane/t/00");
+        assert_eq!(run_buttons[3]["p"]["href"], "sand-answer://allow/t/00");
     }
 
     #[test]

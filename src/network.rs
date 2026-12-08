@@ -31,7 +31,7 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -118,6 +118,11 @@ pub fn settings(sandbox_home: &str) -> Value {
 }
 
 const POLL: Duration = Duration::from_millis(500);
+/// Faster poll while any `host_run` command is waiting to finish so short commands return quickly.
+const WAIT_POLL: Duration = Duration::from_millis(50);
+/// Default and maximum seconds `host_run` waits for a command to finish before returning.
+const DEFAULT_RUN_WAIT: u64 = 5;
+const MAX_RUN_WAIT: u64 = 30;
 const PENDING_EVERY: Duration = Duration::from_secs(3);
 /// A request this young that does not parse may still be being written.
 const WRITE_GRACE: Duration = Duration::from_secs(2);
@@ -154,7 +159,7 @@ pub struct Approval {
     pub options: Vec<Choice>,
 }
 
-#[derive(Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 struct Request {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     kind: Option<String>,
@@ -172,24 +177,30 @@ struct Request {
     /// For a mount: why the agent asks, shown in the dialog as its words.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     reason: Option<String>,
-    /// For a Tern capture: the pane's id, as `tern_ls` listed it, and whether
-    /// to read its scrollback too.
+    /// For `host_capture`: a background run id (`run-N`) or Tern pane id (`tern_ls`);
+    /// for `host_stop`: a background run id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    id: Option<String>,
+    /// Legacy alias for `id` (Tern pane id).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     block: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     scrollback: Option<bool>,
-    /// For a Tern capture: how many of the pane's last lines to return, and how
-    /// many lines before the last they end, to page back through a long log.
+    /// For `host_capture`: how many of the last lines to return, and how many
+    /// lines before the last they end, to page back through a long log.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     lines: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     offset: Option<u64>,
-    /// For a command to run in a Tern pane on the host (`path` is its directory).
+    /// For a command to run on the host (`path` is its directory).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     command: Option<String>,
-    /// For a command: where its pane opens, "down" (a split, the default),
-    /// "right" (a split) or "float" (picture in picture); beside which pane (sand's
-    /// own, or one an earlier command opened); and a float's corner (tl, tr, bl, br).
+    /// For `host_run`: seconds to wait for the command to finish before returning (0..=30).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    wait: Option<u64>,
+    /// Optional Tern pane hints if the user chooses to run the command in a pane:
+    /// "down" (the default), "right" or "float"; beside which pane (sand's own,
+    /// or one an earlier command opened); and a float's corner (tl, tr, bl, br).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     layout: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -245,6 +256,8 @@ impl Outcome {
 #[derive(Debug, PartialEq)]
 pub enum Answer {
     Allow,
+    /// Allowed, and the person chose to open it in a Tern pane instead of running in the background.
+    AllowInPane,
     Deny,
     /// No dialog could be shown, and why.
     Unavailable(String),
@@ -608,6 +621,8 @@ pub struct Bridge {
     stop: Arc<AtomicBool>,
     summary: Arc<Mutex<Summary>>,
     inline: Option<Inline>,
+    /// The worker's background host commands, stopped when the session ends.
+    jobs: Jobs,
 }
 
 impl Bridge {
@@ -636,6 +651,7 @@ impl Bridge {
             let (sbx, sandbox) = (sbx.clone(), sandbox.clone());
             Box::new(move |hosts| crate::policy::blocked_lately(&sbx, &sandbox, hosts, BLOCKED_WITHIN))
         };
+        let jobs = Jobs::default();
         let mut worker = Worker {
             sbx,
             seen,
@@ -659,6 +675,8 @@ impl Bridge {
             readable: HashSet::new(),
             started: HashSet::new(),
             floats: HashMap::new(),
+            jobs: jobs.clone(),
+            waiting: Vec::new(),
             runs: 0,
             inline: inline.clone(),
         };
@@ -674,10 +692,10 @@ impl Bridge {
             worker.reset();
             while !flag.load(Ordering::Relaxed) {
                 worker.round(&flag);
-                thread::sleep(POLL);
+                thread::sleep(if worker.waiting.is_empty() { POLL } else { WAIT_POLL });
             }
         });
-        Self { stop, summary, inline }
+        Self { stop, summary, inline, jobs }
     }
 
     /// Stops answering and says what was allowed.
@@ -686,6 +704,8 @@ impl Bridge {
         if let Some(inline) = &self.inline {
             inline.close();
         }
+        // Here, not in the worker: it is not joined, and sand may exit before it next looks.
+        self.jobs.stop_all();
         std::mem::take(&mut *self.summary.lock().unwrap_or_else(PoisonError::into_inner))
     }
 }
@@ -725,9 +745,185 @@ struct Worker {
     /// Of those, the panes that float, which a later floating command may reuse
     /// once theirs has ended; and how many commands sand ran, to name their files.
     floats: HashMap<u64, Float>,
+    /// Host commands running (or finished) directly in the background, keyed by `run-N`.
+    jobs: Jobs,
+    /// `host_run` requests waiting up to their deadline for completion before returning output.
+    waiting: Vec<PendingRun>,
     runs: u64,
     /// The question asked in the agent's UI, which the mod answers.
     inline: Option<Inline>,
+}
+
+/// Exit status of a background host command.
+#[derive(Clone, Debug)]
+struct ExitInfo {
+    code: Option<i32>,
+    success: bool,
+}
+
+impl ExitInfo {
+    fn summary(&self) -> String {
+        match self.code {
+            Some(code) => format!("exited with status {code}"),
+            None if self.success => "exited".into(),
+            None => "terminated by signal".into(),
+        }
+    }
+}
+
+/// A host command running (or finished) in the background without a pane.
+#[derive(Clone)]
+struct BackgroundJob {
+    command: String,
+    dir: String,
+    output: PathBuf,
+    status: Arc<Mutex<Option<ExitInfo>>>,
+    /// Its process id; on Unix also its process group's, which holds what it started.
+    pid: u32,
+}
+
+/// The most of a background command's output read at once: a long-running
+/// command's log is not read whole to show its end.
+const MAX_RUN_READ: u64 = 4 << 20;
+
+impl BackgroundJob {
+    fn exit(&self) -> Option<ExitInfo> {
+        self.status.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// The end of its output, at most `MAX_RUN_READ` bytes from the first whole
+    /// line; and whether earlier output was left out.
+    fn read_tail(&self) -> (String, bool) {
+        let Ok(mut file) = fs::File::open(&self.output) else { return (String::new(), false) };
+        let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+        let start = len.saturating_sub(MAX_RUN_READ);
+        if start > 0 && file.seek(SeekFrom::Start(start)).is_err() {
+            return (String::new(), false);
+        }
+        let mut bytes = Vec::new();
+        let _ = file.take(MAX_RUN_READ).read_to_end(&mut bytes);
+        let mut text = String::from_utf8_lossy(&bytes).into_owned();
+        if start > 0
+            && let Some(newline) = text.find('\n')
+        {
+            text.drain(..=newline);
+        }
+        (text, start > 0)
+    }
+
+    /// Stops the command and what it started: asks them to end, or with
+    /// `force` ends them at once (on Windows always at once).
+    fn stop(&self, force: bool) {
+        // Its own process group (`process_group(0)`), even once the shell has
+        // ended: what it left running in the background is still in it.
+        #[cfg(unix)]
+        let _ = Command::new("kill")
+            .args(["-s", if force { "KILL" } else { "TERM" }, "--", &format!("-{}", self.pid)])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        // Its process tree, only while cmd runs: once it has ended, its id may name another process.
+        #[cfg(windows)]
+        if self.exit().is_none() {
+            let _ = force;
+            let _ = Command::new("taskkill")
+                .args(["/T", "/F", "/PID", &self.pid.to_string()])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
+
+    /// Stops it, and waits until it has ended: a moment after asking, then
+    /// a moment after ending it at once. Whether it has.
+    fn stop_and_wait(&self, asked: Duration) -> bool {
+        for (force, within) in [(false, asked), (true, Duration::from_secs(1))] {
+            self.stop(force);
+            let deadline = Instant::now() + within;
+            while self.exit().is_none() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(20));
+            }
+            if self.exit().is_some() {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// The background host commands of a session, keyed by `run-N`: shared with
+/// the `Bridge`, which stops them when the session ends.
+#[derive(Clone, Default)]
+struct Jobs(Arc<Mutex<HashMap<String, BackgroundJob>>>);
+
+impl Jobs {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, BackgroundJob>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn get(&self, id: &str) -> Option<BackgroundJob> {
+        self.lock().get(id).cloned()
+    }
+
+    fn insert(&self, id: String, job: BackgroundJob) {
+        self.lock().insert(id, job);
+    }
+
+    /// Stops every command, and removes their output.
+    fn stop_all(&self) {
+        let jobs: Vec<BackgroundJob> = self.lock().drain().map(|(_, job)| job).collect();
+        for job in &jobs {
+            job.stop(false);
+        }
+        // A moment for them to end, then they are ended at once: on Windows a
+        // file still open cannot be removed.
+        for force in [false, true] {
+            if force {
+                for job in jobs.iter().filter(|job| job.exit().is_none()) {
+                    job.stop(true);
+                }
+            }
+            let deadline = Instant::now() + Duration::from_secs(1);
+            while jobs.iter().any(|job| job.exit().is_none()) && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
+        for job in &jobs {
+            let _ = fs::remove_file(&job.output);
+        }
+    }
+}
+
+/// A `host_run` request waiting up to `deadline` for completion before
+/// returning its output.
+struct PendingRun {
+    /// Request file id (writes `results/<id>.json`).
+    id: String,
+    request: Request,
+    deadline: Instant,
+    kind: PendingKind,
+}
+
+enum PendingKind {
+    Background {
+        run_id: String,
+    },
+    Pane {
+        block: u64,
+        command: String,
+        dir: String,
+        done: PathBuf,
+        size: String,
+        placed: String,
+        reused: bool,
+        whose: String,
+    },
+}
+
+enum RunOutcome {
+    Immediate(Outcome),
+    /// Boxed: a waiting run holds its whole request.
+    Pending(Box<PendingRun>),
 }
 
 /// A floating pane an agent's command opened.
@@ -749,6 +945,15 @@ impl Worker {
         let _ = fs::create_dir_all(&self.inbox);
         let _ = fs::create_dir_all(self.dir.join("results"));
         let _ = fs::remove_file(self.dir.join("pending.json"));
+        // Output of background commands of an earlier session that ended without
+        // removing it: only the session leading the sandbox runs them.
+        if let Ok(entries) = fs::read_dir(self.dirs.sandbox_dir(&self.sandbox).join("runs")) {
+            for path in entries.flatten().map(|e| e.path()) {
+                if path.extension().is_some_and(|x| x == "out") {
+                    let _ = fs::remove_file(path);
+                }
+            }
+        }
     }
 
     fn round(&mut self, stop: &AtomicBool) {
@@ -795,13 +1000,15 @@ impl Worker {
                 told(&asked, &outcome);
             }
         }
+        self.poll_waiting();
         for (id, path) in self.requests().into_iter().take(PER_ROUND) {
             if stop.load(Ordering::Relaxed) {
                 return;
             }
-            let Some(outcome) = self.take(&path) else { continue };
+            let Some(outcome) = self.take(&id, &path) else { continue };
             let _ = write_json(&self.dir.join("results").join(format!("{id}.json")), &outcome);
         }
+        self.poll_waiting();
         self.expire_results();
     }
 
@@ -842,8 +1049,9 @@ impl Worker {
         found.into_iter().map(|(_, id, path)| (id, path)).collect()
     }
 
-    /// Reads, answers and removes one request; `None` while it may still be being written.
-    fn take(&mut self, path: &Path) -> Option<Outcome> {
+    /// Reads, answers and removes one request; `None` while it may still be being written
+    /// or while a `host_run` is waiting up to its bounded window to return output.
+    fn take(&mut self, id: &str, path: &Path) -> Option<Outcome> {
         let text = read_plain_file(path).unwrap_or_default();
         let request = match serde_json::from_str::<Request>(&text) {
             Ok(request) => request,
@@ -861,6 +1069,18 @@ impl Worker {
         if request.kind.as_deref() == Some("status") {
             self.pass_status(&request);
             return None;
+        }
+        if request.kind.as_deref() == Some("host_run") {
+            return match self.answer_host_run(id, &request) {
+                RunOutcome::Immediate(outcome) => {
+                    self.record(&request, &outcome);
+                    Some(outcome)
+                }
+                RunOutcome::Pending(pending) => {
+                    self.waiting.push(*pending);
+                    None
+                }
+            };
         }
         let outcome = self.answer(&request);
         // A check asks nothing of the person and changes nothing.
@@ -893,13 +1113,11 @@ impl Worker {
                     _ => Outcome::failed("sand no longer asks that question".into()),
                 };
             }
-            Some("tern_capture") => {
-                let block = request.block.as_deref().unwrap_or_default();
-                return self.answer_tern_capture(block, request);
+            Some("host_capture") => {
+                let target = request.id.as_deref().or(request.block.as_deref()).unwrap_or_default();
+                return self.answer_host_capture(target, request);
             }
-            Some("tern_run") => {
-                return self.answer_tern_run(request);
-            }
+            Some("host_stop") => return self.answer_host_stop(request.id.as_deref().unwrap_or_default().trim()),
             Some("blocked") => {
                 let confirmed = self.check_blocked(request.hosts.as_deref().unwrap_or_default());
                 let text = serde_json::to_string(&confirmed).unwrap_or_else(|_| "[]".into());
@@ -993,7 +1211,7 @@ impl Worker {
         }
         question.push_str("\n\nMount it?");
         match if confirmed { Answer::Allow } else { (self.confirm)(&question) } {
-            Answer::Allow => {}
+            Answer::Allow | Answer::AllowInPane => {}
             Answer::Deny => {
                 self.declined.insert(key, Instant::now());
                 return Outcome::done(format!("mounting {shown}: declined on the host"));
@@ -1036,57 +1254,104 @@ impl Worker {
         }
     }
 
-    /// Runs a command on the host, outside the sandbox, in a new Tern pane split
-    /// beside sand's or floating over it (or beside a pane an earlier command
-    /// opened, so the agent can build a layout), once the person allowed it: every
-    /// command is asked about, and the agent may then read the pane it runs in.
-    /// The user's login shell always follows the command in its pane, so they can
-    /// look into what it did and go on there.
-    fn answer_tern_run(&mut self, request: &Request) -> Outcome {
-        let (Some(_), Some(own)) = (&self.tern, self.own_pane.clone()) else { return not_in_tern() };
+    /// Polls any `host_run` requests waiting for their command to finish (or hit
+    /// their bounded wait deadline) and writes their results when ready.
+    fn poll_waiting(&mut self) {
+        if self.waiting.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let pending = std::mem::take(&mut self.waiting);
+        let mut still = Vec::new();
+        for item in pending {
+            let ready = match &item.kind {
+                PendingKind::Background { run_id } => {
+                    let exit = self.jobs.get(run_id).and_then(|j| j.exit());
+                    if exit.is_some() || now >= item.deadline {
+                        Some(self.format_background_run(run_id, exit))
+                    } else {
+                        None
+                    }
+                }
+                PendingKind::Pane { block, command, dir, done, size, placed, reused, whose } => {
+                    let finished = done.is_file();
+                    if finished || now >= item.deadline {
+                        let exit_code = finished
+                            .then(|| fs::read_to_string(done).ok().and_then(|s| s.trim().parse::<i32>().ok()))
+                            .flatten();
+                        Some(self.format_pane_run(
+                            *block, command, dir, size, placed, *reused, whose, finished, exit_code, true,
+                        ))
+                    } else {
+                        None
+                    }
+                }
+            };
+            if let Some(outcome) = ready {
+                self.record(&item.request, &outcome);
+                let _ = write_json(&self.dir.join("results").join(format!("{}.json", item.id)), &outcome);
+            } else {
+                still.push(item);
+            }
+        }
+        self.waiting = still;
+    }
+
+    /// Runs a command on the host, outside the sandbox, once the person allows it.
+    /// By default it runs directly in the background on the host; on Tern the
+    /// permission prompt also offers "Run in pane", which opens a split/float pane
+    /// with the user's login shell left open after the command ends.
+    fn answer_host_run(&mut self, req_id: &str, request: &Request) -> RunOutcome {
         let command = request.command.as_deref().unwrap_or_default().trim();
         let (dir, reason) = (request.path.as_deref(), request.reason.as_deref());
         if let Err(why) = runnable(command) {
-            return Outcome::failed(format!("sand does not run that command: {why}"));
+            return RunOutcome::Immediate(Outcome::failed(format!("sand does not run that command: {why}")));
         }
+        let wait = request.wait.unwrap_or(DEFAULT_RUN_WAIT).min(MAX_RUN_WAIT);
         let given = |v: &Option<String>| v.as_deref().map(str::trim).filter(|v| !v.is_empty()).map(str::to_string);
-        // A split unless the agent asks for a float: the pane stays beside the conversation.
+        // Optional Tern pane placement hints (used only if the person chooses "Run in pane").
         let direction = match given(&request.layout).as_deref() {
             None | Some("down") => Some("down".to_string()),
             Some("float") => None,
             Some("right") => Some("right".to_string()),
             Some(other) => {
-                return Outcome::failed(format!("'{}' is not a pane layout (float, right or down)", one_line(other)));
+                return RunOutcome::Immediate(Outcome::failed(format!(
+                    "'{}' is not a pane layout (float, right or down)",
+                    one_line(other)
+                )));
             }
         };
         let corner = match (given(&request.corner), &direction) {
             (None, _) => None,
-            (Some(_), Some(_)) => return Outcome::failed("only a floating pane has a corner".into()),
+            (Some(_), Some(_)) => {
+                return RunOutcome::Immediate(Outcome::failed("only a floating pane has a corner".into()));
+            }
             (Some(c), None) if ["tl", "tr", "bl", "br"].contains(&c.as_str()) => Some(c),
             (Some(c), None) => {
-                return Outcome::failed(format!("'{}' is not a corner (tl, tr, bl or br)", one_line(&c)));
+                return RunOutcome::Immediate(Outcome::failed(format!(
+                    "'{}' is not a corner (tl, tr, bl or br)",
+                    one_line(&c)
+                )));
             }
         };
         // Only sand's pane or one the agent's own commands opened: the user's other panes are left alone.
-        let target = match given(&request.beside) {
-            None => own.clone(),
-            Some(b) if b == own => own.clone(),
-            Some(b) => match b.parse::<u64>() {
-                Ok(id) if self.started.contains(&id) => b,
-                _ => {
-                    return Outcome::failed(format!(
-                        "'{}' is not a pane sand can place a command beside: give sand's own, the default, \
-                         or one an earlier tern_run opened",
-                        one_line(&b)
-                    ));
-                }
-            },
-        };
-        let whose = if target == own { "sand's".to_string() } else { format!("pane {target}") };
-        let placed = match &direction {
-            None => format!("floating over {whose}"),
-            Some(d) if d == "right" => format!("split to the right of {whose}"),
-            Some(_) => format!("split below {whose}"),
+        let target = if let Some(own) = self.own_pane.clone() {
+            match given(&request.beside) {
+                None => Some(own),
+                Some(b) if b == own => Some(own),
+                Some(b) => match b.parse::<u64>() {
+                    Ok(id) if self.started.contains(&id) => Some(b),
+                    _ => {
+                        return RunOutcome::Immediate(Outcome::failed(format!(
+                            "'{}' is not a pane sand can place a command beside: give sand's own, the default, \
+                             or one an earlier host_run opened",
+                            one_line(&b)
+                        )));
+                    }
+                },
+            }
+        } else {
+            None
         };
         // Relative directories are taken from the primary workspace, as mounts are.
         let state = crate::state::load(&self.dirs, &self.sandbox).ok().flatten();
@@ -1095,7 +1360,7 @@ impl Worker {
         let dir = match dir.map(str::trim).filter(|d| !d.is_empty()) {
             None => base,
             Some(d) if d.chars().any(char::is_control) => {
-                return Outcome::failed("that is not a directory path".into());
+                return RunOutcome::Immediate(Outcome::failed("that is not a directory path".into()));
             }
             Some("~") => self.dirs.home.clone(),
             Some(d) => match d.strip_prefix("~/") {
@@ -1104,21 +1369,19 @@ impl Worker {
             },
         };
         let Some(dir) = dunce::canonicalize(&dir).ok().filter(|d| d.is_dir()) else {
-            return Outcome::failed(format!("{} is not a directory", dir.display()));
+            return RunOutcome::Immediate(Outcome::failed(format!("{} is not a directory", dir.display())));
         };
         let shown = dir.display().to_string();
         let key = format!("run:{shown}:{command}");
         if self.declined.get(&key).is_some_and(|at| at.elapsed() < DECLINE_COOLDOWN) {
-            return Outcome::done(format!("running `{command}`: declined on the host a moment ago"));
+            return RunOutcome::Immediate(Outcome::done(format!(
+                "running `{command}`: declined on the host a moment ago"
+            )));
         }
-        // A float an earlier command opened over the same pane, once that command
-        // has ended, takes this one rather than a new float piling up over it.
-        let reuse = if direction.is_none() { self.idle_float(&target, corner.as_deref()) } else { None };
-        let place = match reuse {
-            None => format!("in a new pane {placed}, then leaves your login shell open there"),
-            Some(id) => {
-                format!("in pane {id}, floating over {whose}, where an earlier command of the agent's has ended")
-            }
+        let place = if self.tern.is_some() && self.own_pane.is_some() {
+            "in the background (or choose Run in pane to open a Tern pane)"
+        } else {
+            "in the background"
         };
         let mut question = format!(
             "Sandbox '{}' asks to run a command on this computer, outside the sandbox:\n\n$ {command}\n\n\
@@ -1130,35 +1393,204 @@ impl Worker {
         }
         question.push_str("\n\nRun it?");
         match (self.confirm)(&question) {
-            Answer::Allow => {}
+            Answer::Allow => self.start_background_run(req_id, request, command, &dir, &shown, wait),
+            Answer::AllowInPane => {
+                if let (Some(_), Some(own), Some(target)) = (&self.tern, self.own_pane.clone(), target) {
+                    self.start_pane_run(req_id, request, command, &shown, direction, corner, own, target, wait)
+                } else {
+                    self.start_background_run(req_id, request, command, &dir, &shown, wait)
+                }
+            }
             Answer::Deny => {
                 self.declined.insert(key, Instant::now());
-                return Outcome::done(format!("running `{command}`: declined on the host"));
+                RunOutcome::Immediate(Outcome::done(format!("running `{command}`: declined on the host")))
             }
-            Answer::Unavailable(why) => {
-                return Outcome::failed(format!("sand could not ask on the host ({why}); nothing was run"));
+            Answer::Unavailable(why) => RunOutcome::Immediate(Outcome::failed(format!(
+                "sand could not ask on the host ({why}); nothing was run"
+            ))),
+        }
+    }
+
+    /// Starts a command directly on the host in the background (no terminal pane),
+    /// capturing combined stdout and stderr to a file readable by `host_capture`.
+    fn start_background_run(
+        &mut self,
+        req_id: &str,
+        request: &Request,
+        command: &str,
+        dir: &Path,
+        shown: &str,
+        wait: u64,
+    ) -> RunOutcome {
+        let runs = self.dirs.sandbox_dir(&self.sandbox).join("runs");
+        if let Err(err) = fs::create_dir_all(&runs) {
+            return RunOutcome::Immediate(Outcome::failed(format!("sand could not prepare run directory: {err}")));
+        }
+        self.runs += 1;
+        let run_id = format!("run-{}", self.runs);
+        let output = runs.join(format!("{}-{}.out", std::process::id(), self.runs));
+        let out = match fs::File::create(&output) {
+            Ok(f) => f,
+            Err(err) => {
+                return RunOutcome::Immediate(Outcome::failed(format!("sand could not create output file: {err}")));
+            }
+        };
+        let err = match out.try_clone() {
+            Ok(f) => f,
+            Err(err) => {
+                return RunOutcome::Immediate(Outcome::failed(format!("sand could not clone output file: {err}")));
+            }
+        };
+        #[cfg(unix)]
+        let mut cmd = {
+            use std::os::unix::process::CommandExt;
+            let shell = std::env::var("SHELL").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "/bin/sh".into());
+            let mut c = Command::new(shell);
+            c.args(["-lc", command]);
+            // A process group of its own, which `BackgroundJob::stop` ends whole.
+            c.process_group(0);
+            c
+        };
+        // As typed at cmd's prompt: quoted as other programs' arguments are, its
+        // quotes would reach cmd as `\"`. With /S cmd takes off only the outer pair.
+        #[cfg(windows)]
+        let mut cmd = {
+            use std::os::windows::process::CommandExt;
+            let mut c = Command::new("cmd");
+            c.args(["/S", "/C"]).raw_arg(format!("\"{command}\""));
+            c
+        };
+        let mut child =
+            match cmd.current_dir(dir).stdin(Stdio::null()).stdout(Stdio::from(out)).stderr(Stdio::from(err)).spawn() {
+                Ok(child) => child,
+                Err(err) => {
+                    return RunOutcome::Immediate(Outcome::failed(format!(
+                        "could not start command on the host: {err}"
+                    )));
+                }
+            };
+        let pid = child.id();
+        let status: Arc<Mutex<Option<ExitInfo>>> = Arc::new(Mutex::new(None));
+        let done = status.clone();
+        thread::spawn(move || {
+            let info = match child.wait() {
+                Ok(s) => ExitInfo { code: s.code(), success: s.success() },
+                Err(_) => ExitInfo { code: None, success: false },
+            };
+            *done.lock().unwrap_or_else(PoisonError::into_inner) = Some(info);
+        });
+        self.jobs.insert(
+            run_id.clone(),
+            BackgroundJob { command: command.to_string(), dir: shown.to_string(), output, status, pid },
+        );
+        if wait == 0 {
+            return RunOutcome::Immediate(self.format_background_run(&run_id, None));
+        }
+        RunOutcome::Pending(Box::new(PendingRun {
+            id: req_id.to_string(),
+            request: request.clone(),
+            deadline: Instant::now() + Duration::from_secs(wait),
+            kind: PendingKind::Background { run_id },
+        }))
+    }
+
+    fn format_background_run(&self, run_id: &str, exit: Option<ExitInfo>) -> Outcome {
+        let Some(job) = self.jobs.get(run_id) else {
+            return Outcome::failed(format!("no host command '{run_id}' is known in this session"));
+        };
+        let (raw, _) = job.read_tail();
+        let (picked, which) = panes::window(&raw, Some(panes::DEFAULT_CAPTURE_LINES), 0);
+        let (shown, cut) = panes::tail(&picked, panes::MAX_CAPTURE);
+        let mut extra = String::new();
+        if let Some(which) = which {
+            extra.push_str(&format!("\n{which}"));
+        }
+        if cut {
+            extra.push_str(&format!("\n[truncated to last {} KiB]", panes::MAX_CAPTURE / 1024));
+        }
+        match exit {
+            Some(info) => {
+                let status = info.summary();
+                let msg = format!("ran `{}` ({run_id}, {status})", job.command);
+                if shown.is_empty() {
+                    Outcome::read(
+                        msg,
+                        format!(
+                            "Ran `{}` in {} on the user's computer (id \"{run_id}\"), {status} (no output).",
+                            job.command, job.dir
+                        ),
+                    )
+                } else {
+                    let more = if !extra.is_empty() {
+                        format!(" Read earlier lines with host_capture and id \"{run_id}\".")
+                    } else {
+                        String::new()
+                    };
+                    Outcome::read(
+                        msg,
+                        format!(
+                            "Ran `{}` in {} on the user's computer (id \"{run_id}\"), {status}.{more}{extra}\n{shown}",
+                            job.command, job.dir
+                        ),
+                    )
+                }
+            }
+            None => {
+                let msg = format!("started `{}` in the background ({run_id})", job.command);
+                let header = format!(
+                    "Started `{}` in {} in the background on the user's computer (id \"{run_id}\"). \
+                     It is still running; read its output with host_capture and id \"{run_id}\".",
+                    job.command, job.dir
+                );
+                if shown.is_empty() {
+                    Outcome::read(msg, header)
+                } else {
+                    Outcome::read(msg, format!("{header}{extra}\n{shown}"))
+                }
             }
         }
-        let Some(tern) = &self.tern else { return not_in_tern() };
+    }
+
+    /// Starts a command in a Tern pane (split or floating) when the person chose
+    /// "Run in pane" on Tern's prompt.
+    #[allow(clippy::too_many_arguments)]
+    fn start_pane_run(
+        &mut self,
+        req_id: &str,
+        request: &Request,
+        command: &str,
+        shown: &str,
+        direction: Option<String>,
+        corner: Option<String>,
+        own: String,
+        target: String,
+        wait: u64,
+    ) -> RunOutcome {
+        let whose = if target == own { "sand's".to_string() } else { format!("pane {target}") };
+        let placed = match &direction {
+            None => format!("floating over {whose}"),
+            Some(d) if d == "right" => format!("split to the right of {whose}"),
+            Some(_) => format!("split below {whose}"),
+        };
+        // A float an earlier command opened over the same pane, once that command
+        // has ended, takes this one rather than a new float piling up over it.
+        let reuse = if direction.is_none() { self.idle_float(&target, corner.as_deref()) } else { None };
         // The user's login shell, so that what they run in their own panes (docker, podman, …) is found.
         let shell = std::env::var("SHELL").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "/bin/sh".into());
         let q = |p: &Path| crate::sbx::shell_quote(&p.display().to_string());
-        // Where a float's script says that its command has ended.
+        // Where the pane's script records its exit code once the command has ended.
         let runs = self.dirs.sandbox_dir(&self.sandbox).join("runs");
         self.runs += 1;
         let done = runs.join(format!("{}-{}.done", std::process::id(), self.runs));
         let marked = fs::create_dir_all(&runs).is_ok();
         if let Some(id) = reuse {
-            return self.run_in_float(id, command, &shown, &done, &own, &whose);
+            return self.run_in_float(req_id, request, id, command, shown, &done, &own, &whose, wait);
         }
+        let Some(tern) = &self.tern else { return RunOutcome::Immediate(not_in_tern()) };
         let side = direction.as_deref().unwrap_or("right");
         // The command runs in an interactive login shell, as if the user typed it:
         // their rc files' personal aliases and functions work, and
         // with job control the shell takes the terminal back after each command.
-        // A non-interactive one does not, so an interactive shell nested in the
-        // command (`zsh -ic '…' | head`) could leave the terminal with a process
-        // group that is gone, and the shell after it fail with "can't set tty
-        // pgrp" and "error on TTY read: Input/output error".
         // An interactive login shell after the command, always, on a line of its own so that
         // nothing in the command (a comment, a `;`) can keep it from starting: a
         // command that ends at once still leaves the user a shell to look into what
@@ -1167,20 +1599,20 @@ impl Worker {
         // command: without a trap the shell dies with it, the login shell never
         // starts and the pane closes. A handler (not an ignore, which the command
         // would inherit) lets the command be interrupted as usual and the script go on.
-        // A float's says when the command has ended, so that a later one may reuse it.
-        let mark = match direction {
-            None if marked => format!(": > {}\n", q(&done)),
-            _ => String::new(),
+        let mark = if marked {
+            format!("__sand_rc=$?\nprintf '%s\\n' \"$__sand_rc\" > {}\n", q(&done))
+        } else {
+            String::new()
         };
         let script = format!("trap true INT\n{command}\n{mark}exec {} -il", crate::sbx::shell_quote(&shell));
-        let args = ["split", &target, side, "--json", "--cwd", &shown, "--", &shell, "-ilc", &script];
+        let args = ["split", &target, side, "--json", "--cwd", shown, "--", &shell, "-ilc", &script];
         let split = tern(&args);
         let block = match split {
             Ok(json) => serde_json::from_str::<Value>(&json).ok().and_then(|v| v["block"].as_u64()),
-            Err(err) => return Outcome::failed(format!("tern split failed: {err}")),
+            Err(err) => return RunOutcome::Immediate(Outcome::failed(format!("tern split failed: {err}"))),
         };
         let Some(block) = block else {
-            return Outcome::failed("sand could not read which pane Tern opened".into());
+            return RunOutcome::Immediate(Outcome::failed("sand could not read which pane Tern opened".into()));
         };
         // Tern opens new panes as splits; floating takes none of the pane beside it.
         // Either way the keys are left where they were.
@@ -1192,14 +1624,13 @@ impl Worker {
             }
             let _ = tern(&pip);
             if marked {
-                self.floats.insert(block, Float { over: target.clone(), done, run: self.runs });
+                self.floats.insert(block, Float { over: target.clone(), done: done.clone(), run: self.runs });
             }
         }
         let _ = tern(&["focus", &own]);
         // The person let it run there: reading what it prints needs no second question.
         self.readable.insert((block, true));
         self.started.insert(block);
-        let after = "When the command ends, the user's login shell stays open in the pane for them to go on there.";
         // Its size, for the agent to plan the next pane by.
         let size = tern(&["ls", "--json"])
             .ok()
@@ -1207,15 +1638,110 @@ impl Worker {
             .and_then(|found| found.into_iter().find(|p| p.id == block)?.size)
             .map(|(cols, rows)| format!(" ({cols}×{rows})"))
             .unwrap_or_default();
-        Outcome::read(
-            format!("started `{command}` in pane {block}"),
+        if wait == 0 || !marked {
+            return RunOutcome::Immediate(
+                self.format_pane_run(block, command, shown, &size, &placed, false, &whose, false, None, false),
+            );
+        }
+        RunOutcome::Pending(Box::new(PendingRun {
+            id: req_id.to_string(),
+            request: request.clone(),
+            deadline: Instant::now() + Duration::from_secs(wait),
+            kind: PendingKind::Pane {
+                block,
+                command: command.to_string(),
+                dir: shown.to_string(),
+                done,
+                size,
+                placed,
+                reused: false,
+                whose,
+            },
+        }))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn format_pane_run(
+        &self,
+        block: u64,
+        command: &str,
+        dir: &str,
+        size: &str,
+        placed: &str,
+        reused: bool,
+        whose: &str,
+        finished: bool,
+        exit_code: Option<i32>,
+        capture: bool,
+    ) -> Outcome {
+        let (shown, extra) = if capture {
+            let raw = self
+                .tern
+                .as_ref()
+                .and_then(|tern| tern(&["capture", &block.to_string(), "--scrollback"]).ok())
+                .unwrap_or_default();
+            let (picked, which) = panes::window(&raw, Some(panes::DEFAULT_CAPTURE_LINES), 0);
+            let (tail, cut) = panes::tail(&picked, panes::MAX_CAPTURE);
+            let mut extra = String::new();
+            if let Some(which) = which {
+                extra.push_str(&format!("\n{which}"));
+            }
+            if cut {
+                extra.push_str(&format!("\n[truncated to last {} KiB]", panes::MAX_CAPTURE / 1024));
+            }
+            (tail.to_string(), extra)
+        } else {
+            (String::new(), String::new())
+        };
+        let status_note = if finished {
+            match exit_code {
+                Some(code) => format!("exited with status {code}"),
+                None => "finished".into(),
+            }
+        } else {
+            "still running".into()
+        };
+        let msg = if finished {
+            format!("ran `{command}` in pane {block} ({status_note})")
+        } else {
+            format!("started `{command}` in pane {block}")
+        };
+        let header = if reused {
+            let state = if finished {
+                format!(
+                    "It {status_note}. Read more output with host_capture and id \"{block}\" (scrollback true; the earlier command's output is above)."
+                )
+            } else {
+                format!(
+                    "It keeps running there; read its output with host_capture and id \"{block}\" (scrollback true for all of it; the earlier command's output is above)."
+                )
+            };
             format!(
-                "Started `{command}` in {shown}, in Tern pane {block}{size} {placed}, on the user's computer. \
-                 It keeps running there; read its output with tern_capture and block \"{block}\" \
-                 (scrollback true for all of it). {after} \
-                 A later tern_run can place a pane beside it (beside \"{block}\"); tern_ls shows the layout."
-            ),
-        )
+                "Started `{command}` in {dir}, in Tern pane {block} floating over {whose}, on the user's computer: \
+                 the float an earlier host_run opened, reused as its command had ended. {state} \
+                 When the command ends, the user's login shell is back at its prompt in the pane."
+            )
+        } else {
+            let state = if finished {
+                format!(
+                    "It {status_note}. Read more output with host_capture and id \"{block}\" (scrollback true for all of it)."
+                )
+            } else {
+                format!(
+                    "It keeps running there; read its output with host_capture and id \"{block}\" (scrollback true for all of it)."
+                )
+            };
+            format!(
+                "Started `{command}` in {dir}, in Tern pane {block}{size} {placed}, on the user's computer. \
+                 {state} When the command ends, the user's login shell stays open in the pane for them to go on there. \
+                 A later host_run can place a pane beside it (beside \"{block}\"); tern_ls shows the layout."
+            )
+        };
+        if shown.is_empty() {
+            Outcome::read(msg, header)
+        } else {
+            Outcome::read(msg, format!("{header}{extra}\n{shown}"))
+        }
     }
 
     /// The latest float an agent's command opened over pane `over` (in `corner`,
@@ -1250,19 +1776,31 @@ impl Worker {
     /// Runs an allowed command in float `id`, whose earlier command has ended:
     /// typed into the login shell waiting there, as a script in sand's own
     /// directory that goes to `dir`, shows the command, runs it and marks `done`.
-    fn run_in_float(&mut self, id: u64, command: &str, dir: &str, done: &Path, own: &str, whose: &str) -> Outcome {
-        let Some(tern) = &self.tern else { return not_in_tern() };
+    #[allow(clippy::too_many_arguments)]
+    fn run_in_float(
+        &mut self,
+        req_id: &str,
+        request: &Request,
+        id: u64,
+        command: &str,
+        dir: &str,
+        done: &Path,
+        own: &str,
+        whose: &str,
+        wait: u64,
+    ) -> RunOutcome {
+        let Some(tern) = &self.tern else { return RunOutcome::Immediate(not_in_tern()) };
         let q = |s: &str| crate::sbx::shell_quote(s);
         let shell = std::env::var("SHELL").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "/bin/sh".into());
         let script = done.with_extension("sh");
         let body = format!(
-            "trap true INT\ncd {} || exit 1\nprintf '%s\\n' {}\n{command}\n: > {}\n",
+            "trap true INT\ncd {} || exit 1\nprintf '%s\\n' {}\n{command}\n__sand_rc=$?\nprintf '%s\\n' \"$__sand_rc\" > {}\n",
             q(dir),
             q(&format!("$ {command}")),
             q(&done.display().to_string())
         );
         if let Err(err) = fs::write(&script, body) {
-            return Outcome::failed(format!("sand could not write the command's script: {err}"));
+            return RunOutcome::Immediate(Outcome::failed(format!("sand could not write the command's script: {err}")));
         }
         // Busy from now on, until this command ends.
         let float = self.floats.get_mut(&id).expect("an idle float is one sand keeps");
@@ -1273,29 +1811,91 @@ impl Worker {
         // Interactive, as a new pane's command is: the rc files' aliases work.
         let line = format!("{} -i {}", q(&shell), q(&script.display().to_string()));
         if let Err(err) = tern(&["run", &id.to_string(), &line]) {
-            return Outcome::failed(format!("tern run failed: {err}"));
+            return RunOutcome::Immediate(Outcome::failed(format!("tern run failed: {err}")));
         }
         let _ = tern(&["focus", own]);
-        Outcome::read(
-            format!("started `{command}` in pane {id}"),
-            format!(
-                "Started `{command}` in {dir}, in Tern pane {id} floating over {whose}, on the user's computer: \
-                 the float an earlier tern_run opened, reused as its command had ended. \
-                 It keeps running there; read its output with tern_capture and block \"{id}\" \
-                 (scrollback true for all of it; the earlier command's output is above). \
-                 When the command ends, the user's login shell is back at its prompt in the pane."
-            ),
-        )
+        if wait == 0 {
+            return RunOutcome::Immediate(
+                self.format_pane_run(id, command, dir, "", "", true, whose, false, None, false),
+            );
+        }
+        RunOutcome::Pending(Box::new(PendingRun {
+            id: req_id.to_string(),
+            request: request.clone(),
+            deadline: Instant::now() + Duration::from_secs(wait),
+            kind: PendingKind::Pane {
+                block: id,
+                command: command.to_string(),
+                dir: dir.to_string(),
+                done: done.to_path_buf(),
+                size: String::new(),
+                placed: String::new(),
+                reused: true,
+                whose: whose.to_string(),
+            },
+        }))
     }
 
-    /// The text pane `block` shows, once the person allowed this agent to
-    /// read it; asked once per pane for the session.
+    /// Reads output from a background host command (`run-N`) or from a Tern pane
+    /// (`tern_ls` id). Background commands started by `host_run` are already
+    /// readable; Tern panes opened by the user are asked about once per session.
     /// Only the lines the agent asks for come back (`lines`, `offset`), so that a
     /// long log does not fill its context.
-    fn answer_tern_capture(&mut self, block: &str, request: &Request) -> Outcome {
+    /// Stops a background command the agent started (`run-N`), with what it
+    /// started. It stays known, so its output can still be read.
+    fn answer_host_stop(&mut self, target: &str) -> Outcome {
+        let Some(job) = self.jobs.get(target) else {
+            return Outcome::failed(format!(
+                "no host command '{}' is known in this session; host_stop takes a run id host_run returned",
+                one_line(target)
+            ));
+        };
+        if let Some(info) = job.exit() {
+            return Outcome::done(format!("`{}` ({target}) had already ended: it {}", job.command, info.summary()));
+        }
+        match job.stop_and_wait(Duration::from_secs(3)).then(|| job.exit()).flatten() {
+            Some(info) => Outcome::done(format!(
+                "stopped `{}` ({target}): it {}. Its output can still be read with host_capture.",
+                job.command,
+                info.summary()
+            )),
+            None => Outcome::failed(format!("`{}` ({target}) did not stop", job.command)),
+        }
+    }
+
+    fn answer_host_capture(&mut self, target: &str, request: &Request) -> Outcome {
         let (scrollback, reason) = (request.scrollback.unwrap_or(false), request.reason.as_deref());
         if request.lines == Some(0) {
             return Outcome::failed("lines is how many lines to read: 1 or more".into());
+        }
+        let offset = request.offset.map_or(0, |n| usize::try_from(n).unwrap_or(usize::MAX));
+        let target = target.trim();
+        if target.starts_with("run-") {
+            let Some(job) = self.jobs.get(target) else {
+                return Outcome::failed(format!("no host command '{target}' is known in this session"));
+            };
+            let lines =
+                Some(request.lines.map_or(panes::DEFAULT_CAPTURE_LINES, |n| usize::try_from(n).unwrap_or(usize::MAX)));
+            let (raw, dropped) = job.read_tail();
+            let (picked, which) = panes::window(&raw, lines, offset);
+            let (shown, cut) = panes::tail(&picked, panes::MAX_CAPTURE);
+            let mut status = match job.exit() {
+                Some(info) => info.summary(),
+                None => "still running".into(),
+            };
+            if dropped {
+                status.push_str(&format!("; only its last {} MiB of output can be read", MAX_RUN_READ >> 20));
+            }
+            let note = if cut { format!(" (its last {} KiB)", panes::MAX_CAPTURE / 1024) } else { String::new() };
+            let mut text = format!("[{target}: {status}]");
+            if let Some(which) = which {
+                text.push_str(&format!(" {which}"));
+            }
+            if !shown.is_empty() {
+                text.push('\n');
+                text.push_str(shown);
+            }
+            return Outcome::read(format!("read output of {target}{note}"), text);
         }
         // The scrollback's end by default; the visible screen is short enough whole.
         let lines = match (request.lines, scrollback) {
@@ -1303,11 +1903,13 @@ impl Worker {
             (None, true) => Some(panes::DEFAULT_CAPTURE_LINES),
             (None, false) => None,
         };
-        let offset = request.offset.map_or(0, |n| usize::try_from(n).unwrap_or(usize::MAX));
         let Some(tern) = &self.tern else { return not_in_tern() };
         // An id alone: a title or program name could name another pane than the dialog showed.
-        let Some(id) = block.trim().parse::<u64>().ok() else {
-            return Outcome::failed(format!("'{}' is not a pane id; tern_ls lists them", one_line(block)));
+        let Some(id) = target.parse::<u64>().ok() else {
+            return Outcome::failed(format!(
+                "'{}' is not a run id or pane id; host_run returns run ids and tern_ls lists panes",
+                one_line(target)
+            ));
         };
         let listed = match tern(&["ls", "--json"]) {
             Ok(json) => panes::parse_ls(&json),
@@ -1336,7 +1938,7 @@ impl Worker {
             }
             question.push_str("\n\nLet it read the pane?");
             match (self.confirm)(&question) {
-                Answer::Allow => {
+                Answer::Allow | Answer::AllowInPane => {
                     self.readable.insert((id, scrollback));
                 }
                 Answer::Deny => {
@@ -1391,7 +1993,7 @@ impl Worker {
                 self.sandbox, choice.label
             );
             match (self.confirm)(&question) {
-                Answer::Allow => {}
+                Answer::Allow | Answer::AllowInPane => {}
                 Answer::Deny => return Outcome::done(format!("{host}: declined on the host")),
                 Answer::Unavailable(why) => return unavailable(&why, &self.sandbox, host),
             }
@@ -1475,7 +2077,7 @@ impl Worker {
             ),
         };
         match if confirmed { Answer::Allow } else { (self.confirm)(&question) } {
-            Answer::Allow => {}
+            Answer::Allow | Answer::AllowInPane => {}
             Answer::Deny => {
                 self.declined.insert(host.to_string(), Instant::now());
                 return Outcome::done(format!("{host}: declined on the host"));
@@ -1735,6 +2337,8 @@ mod tests {
             readable: HashSet::new(),
             started: HashSet::new(),
             floats: HashMap::new(),
+            jobs: Jobs::default(),
+            waiting: Vec::new(),
             runs: 0,
             inline: None,
         };
@@ -1985,7 +2589,7 @@ mod tests {
         let read = file(
             &mut worker,
             "c1",
-            json!({"kind": "tern_capture", "block": "42", "scrollback": true, "reason": "the log"}),
+            json!({"kind": "host_capture", "id": "42", "scrollback": true, "reason": "the log"}),
         );
         assert_eq!((read["ok"].as_bool(), read["text"].as_str()), (Some(true), Some("ERROR boom\n")));
         let question = asked.lock().unwrap()[0].clone();
@@ -1998,16 +2602,16 @@ mod tests {
         assert!(calls.lock().unwrap().contains(&"capture 42 --scrollback".to_string()));
 
         // Allowed with its scrollback: reading it again, with or without, asks nothing more.
-        let again = file(&mut worker, "c2", json!({"kind": "tern_capture", "block": "42"}));
+        let again = file(&mut worker, "c2", json!({"kind": "host_capture", "id": "42"}));
         assert_eq!(again["text"], "ERROR boom\n");
         assert_eq!(asked.lock().unwrap().len(), 1);
         assert!(calls.lock().unwrap().contains(&"capture 42".to_string()));
-        let none = file(&mut worker, "c3", json!({"kind": "tern_capture", "block": "42", "lines": 0}));
+        let none = file(&mut worker, "c3", json!({"kind": "host_capture", "id": "42", "lines": 0}));
         assert_eq!(none["ok"], false, "{none}");
 
         // What the pane showed stays out of the log on the host.
         let log = fs::read_to_string(tmp.path().join("log")).unwrap();
-        assert!(log.contains("\"block\":\"42\"") && !log.contains("boom"), "{log}");
+        assert!(log.contains("\"id\":\"42\"") && !log.contains("boom"), "{log}");
     }
 
     #[test]
@@ -2017,27 +2621,193 @@ mod tests {
         let (tern, calls) = fake_tern("secret");
         worker.tern = Some(tern);
 
-        let declined = file(&mut worker, "c1", json!({"kind": "tern_capture", "block": "42"}));
+        let declined = file(&mut worker, "c1", json!({"kind": "host_capture", "id": "42"}));
         assert_eq!((declined["ok"].as_bool(), declined["allowed"].as_bool()), (Some(true), Some(false)));
         assert!(declined["message"].as_str().unwrap().ends_with("declined on the host"), "{declined}");
         assert!(declined.get("text").is_none());
         // A burst of retries is not asked about again right away.
-        let retried = file(&mut worker, "c2", json!({"kind": "tern_capture", "block": "42"}));
+        let retried = file(&mut worker, "c2", json!({"kind": "host_capture", "id": "42"}));
         assert!(retried["message"].as_str().unwrap().ends_with("a moment ago"), "{retried}");
         assert_eq!(asked.lock().unwrap().len(), 1);
 
-        let named = file(&mut worker, "c3", json!({"kind": "tern_capture", "block": "eko-logs/tail"}));
+        let named = file(&mut worker, "c3", json!({"kind": "host_capture", "id": "eko-logs/tail"}));
         assert_eq!(named["ok"], false);
-        let unknown = file(&mut worker, "c4", json!({"kind": "tern_capture", "block": "7"}));
+        let unknown = file(&mut worker, "c4", json!({"kind": "host_capture", "id": "7"}));
         assert!(unknown["message"].as_str().unwrap().contains("has no pane 7"), "{unknown}");
         assert_eq!(asked.lock().unwrap().len(), 1);
         assert!(!calls.lock().unwrap().iter().any(|c| c.starts_with("capture")), "nothing was read");
     }
 
     #[test]
-    fn a_command_runs_in_a_pane_once_the_person_allows_it() {
+    fn a_command_runs_in_the_background_by_default_and_returns_its_output() {
         let tmp = tempfile::tempdir().unwrap();
         let (mut worker, asked) = worker(tmp.path(), Answer::Allow);
+        fs::create_dir_all(tmp.path().join("home/proj")).unwrap();
+        let dir = dunce::canonicalize(tmp.path().join("home/proj")).unwrap();
+
+        // Works without Tern on the host: runs in the background and waits up to `wait` seconds.
+        fs::write(
+            worker.inbox.join("b1.json"),
+            json!({"kind": "host_run", "command": "echo hello-from-host", "path": "~/proj", "reason": "check host", "wait": 5}).to_string(),
+        )
+        .unwrap();
+        let result_path = worker.dir.join("results/b1.json");
+        let start = Instant::now();
+        while !result_path.exists() {
+            assert!(start.elapsed() < Duration::from_secs(5), "background command did not finish in time");
+            worker.round(&AtomicBool::new(false));
+            thread::sleep(Duration::from_millis(20));
+        }
+        let ran: Value = serde_json::from_str(&fs::read_to_string(&result_path).unwrap()).unwrap();
+        assert_eq!(ran["ok"], true, "{ran}");
+        let text = ran["text"].as_str().unwrap();
+        assert!(text.contains("id \"run-1\"") && text.contains("exited with status 0"), "{text}");
+        assert!(text.contains("hello-from-host"), "{text}");
+        let question = asked.lock().unwrap()[0].clone();
+        assert!(question.contains("$ echo hello-from-host") && question.contains(&dir.display().to_string()));
+        assert!(question.contains("in the background"), "{question}");
+
+        // `host_capture` reads the background run's output again without asking.
+        let captured = file(&mut worker, "c1", json!({"kind": "host_capture", "id": "run-1"}));
+        assert_eq!(captured["ok"], true, "{captured}");
+        assert!(captured["text"].as_str().unwrap().contains("hello-from-host"), "{captured}");
+        assert_eq!(asked.lock().unwrap().len(), 1);
+
+        let missing = file(&mut worker, "c2", json!({"kind": "host_capture", "id": "run-999"}));
+        assert_eq!(missing["ok"], false, "{missing}");
+    }
+
+    #[test]
+    fn a_background_command_keeps_its_quotes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut worker, _) = worker(tmp.path(), Answer::Allow);
+        fs::create_dir_all(tmp.path().join("home")).unwrap();
+        let ran = file(&mut worker, "q1", json!({"kind": "host_run", "command": "echo \"hello world\"", "wait": 0}));
+        assert_eq!(ran["ok"], true, "{ran}");
+        let job = worker.jobs.get("run-1").unwrap();
+        let start = Instant::now();
+        while job.exit().is_none() {
+            assert!(start.elapsed() < Duration::from_secs(10), "echo did not finish");
+            thread::sleep(Duration::from_millis(20));
+        }
+        let (out, _) = job.read_tail();
+        assert!(out.contains("hello world") && !out.contains("\\\""), "{out}");
+    }
+
+    #[test]
+    fn background_commands_stop_with_the_session_and_leave_no_output() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut worker, _) = worker(tmp.path(), Answer::Allow);
+        fs::create_dir_all(tmp.path().join("home")).unwrap();
+        // What the command started in the background stops too.
+        #[cfg(unix)]
+        let command = "sleep 60 & echo child=$!; wait";
+        #[cfg(windows)]
+        let command = "echo child= && ping -n 60 127.0.0.1 > NUL";
+        let ran = file(&mut worker, "s1", json!({"kind": "host_run", "command": command, "wait": 0}));
+        assert_eq!(ran["ok"], true, "{ran}");
+        let job = worker.jobs.get("run-1").unwrap();
+        let start = Instant::now();
+        let child = loop {
+            let (out, _) = job.read_tail();
+            if let Some(line) = out.lines().find_map(|l| l.trim().strip_prefix("child=")) {
+                break line.trim().to_string();
+            }
+            assert!(start.elapsed() < Duration::from_secs(10), "no output: {out}");
+            thread::sleep(Duration::from_millis(20));
+        };
+        assert!(job.exit().is_none(), "still running before the session ends");
+
+        worker.jobs.stop_all();
+        let start = Instant::now();
+        while job.exit().is_none() {
+            assert!(start.elapsed() < Duration::from_secs(10), "still running after the session ended");
+            thread::sleep(Duration::from_millis(50));
+        }
+        assert!(!job.output.exists(), "its output is removed");
+        assert!(worker.jobs.get("run-1").is_none());
+        #[cfg(unix)]
+        {
+            let gone = || !Command::new("kill").args(["-0", &child]).stderr(Stdio::null()).status().unwrap().success();
+            let start = Instant::now();
+            while !gone() {
+                assert!(start.elapsed() < Duration::from_secs(10), "sleep {child} still runs");
+                thread::sleep(Duration::from_millis(50));
+            }
+        }
+        #[cfg(windows)]
+        let _ = child;
+    }
+
+    #[test]
+    fn the_agent_stops_a_background_command_and_can_still_read_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut worker, asked) = worker(tmp.path(), Answer::Allow);
+        fs::create_dir_all(tmp.path().join("home")).unwrap();
+        #[cfg(unix)]
+        let command = "echo up && sleep 60";
+        #[cfg(windows)]
+        let command = "echo up && ping -n 60 127.0.0.1 > NUL";
+        let ran = file(&mut worker, "t1", json!({"kind": "host_run", "command": command, "wait": 0}));
+        assert_eq!(ran["ok"], true, "{ran}");
+        let job = worker.jobs.get("run-1").unwrap();
+        let start = Instant::now();
+        while !job.read_tail().0.contains("up") {
+            assert!(start.elapsed() < Duration::from_secs(10), "no output");
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        let stopped = file(&mut worker, "t2", json!({"kind": "host_stop", "id": "run-1"}));
+        assert_eq!(stopped["ok"], true, "{stopped}");
+        assert!(stopped["message"].as_str().unwrap().starts_with("stopped `"), "{stopped}");
+        assert!(job.exit().is_some_and(|info| !info.success), "it ended");
+        let read = file(&mut worker, "t3", json!({"kind": "host_capture", "id": "run-1"}));
+        assert!(read["text"].as_str().unwrap().contains("up"), "{read}");
+
+        let again = file(&mut worker, "t4", json!({"kind": "host_stop", "id": "run-1"}));
+        assert!(again["message"].as_str().unwrap().contains("had already ended"), "{again}");
+        let unknown = file(&mut worker, "t5", json!({"kind": "host_stop", "id": "run-9"}));
+        assert_eq!(unknown["ok"], false, "{unknown}");
+        assert_eq!(asked.lock().unwrap().len(), 1, "only the command itself was asked about");
+    }
+
+    #[test]
+    fn a_long_output_is_read_from_its_end() {
+        let tmp = tempfile::tempdir().unwrap();
+        let output = tmp.path().join("big.out");
+        let line = "x".repeat(99) + "\n";
+        let mut text = line.repeat(usize::try_from(MAX_RUN_READ).unwrap() / line.len() + 10);
+        text.push_str("the end\n");
+        fs::write(&output, &text).unwrap();
+        let job = BackgroundJob {
+            command: "make".into(),
+            dir: "/".into(),
+            output: output.clone(),
+            status: Arc::default(),
+            pid: 0,
+        };
+        let (tail, dropped) = job.read_tail();
+        assert!(dropped);
+        assert!(tail.len() as u64 <= MAX_RUN_READ && tail.ends_with("the end\n"));
+        assert!(tail.starts_with(&line), "from a whole line");
+
+        fs::write(&output, "short\n").unwrap();
+        assert_eq!(job.read_tail(), ("short\n".to_string(), false));
+
+        // Earlier sessions' output is removed when the next one starts.
+        let (worker, _) = worker(tmp.path(), Answer::Deny);
+        let runs = worker.dirs.sandbox_dir(&worker.sandbox).join("runs");
+        fs::create_dir_all(&runs).unwrap();
+        fs::write(runs.join("1-1.out"), "old").unwrap();
+        fs::write(runs.join("1-2.done"), "0").unwrap();
+        worker.reset();
+        assert!(!runs.join("1-1.out").exists() && runs.join("1-2.done").exists());
+    }
+
+    #[test]
+    fn a_command_runs_in_a_pane_when_the_person_chooses_pane() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut worker, asked) = worker(tmp.path(), Answer::AllowInPane);
         let (tern, calls) = fake_tern("compose output");
         worker.tern = Some(tern);
         worker.own_pane = Some("11".into());
@@ -2047,26 +2817,26 @@ mod tests {
         let ran = file(
             &mut worker,
             "r1",
-            json!({"kind": "tern_run", "command": "docker compose logs -f", "path": "~/proj", "reason": "to see the error", "layout": "float"}),
+            json!({"kind": "host_run", "command": "docker compose logs -f", "path": "~/proj", "reason": "to see the error", "layout": "float", "wait": 0}),
         );
         assert_eq!(ran["ok"], true, "{ran}");
         let text = ran["text"].as_str().unwrap();
-        assert!(text.contains("Tern pane 77") && text.contains("tern_capture"), "{text}");
+        assert!(text.contains("Tern pane 77") && text.contains("host_capture"), "{text}");
         let question = asked.lock().unwrap()[0].clone();
         assert!(
             question.starts_with("Sandbox 'claude-proj' asks to run a command on this computer, outside the sandbox:")
         );
         assert!(question.contains("\n\n$ docker compose logs -f\n\n") && question.contains(&dir.display().to_string()));
         assert!(question.contains("\u{201c}to see the error\u{201d}"), "{question}");
+        assert!(question.contains("Run in pane"), "{question}");
         let split = calls.lock().unwrap().iter().find(|c| c.starts_with("split")).cloned().unwrap();
         assert!(split.starts_with(&format!("split 11 right --json --cwd {} -- ", dir.display())), "{split}");
-        assert!(question.contains("floating over sand's, then leaves your login shell open there"), "{question}");
         let after: Vec<String> =
             calls.lock().unwrap().iter().skip_while(|c| !c.starts_with("split")).skip(1).cloned().collect();
         assert_eq!(after[..2], ["pip 77 --over 11", "focus 11"], "floated over sand's pane, keys back there");
 
         // The pane it runs in is the agent's to read, with no second question.
-        let read = file(&mut worker, "c1", json!({"kind": "tern_capture", "block": "77", "scrollback": true}));
+        let read = file(&mut worker, "c1", json!({"kind": "host_capture", "id": "77", "scrollback": true}));
         assert_eq!(read["ok"], false, "the fake lists no pane 77: {read}");
         assert_eq!(asked.lock().unwrap().len(), 1);
         assert!(worker.readable.contains(&(77, true)));
@@ -2075,7 +2845,7 @@ mod tests {
     #[test]
     fn a_floating_command_reuses_an_idle_float_the_agent_opened() {
         let tmp = tempfile::tempdir().unwrap();
-        let (mut worker, asked) = worker(tmp.path(), Answer::Allow);
+        let (mut worker, asked) = worker(tmp.path(), Answer::AllowInPane);
         fs::create_dir_all(tmp.path().join("home")).unwrap();
         worker.own_pane = Some("11".into());
         let calls = Arc::new(Mutex::new(Vec::<String>::new()));
@@ -2100,11 +2870,11 @@ mod tests {
                 _ => Err(format!("unexpected tern {}", args.join(" "))),
             }
         }));
-        let float = json!({"kind": "tern_run", "command": "make test", "layout": "float"});
+        let float = json!({"kind": "host_run", "command": "make test", "layout": "float", "wait": 0});
         let said = asked.clone();
         worker.confirm = Box::new(move |q| {
             said.lock().unwrap().push(q.to_string());
-            Answer::Allow
+            Answer::AllowInPane
         });
 
         // The first opens a float, whose script marks when the command has ended.
@@ -2113,8 +2883,10 @@ mod tests {
         let done = worker.floats[&77].done.clone();
         let split = calls.lock().unwrap().iter().find(|c| c.starts_with("split")).cloned().unwrap();
         assert!(
-            split
-                .contains(&format!("\nmake test\n: > {}\nexec ", crate::sbx::shell_quote(&done.display().to_string()))),
+            split.contains(&format!(
+                "\nmake test\n__sand_rc=$?\nprintf '%s\\n' \"$__sand_rc\" > {}\nexec ",
+                crate::sbx::shell_quote(&done.display().to_string())
+            )),
             "{split}"
         );
         let data = dunce::canonicalize(tmp.path()).unwrap().join("data");
@@ -2126,27 +2898,29 @@ mod tests {
         assert!(!calls.lock().unwrap().iter().any(|c| c.starts_with("run")));
 
         // Once its command has ended, the next one runs there.
-        fs::write(&done, "").unwrap();
+        fs::write(&done, "0\n").unwrap();
         calls.lock().unwrap().clear();
-        let reused = file(&mut worker, "f3", json!({"kind": "tern_run", "command": "make lint", "layout": "float"}));
+        let reused =
+            file(&mut worker, "f3", json!({"kind": "host_run", "command": "make lint", "layout": "float", "wait": 0}));
         assert_eq!(reused["ok"], true, "{reused}");
         assert!(reused["text"].as_str().unwrap().contains("Tern pane 77 floating over sand's"), "{reused}");
-        let q3 = asked.lock().unwrap()[2].clone();
-        assert!(q3.contains("in pane 77, floating over sand's, where an earlier command"), "{q3}");
         let called = calls.lock().unwrap().clone();
         assert!(!called.iter().any(|c| c.starts_with("split")), "{called:?}");
         let run = called.iter().find(|c| c.starts_with("run 77 ")).unwrap();
         let script = worker.floats[&77].done.with_extension("sh");
         assert!(run.ends_with(&format!(" -i {}", crate::sbx::shell_quote(&script.display().to_string()))), "{run}");
         let body = fs::read_to_string(&script).unwrap();
-        assert!(body.contains("\nmake lint\n: > ") && body.starts_with("trap true INT\ncd "), "{body}");
+        assert!(body.contains("\nmake lint\n__sand_rc=$?\n") && body.starts_with("trap true INT\ncd "), "{body}");
         assert!(!done.exists(), "busy again until make lint ends");
 
         // A split, or a float in another corner, opens a new pane.
-        fs::write(&worker.floats[&77].done, "").unwrap();
+        fs::write(&worker.floats[&77].done, "0\n").unwrap();
         calls.lock().unwrap().clear();
-        let cornered =
-            file(&mut worker, "f4", json!({"kind": "tern_run", "command": "ls", "layout": "float", "corner": "bl"}));
+        let cornered = file(
+            &mut worker,
+            "f4",
+            json!({"kind": "host_run", "command": "ls", "layout": "float", "corner": "bl", "wait": 0}),
+        );
         assert_eq!(cornered["ok"], true, "{cornered}");
         assert!(calls.lock().unwrap().iter().any(|c| c.starts_with("split")));
     }
@@ -2154,16 +2928,19 @@ mod tests {
     #[test]
     fn a_command_can_run_split_beside_sands_pane_or_its_own() {
         let tmp = tempfile::tempdir().unwrap();
-        let (mut worker, asked) = worker(tmp.path(), Answer::Allow);
+        let (mut worker, asked) = worker(tmp.path(), Answer::AllowInPane);
         let (tern, calls) = fake_tern("");
         worker.tern = Some(tern);
         worker.own_pane = Some("11".into());
         fs::create_dir_all(tmp.path().join("home")).unwrap();
 
-        let ran = file(&mut worker, "r1", json!({"kind": "tern_run", "command": "npm run dev", "layout": "right"}));
+        let ran = file(
+            &mut worker,
+            "r1",
+            json!({"kind": "host_run", "command": "npm run dev", "layout": "right", "wait": 0}),
+        );
         assert_eq!(ran["ok"], true, "{ran}");
         assert!(ran["text"].as_str().unwrap().contains("Tern pane 77 split to the right of sand's"), "{ran}");
-        assert!(asked.lock().unwrap()[0].contains("in a new pane split to the right of sand's"));
         let after: Vec<String> =
             calls.lock().unwrap().iter().skip_while(|c| !c.starts_with("split")).skip(1).cloned().collect();
         assert_eq!(after, ["focus 11", "ls --json"], "left as a split, keys back in sand's pane");
@@ -2173,16 +2950,15 @@ mod tests {
         let seen = asked.clone();
         worker.confirm = Box::new(move |q| {
             seen.lock().unwrap().push(q.to_string());
-            Answer::Allow
+            Answer::AllowInPane
         });
         let below = file(
             &mut worker,
             "r2",
             // No layout given: a split below.
-            json!({"kind": "tern_run", "command": "docker compose logs -f", "beside": "77"}),
+            json!({"kind": "host_run", "command": "docker compose logs -f", "beside": "77", "wait": 0}),
         );
         assert_eq!(below["ok"], true, "{below}");
-        assert!(asked.lock().unwrap()[1].contains("split below pane 77"));
         assert!(below["text"].as_str().unwrap().contains("Tern pane 78 (140×40) split below pane 77"), "{below}");
         assert!(
             calls.lock().unwrap().iter().any(|c| c.starts_with("split 77 down --json")),
@@ -2192,18 +2968,15 @@ mod tests {
 
         // A shell always follows the command, on its own line, even one that ends at once.
         calls.lock().unwrap().clear();
-        let shelled = file(&mut worker, "rs", json!({"kind": "tern_run", "command": "make test # all"}));
+        let shelled = file(&mut worker, "rs", json!({"kind": "host_run", "command": "make test # all", "wait": 0}));
         assert_eq!(shelled["ok"], true, "{shelled}");
-        assert!(asked.lock().unwrap()[2].contains("then leaves your login shell open there"));
         assert!(shelled["text"].as_str().unwrap().contains("login shell stays open"), "{shelled}");
         let split = calls.lock().unwrap().iter().find(|c| c.starts_with("split")).cloned().unwrap();
         assert!(!split.contains("--keep-open"), "{split}");
         let shell = std::env::var("SHELL").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "/bin/sh".into());
         assert!(
-            split.ends_with(&format!(
-                " -ilc trap true INT\nmake test # all\nexec {} -il",
-                crate::sbx::shell_quote(&shell)
-            )),
+            split.contains("trap true INT\nmake test # all\n__sand_rc=$?\n")
+                && split.ends_with(&format!("\nexec {} -il", crate::sbx::shell_quote(&shell))),
             "{split}"
         );
 
@@ -2213,7 +2986,7 @@ mod tests {
             ("r5", json!({"layout": "down", "corner": "tl"})),
             ("r6", json!({"corner": "middle"})),
         ] {
-            let mut request = json!({"kind": "tern_run", "command": "ls"});
+            let mut request = json!({"kind": "host_run", "command": "ls", "wait": 0});
             request.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
             let refused = file(&mut worker, id, request);
             assert_eq!(refused["ok"], false, "{id}: {refused}");
@@ -2234,10 +3007,10 @@ mod tests {
                 .iter()
                 .enumerate()
         {
-            let result = file(&mut worker, &format!("r{i}"), json!({"kind": "tern_run", "command": command}));
+            let result = file(&mut worker, &format!("r{i}"), json!({"kind": "host_run", "command": command}));
             assert_eq!(result["ok"], false, "{command:?}: {result}");
         }
-        let missing = file(&mut worker, "rd", json!({"kind": "tern_run", "command": "ls", "path": "/no/such/dir"}));
+        let missing = file(&mut worker, "rd", json!({"kind": "host_run", "command": "ls", "path": "/no/such/dir"}));
         assert!(missing["message"].as_str().unwrap().ends_with("is not a directory"), "{missing}");
         assert!(asked.lock().unwrap().is_empty());
         assert!(!calls.lock().unwrap().iter().any(|c| c.starts_with("split")));
@@ -2252,9 +3025,9 @@ mod tests {
         worker.own_pane = Some("11".into());
         // No workspace recorded: commands run in the home directory by default.
         fs::create_dir_all(tmp.path().join("home")).unwrap();
-        let declined = file(&mut worker, "r1", json!({"kind": "tern_run", "command": "make deploy"}));
+        let declined = file(&mut worker, "r1", json!({"kind": "host_run", "command": "make deploy"}));
         assert_eq!((declined["ok"].as_bool(), declined["allowed"].as_bool()), (Some(true), Some(false)));
-        let again = file(&mut worker, "r2", json!({"kind": "tern_run", "command": "make deploy"}));
+        let again = file(&mut worker, "r2", json!({"kind": "host_run", "command": "make deploy"}));
         assert!(again["message"].as_str().unwrap().ends_with("a moment ago"), "{again}");
         assert!(!calls.lock().unwrap().iter().any(|c| c.starts_with("split")));
     }
@@ -2263,8 +3036,8 @@ mod tests {
     fn without_tern_on_the_host_panes_are_refused() {
         let tmp = tempfile::tempdir().unwrap();
         let (mut worker, asked) = worker(tmp.path(), Answer::Allow);
-        for (id, kind) in [("l1", "tern_ls"), ("c1", "tern_capture"), ("r1", "tern_run")] {
-            let result = file(&mut worker, id, json!({"kind": kind, "block": "42", "command": "ls"}));
+        for (id, kind) in [("l1", "tern_ls"), ("c1", "host_capture")] {
+            let result = file(&mut worker, id, json!({"kind": kind, "id": "42"}));
             assert_eq!(result["ok"], false);
             assert!(result["message"].as_str().unwrap().contains("does not run in a Tern pane"), "{result}");
         }
@@ -2292,7 +3065,7 @@ mod tests {
                         let Ok(text) = fs::read_to_string(entry.path()) else { continue };
                         let Ok(request) = serde_json::from_str::<Request>(&text) else { continue };
                         let outcome = match request.kind.as_deref() {
-                            Some("tern_capture") if request.block.as_deref() == Some("42") => {
+                            Some("host_capture") if request.id.as_deref() == Some("42") => {
                                 Outcome::read("read".into(), format!("pane 42, scrollback {:?}", request.scrollback))
                             }
                             _ => Outcome::done("reading pane 7: declined on the host".into()),
@@ -2326,7 +3099,7 @@ mod tests {
         for message in [
             json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
             json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
-                "params": {"name": "tern_capture", "arguments": {"block": "42", "scrollback": true}}}),
+                "params": {"name": "host_capture", "arguments": {"id": "42", "scrollback": true}}}),
         ] {
             writeln!(stdin, "{message}").unwrap();
         }
@@ -2338,16 +3111,16 @@ mod tests {
         server.wait().unwrap();
         let names: Vec<&str> =
             answers[0]["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert_eq!(names, ["request_mount", "tern_ls", "tern_capture", "tern_run"]);
+        assert_eq!(names, ["request_mount", "tern_ls", "host_capture", "host_run", "host_stop"]);
         assert_eq!(answers[1]["result"]["content"][0]["text"], "pane 42, scrollback Some(true)");
         assert_eq!(answers[1]["result"]["isError"], false);
 
         // The mod's way in: one call on the command line, its result printed.
-        let called = node(&["call", "tern_capture", r#"{"block":"7"}"#]).unwrap().wait_with_output().unwrap();
+        let called = node(&["call", "host_capture", r#"{"id":"7"}"#]).unwrap().wait_with_output().unwrap();
         let result: Value = serde_json::from_slice(&called.stdout).unwrap();
         assert_eq!(result["content"][0]["text"], "reading pane 7: declined on the host");
         assert_eq!(result["isError"], false);
-        let refused = node(&["call", "tern_capture", r#"{"block":"a/b"}"#]).unwrap().wait_with_output().unwrap();
+        let refused = node(&["call", "host_capture", r#"{"id":"a/b"}"#]).unwrap().wait_with_output().unwrap();
         let refused: Value = serde_json::from_slice(&refused.stdout).unwrap();
         assert_eq!(refused["isError"], true);
         answering.join().unwrap();
@@ -2492,9 +3265,9 @@ mod tests {
         assert_eq!(found.len(), 2);
         assert!(!requests.join("not-json.txt").exists());
         // A request that does not parse yet is left for the next round.
-        assert_eq!(worker.take(&requests.join("half.json")), None);
+        assert_eq!(worker.take("half", &requests.join("half.json")), None);
         assert!(requests.join("half.json").exists());
-        let outcome = worker.take(&requests.join("one.json")).unwrap();
+        let outcome = worker.take("one", &requests.join("one.json")).unwrap();
         assert_eq!(outcome.message, "a.com: declined on the host");
         assert!(!requests.join("one.json").exists());
         assert!(fs::read_to_string(tmp.path().join("log")).unwrap().contains(r#""host":"a.com""#));

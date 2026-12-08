@@ -155,7 +155,7 @@ test('the agent asks to mount a directory, the user picks read-only, and the res
   })
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
-  expect(registered).toEqual(['request_mount', 'tern_ls', 'tern_capture', 'tern_run'])
+  expect(registered).toEqual(['request_mount', 'tern_ls', 'host_capture', 'host_run', 'host_stop'])
 
   // The command line's syntax: the suffix names the mode.
   const ran = await $.tool.call({ tool: 'mcp__sand__request_mount', path: '~/notes:ro', reason: 'the user asked' })
@@ -196,19 +196,19 @@ test("Tern panes are read through sand's MCP server, which waits for the answer"
     return { value: { exitCode: 0, stdout: `${JSON.stringify(answer)}\n`, stderr: '' } }
   })
 
-  const read = await $.tool.call({ tool: 'mcp__sand__tern_capture', block: '43', scrollback: true, lines: 50, offset: 1.5, reason: 'the log' })
+  const read = await $.tool.call({ tool: 'mcp__sand__host_capture', id: '43', scrollback: true, lines: 50, offset: 1.5, reason: 'the log' })
   expect(read.result).toBe('line 1\nline 2')
   expect(runs[0]?.argv).toEqual([
     'node',
     '/home/agent/.local/share/sand/mcp/sand.mjs',
     'call',
-    'tern_capture',
-    JSON.stringify({ block: '43', scrollback: true, lines: 50, reason: 'the log' }),
+    'host_capture',
+    JSON.stringify({ id: '43', scrollback: true, lines: 50, reason: 'the log' }),
   ])
   expect(runs[0]?.timeoutMs).toBeGreaterThan(300_000)
 
   answer = { content: [{ type: 'text', text: 'reading pane 43: declined on the host' }], isError: false }
-  const declined = await $.tool.call({ tool: 'mcp__sand__tern_capture', block: 43 })
+  const declined = await $.tool.call({ tool: 'mcp__sand__host_capture', id: 'run-1' })
   expect(declined.result).toBe('reading pane 43: declined on the host')
 
   answer = { content: [{ type: 'text', text: 'sand does not run in a Tern pane' }], isError: true }
@@ -216,9 +216,17 @@ test("Tern panes are read through sand's MCP server, which waits for the answer"
   expect(listed.deny).toBe('sand does not run in a Tern pane')
   expect(runs.at(-1)?.argv.slice(2)).toEqual(['call', 'tern_ls', '{}'])
 
-  const bad = await $.tool.call({ tool: 'mcp__sand__tern_capture', block: 'eko-logs/tail' })
-  expect(bad.deny).toBe('Give the pane id from tern_ls as `block`.')
+  const bad = await $.tool.call({ tool: 'mcp__sand__host_capture', id: 'eko-logs/tail' })
+  expect(bad.deny).toBe('Give a run id from host_run (e.g. "run-1") or a pane id from tern_ls as `id`.')
   expect(runs).toHaveLength(3)
+
+  answer = { content: [{ type: 'text', text: 'stopped `npm run dev` (run-2)' }], isError: false }
+  const stopped = await $.tool.call({ tool: 'mcp__sand__host_stop', id: ' run-2 ' })
+  expect(stopped.result).toBe('stopped `npm run dev` (run-2)')
+  expect(runs.at(-1)?.argv.slice(2)).toEqual(['call', 'host_stop', JSON.stringify({ id: 'run-2' })])
+  const pane = await $.tool.call({ tool: 'mcp__sand__host_stop', id: '43' })
+  expect(pane.deny).toBe('Give a run id from host_run (e.g. "run-1") as `id`.')
+  expect(runs).toHaveLength(4)
 })
 
 test("when sand asks in its Tern dialog, blocked hosts and mounts go to it at once", async ($, on) => {
@@ -254,33 +262,36 @@ const COMPOSE = {
 const engineSections = (on: On) =>
   on('prompt.compose', () => ({ sections: [{ id: 'intro', text: 'You are Claude Code.', scope: 'shared' as const }] }))
 
-test('tern_run goes through sand, and the agent hears about the host tools only while sand asks in Tern', async ($, on) => {
+test('host_run goes through sand, and the agent hears about Tern panes when in Tern', async ($, on) => {
   bridge(on, {}, [], [], { SAND_ASK_ON_HOST: '1' })
   engineSections(on)
   const runs: (readonly string[])[] = []
   on('process.run', (_, e) => {
     runs.push(e.argv)
-    const answer = { content: [{ type: 'text', text: 'Started `docker compose logs -f` in Tern pane 77' }], isError: false }
+    const answer = { content: [{ type: 'text', text: 'Started `docker compose logs -f` in the background (id "run-1")' }], isError: false }
     return { value: { exitCode: 0, stdout: JSON.stringify(answer), stderr: '' } }
   })
-  const ran = await $.tool.call({ tool: 'mcp__sand__tern_run', command: ' docker compose logs -f ', reason: 'the error' })
-  expect(ran.result).toMatch(/Tern pane 77/)
-  expect(runs[0]?.slice(2)).toEqual(['call', 'tern_run', JSON.stringify({ command: 'docker compose logs -f', reason: 'the error' })])
-  await $.tool.call({ tool: 'mcp__sand__tern_run', command: 'npm run dev', layout: 'down', beside: 77, corner: ' ' })
-  expect(runs[1]?.slice(3)).toEqual(['tern_run', JSON.stringify({ command: 'npm run dev', layout: 'down', beside: '77' })])
-  expect((await $.tool.call({ tool: 'mcp__sand__tern_run', command: '' })).deny).toBe('Give the command to run as `command`.')
+  const ran = await $.tool.call({ tool: 'mcp__sand__host_run', command: ' docker compose logs -f ', wait: 10, reason: 'the error' })
+  expect(ran.result).toMatch(/run-1/)
+  expect(runs[0]?.slice(2)).toEqual(['call', 'host_run', JSON.stringify({ command: 'docker compose logs -f', wait: 10, reason: 'the error' })])
+  await $.tool.call({ tool: 'mcp__sand__host_run', command: 'npm run dev', layout: 'down', beside: 77, corner: ' ' })
+  expect(runs[1]?.slice(3)).toEqual(['host_run', JSON.stringify({ command: 'npm run dev', layout: 'down', beside: '77' })])
+  expect((await $.tool.call({ tool: 'mcp__sand__host_run', command: '' })).deny).toBe('Give the command to run as `command`.')
 
   const composed = await $.prompt.compose(COMPOSE)
   const host = composed.sections.find(s => s.id === 'sand:host')
-  expect(host?.text).toMatch(/tern_run/)
+  expect(host?.text).toMatch(/host_run/)
+  expect(host?.text).toMatch(/tern_ls/)
   expect(host?.scope).toBe('session')
 })
 
-test('outside Tern the agent is not told about the host tools', async ($, on) => {
+test('outside Tern the agent hears about host_run without Tern panes', async ($, on) => {
   bridge(on, {})
   engineSections(on)
   const composed = await $.prompt.compose(COMPOSE)
-  expect(composed.sections.map(s => s.id)).toEqual(['intro'])
+  const host = composed.sections.find(s => s.id === 'sand:host')
+  expect(host?.text).toMatch(/host_run/)
+  expect(host?.text).not.toMatch(/tern_ls/)
 })
 
 test("sand's question about a newer image is asked above the prompt, and the answer names it", async ($, on) => {
