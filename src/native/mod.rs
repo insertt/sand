@@ -271,7 +271,7 @@ pub fn bridge_hooks() -> Option<crate::network::Hooks> {
             return Answer::Unavailable("the native session has ended".to_string());
         }
         match answer.recv_timeout(CONFIRM_TIMEOUT) {
-            Ok(ConfirmAnswer::Allow) => Answer::Allow,
+            Ok(ConfirmAnswer::Allow | ConfirmAnswer::AllowAll) => Answer::Allow,
             Ok(ConfirmAnswer::AllowInPane) => Answer::AllowInPane,
             Ok(ConfirmAnswer::Deny) | Err(mpsc::RecvTimeoutError::Timeout) => Answer::Deny,
             Err(mpsc::RecvTimeoutError::Disconnected) => {

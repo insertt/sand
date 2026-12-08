@@ -15,8 +15,8 @@ use std::ffi::OsString;
 use std::fs;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -369,6 +369,15 @@ const CARD_CSS: &str = r#"
   display: flex; flex-direction: column; gap: 8px;
 }
 [data-id="sa-tray"] { display: flex; flex-direction: row; justify-content: flex-end; gap: 6px; }
+/* The auto-approve toggle: always the last icon, at the pane's top right; amber while on. */
+[data-id="sa-auto"] {
+  order: 99; width: 32px; height: 32px; border-radius: 16px; background: var(--pop-bg);
+  box-shadow: 0 0 0 1px rgb(from var(--t1, #888) r g b / 18%), 0 4px 14px rgba(0,0,0,.35);
+}
+[data-id="sa-auto"][data-on="true"], [data-id="sa-auto"].on, [data-id="sa-auto"][aria-pressed="true"] {
+  color: var(--warn);
+  box-shadow: 0 0 0 1px rgb(from var(--warn) r g b / 70%), 0 4px 14px rgba(0,0,0,.35);
+}
 [data-id="sa-tray"]:empty { display: none; }
 [data-id^="sa-ask-"] {
   background: var(--pop-bg); box-shadow: 0 6px 24px rgba(0,0,0,.4);
@@ -384,6 +393,7 @@ const CARD_CSS: &str = r#"
   100% { box-shadow: 0 6px 24px rgba(0,0,0,.4); }
 }
 [data-id^="sa-allow-"] { background: var(--ok); border-color: var(--ok); color: #fff; }
+[data-id^="sa-all-"] { color: var(--warn); box-shadow: inset 0 0 0 1px rgb(from var(--warn) r g b / 45%); }
 [data-id^="sa-pane-"] { color: var(--ok); box-shadow: inset 0 0 0 1px rgb(from var(--ok) r g b / 45%); }
 [data-id^="sa-deny-"] { color: var(--bad); box-shadow: inset 0 0 0 1px rgb(from var(--bad) r g b / 45%); }
 [data-id^="sa-pill-"] {
@@ -478,6 +488,9 @@ struct Card {
     no: String,
     /// Optional third button for running a command in a Tern pane instead of the background.
     pane: Option<String>,
+    /// For a host action (a command, a pane to read): the button that allows
+    /// it and approves the ones after it without asking.
+    all: Option<String>,
 }
 
 impl Card {
@@ -506,7 +519,9 @@ impl Card {
             .map(|(name, _)| name.to_string())
             .unwrap_or_default();
         let (yes, pane) = if is_run { ("Run".into(), Some("Run in pane".into())) } else { ("Allow".into(), None) };
-        Self { icon, head, meta, body: paragraphs, yes, no: "Deny".into(), pane }
+        let host_action = is_run || first.contains("asks to read a Tern pane");
+        let all = host_action.then(|| ALLOW_ALL.to_string());
+        Self { icon, head, meta, body: paragraphs, yes, no: "Deny".into(), pane, all }
     }
 
     /// The card's node for question `n`, its buttons links the plugin answers.
@@ -528,6 +543,12 @@ impl Card {
         ];
         if let Some(label) = &self.pane {
             actions.push(button(&format!("sa-pane-{n}"), label, "terminal", "quiet", "pane"));
+        }
+        if let Some(label) = &self.all {
+            let mut all = button(&format!("sa-all-{n}"), label, "bolt", "quiet", "always");
+            all["p"]["title"] =
+                json!("Allow this, and approve the next host actions without asking (toggle it at the top right)");
+            actions.push(all);
         }
         actions.push(button(&format!("sa-allow-{n}"), &self.yes, "check", "primary", "allow"));
         let mut children = vec![json!({ "id": end, "k": "row", "p": { "gap": "sm" }, "c": actions })];
@@ -593,6 +614,11 @@ pub fn ask_in_tern(question: &str) -> Option<Answer> {
     Some(match said.as_deref() {
         Some("allow") => Answer::Allow,
         Some("pane") => Answer::AllowInPane,
+        Some("always") => {
+            crate::network::set_auto_approve(true);
+            AutoToggle::show();
+            Answer::Allow
+        }
         _ => Answer::Deny,
     })
 }
@@ -600,7 +626,7 @@ pub fn ask_in_tern(question: &str) -> Option<Answer> {
 /// [`ask_in_tern`] with buttons that say `yes` and `no`: `Some(None)` when the
 /// question was not answered in time.
 pub fn ask_in_tern_with(question: &str, yes: &str, no: &str) -> Option<Option<bool>> {
-    let card = Card { yes: yes.to_string(), no: no.to_string(), pane: None, ..Card::of(question) };
+    let card = Card { yes: yes.to_string(), no: no.to_string(), pane: None, all: None, ..Card::of(question) };
     Some(ask_in_tern_card(question, card)?.map(|said| said == "allow"))
 }
 
@@ -668,9 +694,12 @@ struct Board {
     seq: u64,
     /// Questions on it.
     open: usize,
+    /// The auto-approve toggle, in the tray for as long as it is pinned: it
+    /// keeps the surface open when no question is.
+    toggle: Option<Value>,
 }
 
-static BOARD: Mutex<Board> = Mutex::new(Board { tty: None, surface: 0, seq: 0, open: 0 });
+static BOARD: Mutex<Board> = Mutex::new(Board { tty: None, surface: 0, seq: 0, open: 0, toggle: None });
 
 fn board() -> MutexGuard<'static, Board> {
     BOARD.lock().unwrap_or_else(PoisonError::into_inner)
@@ -688,19 +717,51 @@ impl Board {
         write_all(tty, &apc("f", &json!({ "sf": sf, "s": self.seq, "ops": ops })))
     }
 
+    /// Whether the surface is up: a question or the toggle on it.
+    fn up(&self) -> bool {
+        self.open > 0 || self.toggle.is_some()
+    }
+
     /// Adds a question's node, a card (`card`) or its icon; false when it cannot be drawn.
     fn show(&mut self, node: &Value, card: bool) -> bool {
-        if self.open == 0 && !self.open_surface() {
+        if !self.up() && !self.open_surface() {
             return false;
         }
         if !self.frame(json!([add(node, card)])) {
-            if self.open == 0 {
+            if !self.up() {
                 self.close();
             }
             return false;
         }
         self.open += 1;
         true
+    }
+
+    /// Puts the toggle in the tray, or redraws it as `node`; false when it cannot be drawn.
+    fn pin(&mut self, node: Value) -> bool {
+        if self.toggle.is_some() {
+            let drawn = self.frame(json!([["del", TOGGLE_ID], add(&node, false)]));
+            self.toggle = Some(node);
+            return drawn;
+        }
+        // Drawn by `open_surface` when it opens the surface, added here when it was up.
+        let was_up = self.up();
+        self.toggle = Some(node.clone());
+        let drawn = if was_up { self.frame(json!([add(&node, false)])) } else { self.open_surface() };
+        if !drawn {
+            self.toggle = None;
+        }
+        drawn
+    }
+
+    /// Takes the toggle down, and the surface with it when no question is open.
+    fn unpin(&mut self) {
+        if self.toggle.take().is_some() {
+            self.frame(json!([["del", TOGGLE_ID]]));
+            if !self.up() {
+                self.close();
+            }
+        }
     }
 
     /// Replaces node `gone` of a question with `node`: minimized, or back.
@@ -712,7 +773,7 @@ impl Board {
     fn remove(&mut self, id: &str) {
         self.frame(json!([["del", id]]));
         self.open = self.open.saturating_sub(1);
-        if self.open == 0 {
+        if !self.up() {
             self.close();
         }
     }
@@ -728,7 +789,8 @@ impl Board {
                 + &apc("s", &json!({ "sf": sf, "name": "main", "css": CARD_CSS }))),
         );
         self.tty = Some(tty);
-        let stack = json!({ "id": "sa-stack", "k": "col", "c": [{ "id": "sa-tray", "k": "row" }] });
+        let tray: Vec<Value> = self.toggle.iter().cloned().collect();
+        let stack = json!({ "id": "sa-stack", "k": "col", "c": [{ "id": "sa-tray", "k": "row", "c": tray }] });
         let drawn = opened
             && self.frame(json!([
                 ["add", "main", sf, null, { "id": "main", "k": "col" }],
@@ -767,6 +829,92 @@ fn request_files() -> Option<(u64, PathBuf, PathBuf, PathBuf)> {
     fs::create_dir_all(&dir).ok()?;
     let file = |suffix: &str| dir.join(format!("{n}.{suffix}"));
     Some((n, file(ASK_SUFFIX), file(ANSWER_SUFFIX), file(VIEW_SUFFIX)))
+}
+
+/// The auto-approve toggle's node id.
+const TOGGLE_ID: &str = "sa-auto";
+
+/// The toggle's button: whether host actions are approved without asking, a
+/// link the plugin answers like a card's buttons.
+fn toggle_node(on: bool, href: &str) -> Value {
+    let (icon, title) = if on {
+        ("bolt", "Host actions are approved without asking (click to ask first again)")
+    } else {
+        ("shield", "Host actions ask first (click to approve them without asking)")
+    };
+    json!({ "id": TOGGLE_ID, "k": "button", "p": {
+        "icon": icon, "title": title, "variant": "quiet", "size": "sm", "on": on,
+        "href": href, "actions": { "click": "open" },
+    } })
+}
+
+/// What the button that allows a host action and approves the next ones without asking says.
+pub const ALLOW_ALL: &str = "Allow all";
+
+/// The auto-approve toggle at the top right of sand's pane: it appears the
+/// first time the person picks "Allow all" on a card, and stays for the rest
+/// of the session, a click turning approving host actions without asking
+/// (`network::set_auto_approve`) off or on again. Only the person can click
+/// it: the link carries a secret token the sandbox never sees.
+pub struct AutoToggle {
+    stop: Arc<AtomicBool>,
+}
+
+/// The toggle, once it was shown.
+static TOGGLE: Mutex<Option<AutoToggle>> = Mutex::new(None);
+
+impl AutoToggle {
+    /// Shows the toggle, unless it is shown already.
+    fn show() {
+        let mut toggle = TOGGLE.lock().unwrap_or_else(PoisonError::into_inner);
+        if toggle.is_none() {
+            let stop = Arc::new(AtomicBool::new(false));
+            let flag = stop.clone();
+            std::thread::spawn(move || run_toggle(&flag));
+            *toggle = Some(Self { stop });
+        }
+    }
+
+    /// Takes the toggle down at the session's end, if it was shown.
+    pub fn end() {
+        if let Some(toggle) = TOGGLE.lock().unwrap_or_else(PoisonError::into_inner).take() {
+            toggle.stop.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+fn run_toggle(stop: &AtomicBool) {
+    let files = request_files().zip(token());
+    let drawn = files.as_ref().and_then(|((_, ask, answer, _), token)| {
+        ensure_plugin(&host_tern()?).ok()?;
+        fs::write(ask, json!({ "token": token }).to_string()).ok()?;
+        let _ = fs::remove_file(answer);
+        let hex: String = ask.to_str()?.bytes().map(|b| format!("{b:02x}")).collect();
+        let href = format!("sand-answer://auto/{token}/{hex}");
+        board().pin(toggle_node(crate::network::auto_approve(), &href)).then_some(href)
+    });
+    match (&files, drawn) {
+        (Some(((_, _, answer, _), _)), Some(href)) => {
+            while !stop.load(Ordering::Relaxed) {
+                if fs::read_to_string(answer).is_ok_and(|s| s.trim_end() == "auto" && s.ends_with('\n')) {
+                    let _ = fs::remove_file(answer);
+                    let on = !crate::network::auto_approve();
+                    crate::network::set_auto_approve(on);
+                    board().pin(toggle_node(on, &href));
+                }
+                std::thread::sleep(Duration::from_millis(150));
+            }
+            board().unpin();
+        }
+        // Nothing would turn it off again: "Allow all" allowed this one alone, and the next asks again.
+        _ => drop(TOGGLE.lock().unwrap_or_else(PoisonError::into_inner).take()),
+    }
+    crate::network::set_auto_approve(false);
+    if let Some(((_, ask, answer, view), _)) = &files {
+        for file in [ask, answer, view] {
+            let _ = fs::remove_file(file);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -923,9 +1071,14 @@ mod tests {
         let run = Card::of("Sandbox 'x' asks to run a command on this computer:\n\n$ docker ps\n\nRun it?");
         assert_eq!((run.head, run.yes.as_str(), run.pane.as_deref()), ("Run a command", "Run", Some("Run in pane")));
         let run_buttons = &run.node(9, &|said| format!("sand-answer://{said}/t/00"))["c"][0]["c"];
-        assert_eq!(run_buttons.as_array().unwrap().len(), 4);
+        assert_eq!(run_buttons.as_array().unwrap().len(), 5);
         assert_eq!(run_buttons[2]["p"]["href"], "sand-answer://pane/t/00");
-        assert_eq!(run_buttons[3]["p"]["href"], "sand-answer://allow/t/00");
+        assert_eq!(run_buttons[3]["p"]["href"], "sand-answer://always/t/00", "Allow all, next to Run");
+        assert_eq!(run_buttons[3]["p"]["text"], ALLOW_ALL);
+        assert_eq!(run_buttons[4]["p"]["href"], "sand-answer://allow/t/00");
+        assert_eq!(Card::of("Sandbox 'x' asks to read a Tern pane:\n\nx").all.as_deref(), Some(ALLOW_ALL));
+        assert_eq!(card.all, None, "network access is no host action");
+        assert_eq!(mount.all, None, "nor is a mount");
     }
 
     #[test]

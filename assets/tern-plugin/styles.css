@@ -19,6 +19,8 @@
 .tv.covered:has([data-surface="sand.ask"]) [data-id^="sa-ask"],
 .tv.covered:has([data-surface="sand.ask"]) [data-id^="sa-ask"] *,
 .tv.covered:has([data-surface="sand.ask"]) [data-id^="sa-pill"],
-.tv.covered:has([data-surface="sand.ask"]) [data-id^="sa-pill"] * {
+.tv.covered:has([data-surface="sand.ask"]) [data-id^="sa-pill"] *,
+.tv.covered:has([data-surface="sand.ask"]) [data-id="sa-auto"],
+.tv.covered:has([data-surface="sand.ask"]) [data-id="sa-auto"] * {
 	pointer-events: auto !important;
 }

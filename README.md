@@ -801,6 +801,19 @@ characters, without control, invisible or direction-changing characters, so
 that nothing in it can hide from the prompt; anything else is refused without
 asking. A declined command is not asked about again for a moment.
 
+#### Approving host actions without asking
+
+The card asking to run a command or read a Tern pane has an **Allow all**
+button next to Allow (or Run): it allows this action and approves the ones
+after it without asking, so that `host_run` commands run in the background and
+panes are read with no question. A bolt icon then appears at the top right of
+sand's pane (in the terminal UI and on the native surface alike) and stays for
+the rest of the session: click it to ask first again, and again to go back to
+approving. Only you can choose either; the agent cannot reach them. Mounts and
+network access still ask. It starts off in every session and turns off when
+the session ends, and a pane read while it was on is asked about again once it
+is off. Outside Tern, the system dialog has no Allow all.
+
 The agent is told (in Claude Code's system prompt from the mod, or in the MCP
 server's instructions over ACP) to use `host_run` and `host_capture` when
 something it needs is not in the sandbox, and in Tern also about `tern_ls` and
