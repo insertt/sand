@@ -15,6 +15,7 @@
 //                                   { kind: 'host_capture', id, scrollback, lines, offset, reason }
 //                                   { kind: 'host_run', command, path, wait, layout, beside, corner, reason }
 //                                   { kind: 'host_stop', id }
+//                                   each with `session`: the session sand runs this agent in
 //   <policy dir>/results/<id>.json  sand: { ok, allowed, message, text }
 import { randomUUID } from 'node:crypto'
 import { readFileSync, writeFileSync } from 'node:fs'
@@ -25,6 +26,10 @@ const REQUESTS = process.env.SAND_REQUESTS_DIR || `${homedir()}/.sand-requests`
 const POLICY = process.env.SAND_POLICY_DIR || `${homedir()}/.sand-policy`
 /** Longer than the host dialog waits (five minutes), so its answer still arrives. */
 const WAIT_MS = Number(process.env.SAND_WAIT_MS) || 320_000
+/** The session sand runs this agent in, which every request names, so that sand asks in its pane. */
+const sessionOf = (v) => (typeof v === 'string' && /^\d{1,10}$/.test(v) ? v : undefined)
+let SESSION = sessionOf(process.env.SAND_SESSION)
+const named = (request) => (SESSION ? { ...request, session: SESSION } : request)
 
 const TOOL = {
   name: 'request_mount',
@@ -181,7 +186,7 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 async function ask(request) {
   const id = randomUUID()
   try {
-    writeFileSync(`${REQUESTS}/${id}.json`, JSON.stringify(request))
+    writeFileSync(`${REQUESTS}/${id}.json`, JSON.stringify(named(request)))
   } catch (err) {
     return text(`sand could not be asked: ${String(err)}`, true)
   }
@@ -260,7 +265,7 @@ function requestMount(args) {
   const mode = suffix ?? (args.mode === 'ro' ? 'ro' : 'rw')
   const reason = typeof args.reason === 'string' ? args.reason.slice(0, 300) : null
   try {
-    writeFileSync(`${REQUESTS}/${randomUUID()}.json`, JSON.stringify({ kind: 'mount', path, mode, reason }))
+    writeFileSync(`${REQUESTS}/${randomUUID()}.json`, JSON.stringify(named({ kind: 'mount', path, mode, reason })))
   } catch (err) {
     return text(`sand could not ask the user: ${String(err)}`, true)
   }
@@ -302,6 +307,8 @@ if (process.argv[2] === 'call') {
   try {
     args = JSON.parse(process.argv[4] ?? '{}')
   } catch {}
+  // The mod names its session in the call, should its variables not reach this process.
+  SESSION = sessionOf(args?.session) ?? SESSION
   const answer = (await call(process.argv[3], args)) ?? text(`no tool ${process.argv[3]}`, true)
   process.stdout.write(`${JSON.stringify(answer)}\n`)
 } else {

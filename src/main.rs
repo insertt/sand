@@ -17,6 +17,7 @@ mod panes;
 mod paths;
 mod policy;
 mod registry;
+mod relay;
 mod runtime;
 mod sbx;
 mod session;

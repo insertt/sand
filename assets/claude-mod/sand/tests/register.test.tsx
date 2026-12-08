@@ -376,6 +376,32 @@ test('in a session sand names, what the agent does is reported to sand, in order
   expect(new Set(reports.map(r => r.seq)).size).toBe(3)
 })
 
+test('outside Tern a named session files no status reports', async ($, on) => {
+  const files = bridge(on, {}, [], [], { SAND_SESSION: '4242', SAND_REPORT_STATUS: '0' })
+  on('session.state', (_, e) => ({ status: e.status }))
+  await $.session.state({ status: 'busy' })
+  expect(Object.keys(files).filter(p => p.startsWith(`${REQUESTS}/`))).toEqual([])
+})
+
+test("requests name the session, so that sand asks in that session's pane", async ($, on) => {
+  const files = bridge(on, {}, [], [], { SAND_SESSION: '4242', SAND_ASK_ON_HOST: '1' })
+  on('tool.call', () => ({ result: {}, text: 'HTTP/1.1 403 Forbidden\nBlocked by local rule for example.com:443' }))
+  const runs: (readonly string[])[] = []
+  on('process.run', (_, e) => {
+    runs.push(e.argv)
+    const answer = { content: [{ type: 'text', text: 'ran' }], isError: false }
+    return { value: { exitCode: 0, stdout: JSON.stringify(answer), stderr: '' } }
+  })
+  await $.tool.call({ tool: 'Bash', command: 'curl https://example.com' })
+  const request = Object.entries(files)
+    .map(([p, text]) => (p.startsWith(`${REQUESTS}/`) ? (JSON.parse(text) as Record<string, unknown>) : undefined))
+    .find(r => r?.host !== undefined)
+  expect(request).toEqual({ host: 'example.com:443', approval: null, option: null, session: '4242' })
+
+  await $.tool.call({ tool: 'mcp__sand__host_run', command: 'docker ps' })
+  expect(runs[0]?.slice(2)).toEqual(['call', 'host_run', JSON.stringify({ command: 'docker ps', session: '4242' })])
+})
+
 test('without a session named, nothing is reported', async ($, on) => {
   const files = bridge(on, {})
   on('session.state', (_, e) => ({ status: e.status }))

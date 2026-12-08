@@ -20,6 +20,10 @@
 //
 //   ~/.sand-requests/<id>.json        this mod: { kind: 'status', status, waiting, session, seq }
 //
+// Every request names the session it comes from (`session`, from
+// SAND_SESSION): sessions sharing a sandbox file into one directory, and sand
+// asks each question in the pane of the session whose agent asked.
+//
 // Its host_run, host_capture, host_stop and tern_ls tools run commands on the host (in
 // the background by default, or in a Tern pane when the person chooses that on
 // Tern) and read their output or Tern panes. They wait for sand's answer,
@@ -214,10 +218,17 @@ const requestsDir = async ($: EngineInterface) =>
 /** sand asks in its Tern dialog: requests are filed at once, with no row to choose in first. */
 const asksOnHost = async ($: EngineInterface) => (await $.env.get('SAND_ASK_ON_HOST')) === '1'
 
+/** The session sand runs this agent in: its requests name it, so that sand asks in that session's pane. */
+const sessionId = async ($: EngineInterface) => {
+  const session = await $.env.get('SAND_SESSION')
+  return session && /^\d{1,10}$/.test(session) ? session : undefined
+}
+
 /** Files a request for `block` and marks it sent; false when it could not be filed. */
 const file = async ($: EngineInterface, block: Block, request: Record<string, unknown>) => {
   try {
-    await $.fs.write(`${await requestsDir($)}/${block.id}.json`, JSON.stringify(request))
+    const session = await sessionId($)
+    await $.fs.write(`${await requestsDir($)}/${block.id}.json`, JSON.stringify(session ? { ...request, session } : request))
     return true
   } catch (err) {
     $.ui.toast(`Could not ask sand: ${String(err)}`)
@@ -350,8 +361,8 @@ let statusSeq = 0
 
 /** Tells sand what the agent does (busy, waiting on the person, idle), for the Tern pane the session runs in. */
 const reportState = async ($: EngineInterface, state: SessionState) => {
-  const session = await $.env.get('SAND_SESSION')
-  if (!session) return
+  const session = await sessionId($)
+  if (!session || (await $.env.get('SAND_REPORT_STATUS')) === '0') return
   statusSeq = Math.max(Date.now() * 1000, statusSeq + 1)
   const report = { kind: 'status', status: state.status, waiting: state.waitingFor ?? null, session, seq: statusSeq }
   await $.fs.write(`${await requestsDir($)}/${crypto.randomUUID()}.json`, JSON.stringify(report)).catch(() => undefined)
@@ -360,7 +371,9 @@ const reportState = async ($: EngineInterface, state: SessionState) => {
 /** Runs a Tern tool through sand's MCP server, which waits for sand's answer. */
 const ternTool = async ($: EngineInterface, name: string, args: Record<string, unknown>) => {
   const server = `${await home($)}/${MCP_SERVER}`
-  const ran = await $.process.run(['node', server, 'call', name, JSON.stringify(args)], { timeoutMs: WAIT_MS })
+  const session = await sessionId($)
+  const call = JSON.stringify(session ? { ...args, session } : args)
+  const ran = await $.process.run(['node', server, 'call', name, call], { timeoutMs: WAIT_MS })
   let answer: { content?: { text?: string }[]; isError?: boolean } | undefined
   try {
     answer = JSON.parse(ran.stdout)

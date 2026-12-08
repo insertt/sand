@@ -248,8 +248,6 @@ const CONFIRM_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300)
 /// cards there instead of host dialogs, and sbx's pending network approvals
 /// show there with their options. `None` without a native surface.
 pub fn bridge_hooks() -> Option<crate::network::Hooks> {
-    use crate::network::Answer;
-
     let (tx, waker) = {
         let host = host();
         let host = host.as_ref()?;
@@ -264,10 +262,33 @@ pub fn bridge_hooks() -> Option<crate::network::Hooks> {
     if !send(Command::Approvals(answers_tx)) {
         return None;
     }
-    let ask = send.clone();
-    let confirm = Box::new(move |question: &str| {
+    let confirm = confirm_hook()?;
+    let watch = send.clone();
+    let pending = Box::new(move |approvals: &[crate::network::Approval]| {
+        watch(Command::Update(Update::Pending(approvals.to_vec())));
+    });
+    let told = Box::new(move |asked: &crate::network::Asked, outcome: &crate::network::Outcome| {
+        send(Command::Told(asked.clone(), outcome.clone()));
+    });
+    Some(crate::network::Hooks { confirm, pending, answers, told })
+}
+
+/// Asks the person a question as a card on the native surface; `None`
+/// without one. Questions for this session that another session sharing the
+/// sandbox answers come here too (`relay`).
+pub fn confirm_hook() -> Option<crate::network::Confirm> {
+    use crate::network::Answer;
+
+    let (tx, waker) = {
+        let host = host();
+        let host = host.as_ref()?;
+        (host.tx.clone(), host.waker.clone())
+    };
+    Some(Box::new(move |question: &str| {
         let (reply, answer) = mpsc::channel();
-        if !ask(Command::Confirm { ask: question.into(), reply }) {
+        let sent = tx.send(Command::Confirm { ask: question.into(), reply }).is_ok();
+        waker.wake();
+        if !sent {
             return Answer::Unavailable("the native session has ended".to_string());
         }
         match answer.recv_timeout(CONFIRM_TIMEOUT) {
@@ -278,15 +299,7 @@ pub fn bridge_hooks() -> Option<crate::network::Hooks> {
                 Answer::Unavailable("the native session has ended".to_string())
             }
         }
-    });
-    let watch = send.clone();
-    let pending = Box::new(move |approvals: &[crate::network::Approval]| {
-        watch(Command::Update(Update::Pending(approvals.to_vec())));
-    });
-    let told = Box::new(move |asked: &crate::network::Asked, outcome: &crate::network::Outcome| {
-        send(Command::Told(asked.clone(), outcome.clone()));
-    });
-    Some(crate::network::Hooks { confirm, pending, answers, told })
+    }))
 }
 
 /// The updater's way to the person on the native surface: its questions are

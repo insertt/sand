@@ -139,6 +139,23 @@ fn starting(log: &[String], prefix: &str) -> Vec<String> {
     log.iter().filter(|line| line.starts_with(prefix)).cloned().collect()
 }
 
+/// An `sbx run` line without the session's own variables, which carry its process id.
+fn launch(line: &str) -> String {
+    let ours = |word: &str| word.starts_with("SAND_SESSION=") || word.starts_with("SAND_REPORT_STATUS=");
+    let words: Vec<&str> = line.split(' ').collect();
+    let mut kept = Vec::new();
+    let mut i = 0;
+    while i < words.len() {
+        if words[i] == "-e" && words.get(i + 1).is_some_and(|w| ours(w)) {
+            i += 2;
+        } else {
+            kept.push(words[i]);
+            i += 1;
+        }
+    }
+    kept.join(" ")
+}
+
 fn stderr(out: &Output) -> String {
     String::from_utf8_lossy(&out.stderr).into_owned()
 }
@@ -691,7 +708,7 @@ fn mcp_servers_needing_auth_are_not_authorized_without_a_terminal() {
     assert!(starting(&log, "mcp auth").is_empty(), "{log:#?}");
     assert!(err.contains("Authorizing MCP servers: gitlab\n"), "{err}");
     assert!(err.contains("no terminal") && err.contains("run `sbx mcp auth gitlab` yourself"), "{err}");
-    assert_eq!(log.last().unwrap(), "run --name claude-proj");
+    assert_eq!(launch(log.last().unwrap()), "run --name claude-proj");
 
     // Nothing to do, nothing said.
     fs::write(
@@ -1039,7 +1056,7 @@ fn skills_are_imported_by_sbx_unless_it_cannot_or_the_harness_opts_out() {
     let out = env.command(&["claude"]).env("FAKE_SBX_SKILLS_FAIL", "1").output().unwrap();
     assert!(out.status.success(), "{}", stderr(&out));
     assert!(stderr(&out).contains("`sbx skills import` failed"), "{}", stderr(&out));
-    assert_eq!(env.take_log().last().unwrap(), "run --name claude-proj");
+    assert_eq!(launch(env.take_log().last().unwrap()), "run --name claude-proj");
 
     env.ok(&["opencode"]);
     assert!(starting(&env.take_log(), "skills").is_empty(), "sbx has no skills mount for opencode");
@@ -1059,7 +1076,9 @@ fn claude_gets_a_status_line_and_bypass_flags() {
 
     env.ok(&["claude", "--", "fix the build"]);
     let log = env.take_log();
-    assert_eq!(log.last().unwrap(), "run --name claude-proj -- --dangerously-skip-permissions fix the build");
+    let run = log.last().unwrap();
+    assert!(run.contains(" -e SAND_SESSION=") && run.contains(" -e SAND_REPORT_STATUS=0"), "{run}");
+    assert_eq!(launch(run), "run --name claude-proj -- --dangerously-skip-permissions fix the build");
 
     let staged = env.sandbox_dir("claude-proj").join("runtime/sync/home/.claude");
     let settings: serde_json::Value =
@@ -1072,7 +1091,7 @@ fn claude_gets_a_status_line_and_bypass_flags() {
 
     // Flag-style arguments are appended to sbx's defaults untouched.
     env.ok(&["claude", "--", "--continue"]);
-    assert_eq!(env.take_log().last().unwrap(), "run --name claude-proj -- --continue");
+    assert_eq!(launch(env.take_log().last().unwrap()), "run --name claude-proj -- --continue");
 }
 
 #[test]
@@ -1091,7 +1110,7 @@ fn vertex_auth_registers_a_refreshing_token_secret_and_points_claude_at_vertex()
     assert_eq!(starting(&log, "secret"), vec![secret]);
     let at = |needle: &str| log.iter().position(|l| l.contains(needle)).unwrap_or_else(|| panic!("{needle}: {log:#?}"));
     assert!(at("secret set-custom") < at("create --name claude-proj"), "{log:#?}");
-    assert_eq!(log.last().unwrap(), "run --name claude-proj -e ANTHROPIC_AUTH_TOKEN=sand-vertex-claude-proj");
+    assert_eq!(launch(log.last().unwrap()), "run --name claude-proj -e ANTHROPIC_AUTH_TOKEN=sand-vertex-claude-proj");
     assert!(
         has(
             &log,
@@ -1151,7 +1170,7 @@ fn vertex_auth_registers_a_refreshing_token_secret_and_points_claude_at_vertex()
     env.ok(&["claude"]);
     let log = env.take_log();
     assert!(starting(&log, "secret").is_empty());
-    assert_eq!(log.last().unwrap(), "run --name claude-proj");
+    assert_eq!(launch(log.last().unwrap()), "run --name claude-proj");
     let settings: serde_json::Value = serde_json::from_str(&fs::read_to_string(&staged).unwrap()).unwrap();
     assert_eq!(
         settings["env"],

@@ -88,6 +88,8 @@ pub fn mcp_server(sandbox_home: &str) -> Value {
             {"name": "SAND_POLICY_DIR", "value": format!("{sandbox_home}/{POLICY_DIR_NAME}")},
             {"name": "SAND_REQUESTS_DIR", "value": format!("{sandbox_home}/{REQUESTS_DIR_NAME}")},
             {"name": "SAND_ASK_ON_HOST", "value": if panes::asks_in_tern() { "1" } else { "0" }},
+            // Its requests name this session, whose pane asks their questions (`relay`).
+            {"name": crate::attention::SESSION_ENV, "value": crate::attention::session_id()},
         ],
     })
 }
@@ -696,6 +698,8 @@ impl Bridge {
             runs: 0,
             inline: inline.clone(),
             auto: &AUTO_APPROVE,
+            session: crate::attention::session_id(),
+            asker: None,
         };
         if let Some(hooks) = hooks {
             worker.confirm = hooks.confirm;
@@ -772,7 +776,14 @@ struct Worker {
     /// The question asked in the agent's UI, which the mod answers.
     inline: Option<Inline>,
     /// Whether host actions are approved without asking: `AUTO_APPROVE`, which the toggle flips.
+    /// It is this session's choice, for the requests that name this session (or none):
+    /// a request's session is its agent's claim, which any agent in the sandbox can make.
     auto: &'static AtomicBool,
+    /// This session (`attention::session_id`), and the one whose agent filed
+    /// the request being answered, when it says: a question for another
+    /// session sharing the sandbox is asked in that session's pane (`relay`).
+    session: String,
+    asker: Option<String>,
 }
 
 /// Exit status of a background host command.
@@ -1086,6 +1097,13 @@ impl Worker {
             }
         };
         let _ = fs::remove_file(path);
+        self.asker = request.session.clone().filter(|s| crate::attention::valid_session(s));
+        let outcome = self.take_request(id, request);
+        self.asker = None;
+        outcome
+    }
+
+    fn take_request(&mut self, id: &str, request: Request) -> Option<Outcome> {
         // Nobody reads a status's result, and the log would fill with them.
         if request.kind.as_deref() == Some("status") {
             self.pass_status(&request);
@@ -1231,7 +1249,7 @@ impl Worker {
             question.push_str(&format!("\n\nThe agent says: \u{201c}{reason}\u{201d}"));
         }
         question.push_str("\n\nMount it?");
-        match if confirmed { Answer::Allow } else { (self.confirm)(&question) } {
+        match if confirmed { Answer::Allow } else { self.ask(&question, false) } {
             Answer::Allow | Answer::AllowInPane => {}
             Answer::Deny => {
                 self.declined.insert(key, Instant::now());
@@ -1356,7 +1374,9 @@ impl Worker {
             }
         };
         // Only sand's pane or one the agent's own commands opened: the user's other panes are left alone.
-        let target = if let Some(own) = self.own_pane.clone() {
+        // The pane of the session whose agent asks: a command run in a pane opens beside it.
+        let asker_pane = self.asker_pane();
+        let target = if let Some(own) = asker_pane.clone() {
             match given(&request.beside) {
                 None => Some(own),
                 Some(b) if b == own => Some(own),
@@ -1394,7 +1414,7 @@ impl Worker {
         };
         let shown = dir.display().to_string();
         let key = format!("run:{shown}:{command}");
-        if self.auto.load(Ordering::Relaxed) {
+        if self.auto_here() {
             return self.start_background_run(req_id, request, command, &dir, &shown, wait);
         }
         if self.declined.get(&key).is_some_and(|at| at.elapsed() < DECLINE_COOLDOWN) {
@@ -1402,7 +1422,7 @@ impl Worker {
                 "running `{command}`: declined on the host a moment ago"
             )));
         }
-        let place = if self.tern.is_some() && self.own_pane.is_some() {
+        let place = if self.tern.is_some() && asker_pane.is_some() {
             "in the background (or choose Run in pane to open a Tern pane)"
         } else {
             "in the background"
@@ -1416,10 +1436,10 @@ impl Worker {
             question.push_str(&format!("\n\nThe agent says: \u{201c}{reason}\u{201d}"));
         }
         question.push_str("\n\nRun it?");
-        match (self.confirm)(&question) {
+        match self.ask(&question, true) {
             Answer::Allow => self.start_background_run(req_id, request, command, &dir, &shown, wait),
             Answer::AllowInPane => {
-                if let (Some(_), Some(own), Some(target)) = (&self.tern, self.own_pane.clone(), target) {
+                if let (Some(_), Some(own), Some(target)) = (&self.tern, asker_pane, target) {
                     self.start_pane_run(req_id, request, command, &shown, direction, corner, own, target, wait)
                 } else {
                     self.start_background_run(req_id, request, command, &dir, &shown, wait)
@@ -1945,10 +1965,7 @@ impl Worker {
         let label = pane.label();
         let key = format!("pane:{id}");
         // Auto-approved reads are not remembered: once the toggle is off, the pane is asked about again.
-        if !self.auto.load(Ordering::Relaxed)
-            && !self.readable.contains(&(id, scrollback))
-            && !self.readable.contains(&(id, true))
-        {
+        if !self.auto_here() && !self.readable.contains(&(id, scrollback)) && !self.readable.contains(&(id, true)) {
             if self.declined.get(&key).is_some_and(|at| at.elapsed() < DECLINE_COOLDOWN) {
                 return Outcome::done(format!("reading pane {label}: declined on the host a moment ago"));
             }
@@ -1965,7 +1982,7 @@ impl Worker {
                 question.push_str(&format!("\n\nThe agent says: \u{201c}{reason}\u{201d}"));
             }
             question.push_str("\n\nLet it read the pane?");
-            match (self.confirm)(&question) {
+            match self.ask(&question, true) {
                 Answer::Allow | Answer::AllowInPane => {
                     self.readable.insert((id, scrollback));
                 }
@@ -2020,7 +2037,7 @@ impl Worker {
                 "Sandbox '{}' asks for network access to {host}.\n\nAnswer: {}\n\nAllow it?",
                 self.sandbox, choice.label
             );
-            match (self.confirm)(&question) {
+            match self.ask(&question, false) {
                 Answer::Allow | Answer::AllowInPane => {}
                 Answer::Deny => return Outcome::done(format!("{host}: declined on the host")),
                 Answer::Unavailable(why) => return unavailable(&why, &self.sandbox, host),
@@ -2104,7 +2121,7 @@ impl Worker {
                 self.sandbox
             ),
         };
-        match if confirmed { Answer::Allow } else { (self.confirm)(&question) } {
+        match if confirmed { Answer::Allow } else { self.ask(&question, false) } {
             Answer::Allow | Answer::AllowInPane => {}
             Answer::Deny => {
                 self.declined.insert(host.to_string(), Instant::now());
@@ -2150,6 +2167,36 @@ impl Worker {
     }
 
     /// Appends the request and its outcome to the sandbox's log on the host.
+    /// Asks the person `question`: in the pane of the session whose agent
+    /// asked, when that is another session sharing the sandbox and it answers
+    /// (`relay`), else here. `host_action` for a command or a pane to read,
+    /// which that session's Allow all covers.
+    fn ask(&mut self, question: &str, host_action: bool) -> Answer {
+        if let Some(other) = self.asker.clone().filter(|s| *s != self.session) {
+            let dir = self.dirs.sandbox_dir(&self.sandbox);
+            if let Some(answer) = crate::relay::ask(&dir, &other, question, host_action) {
+                return answer;
+            }
+        }
+        (self.confirm)(question)
+    }
+
+    /// The Tern pane of the session whose agent filed the request: this
+    /// session's, or the one another session sharing the sandbox says is its own.
+    fn asker_pane(&self) -> Option<String> {
+        match self.asker.as_ref().filter(|s| **s != self.session) {
+            Some(other) => crate::relay::pane(&self.dirs.sandbox_dir(&self.sandbox), other),
+            None => self.own_pane.clone(),
+        }
+    }
+
+    /// Whether this session approves host actions without asking and the
+    /// request names it (or no session): one naming another session is asked
+    /// about in that session's pane. The name is the agent's claim, not proof.
+    fn auto_here(&self) -> bool {
+        self.auto.load(Ordering::Relaxed) && self.asker.as_ref().is_none_or(|s| *s == self.session)
+    }
+
     fn record(&self, request: &Request, outcome: &Outcome) {
         // What a pane showed stays out of the log: it can hold anything.
         let outcome = json!({ "ok": outcome.ok, "allowed": outcome.allowed, "message": outcome.message });
@@ -2371,6 +2418,8 @@ mod tests {
             inline: None,
             // Each test its own: the global one is the session's.
             auto: Box::leak(Box::new(AtomicBool::new(false))),
+            session: "1".into(),
+            asker: None,
         };
         worker.reset();
         (worker, asked)
@@ -2869,6 +2918,54 @@ mod tests {
         let again = file(&mut worker, "a3", json!({"kind": "host_capture", "id": "42"}));
         assert!(again["message"].as_str().unwrap().contains("declined"), "{again}");
         assert_eq!(asked.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_question_for_another_session_is_asked_in_its_pane() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut worker, asked) = worker(tmp.path(), Answer::Allow);
+        worker.auto.store(true, Ordering::Relaxed);
+        let (tern, calls) = fake_tern("pane text");
+        worker.tern = Some(tern);
+        let there = Arc::new(Mutex::new(Vec::new()));
+        let seen = there.clone();
+        let sandbox_dir = worker.dirs.sandbox_dir("claude-proj");
+        let relay = crate::relay::Relay::start(
+            &sandbox_dir,
+            "99",
+            None,
+            Box::new(move |q| {
+                seen.lock().unwrap().push(q.to_string());
+                Answer::Allow
+            }),
+        );
+        let start = Instant::now();
+        while !crate::relay::alive(&sandbox_dir, "99") {
+            assert!(start.elapsed() < Duration::from_secs(3));
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        // This session approves its own agent's host actions without asking, not another's.
+        let read = file(&mut worker, "s1", json!({"kind": "host_capture", "id": "42", "session": "99"}));
+        assert_eq!(read["ok"], true, "{read}");
+        assert!(calls.lock().unwrap().iter().any(|c| c.starts_with("capture 42")));
+        assert_eq!(there.lock().unwrap().len(), 1, "asked in session 99's pane");
+        assert!(asked.lock().unwrap().is_empty(), "not here");
+        let own = file(&mut worker, "s2", json!({"kind": "host_capture", "id": "42", "session": "1"}));
+        assert_eq!(own["ok"], true, "{own}");
+        assert_eq!(there.lock().unwrap().len(), 1);
+        assert!(asked.lock().unwrap().is_empty(), "its own: approved without asking");
+
+        // A session that is gone: asked here instead.
+        relay.finish();
+        let start = Instant::now();
+        while crate::relay::alive(&sandbox_dir, "99") {
+            assert!(start.elapsed() < Duration::from_secs(3));
+            thread::sleep(Duration::from_millis(20));
+        }
+        worker.auto.store(false, Ordering::Relaxed);
+        file(&mut worker, "s3", json!({"host": "pypi.org", "session": "99"}));
+        assert_eq!(asked.lock().unwrap().len(), 1, "{:?}", asked.lock().unwrap());
     }
 
     #[test]
