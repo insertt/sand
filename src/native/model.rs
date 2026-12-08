@@ -1031,24 +1031,42 @@ impl Transcript {
     }
 }
 
-/// A question only the person may answer, with what its two buttons say.
+/// How the person answered a [`Confirm`] card on the native surface.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConfirmAnswer {
+    Allow,
+    AllowInPane,
+    Deny,
+}
+
+/// A question only the person may answer, with what its buttons say.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Confirm {
     pub question: String,
     pub yes: String,
+    pub alt: Option<String>,
     pub no: String,
 }
 
 impl Confirm {
     pub fn new(question: impl Into<String>, yes: impl Into<String>, no: impl Into<String>) -> Self {
-        Self { question: question.into(), yes: yes.into(), no: no.into() }
+        Self { question: question.into(), yes: yes.into(), alt: None, no: no.into() }
     }
 }
 
-/// A mount or a host: allowed or denied.
+/// A mount, host, pane or command: allowed (or run in a pane) or denied.
 impl From<&str> for Confirm {
     fn from(question: &str) -> Self {
-        Self::new(question, "Allow", "Deny")
+        if question.contains("asks to run a command") {
+            Self {
+                question: question.into(),
+                yes: "Run".into(),
+                alt: crate::panes::own_pane().map(|_| "Run in pane".into()),
+                no: "Deny".into(),
+            }
+        } else {
+            Self::new(question, "Allow", "Deny")
+        }
     }
 }
 

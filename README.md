@@ -731,28 +731,30 @@ session no longer asks. `SAND_PROGRAM_STATUS=0` turns the reports off. Other
 terminals get Claude Code's own notifications, as sand passes it the
 terminal's variables.
 
-### Reading Tern panes
+### Reading output and Tern panes
 
-When sand runs in a Tern pane, the agent gets two more tools, from the mod in
-Claude Code's own UI and from sand's MCP server over ACP: `tern_ls` lists the
-panes of that Tern window (id, title, session, program and directory), tab by
-tab as they are laid out: each split (side by side or one above the other, and
-how it divides), each pane's size in cells, which panes float over which, and
-which ones `tern_run` opened and can place new panes beside. The agent plans a
-layout from it. And
-`tern_capture` reads the text one of them shows, with its scrollback if asked.
+The agent gets `host_capture` (from the mod in Claude Code's own UI and from
+sand's MCP server over ACP) to read output from a background host command
+started by `host_run` (e.g. `id: "run-1"`) or from a pane of your Tern window
+(using its numeric id). When sand runs in Tern, `tern_ls` lists the panes of
+that Tern window (id, title, session, program and directory), tab by tab as they
+are laid out: each split (side by side or one above the other, and how it
+divides), each pane's size in cells, which panes float over which, and which
+ones `host_run` opened and can place new panes beside.
 So that a long log does not fill the agent's context, only the lines it asks
-for come back: `lines` of the last ones (with scrollback, 200 unless it says),
-ending `offset` lines before the last to page back, under a note on which
-lines they are and how many there are (at most 256 KiB either way). Neither `tern` nor Tern's socket is in the sandbox: the
-request goes through the bridge directory, and sand runs `tern ls` or
-`tern capture` on the host. Listing is not asked about, as it shows names
-and layout alone. Reading a pane is: the first time the agent asks for one, sand asks you
-which pane it is and what it runs, and the agent may read that pane again for
-the rest of the session without asking. A declined pane is not asked about
-again for a moment, panes are named by id alone (never a title or program,
-which could match another pane than the question showed), and what a pane
-showed is kept out of `network-prompts.log`. Outside Tern both tools say so.
+for come back: `lines` of the last ones (200 by default for background runs and
+Tern scrollback), ending `offset` lines before the last to page back, under a
+note on which lines they are and how many there are (at most 256 KiB either
+way). Neither `tern` nor Tern's socket is in the sandbox: the request goes
+through the bridge directory, and sand runs `tern ls` or `tern capture` on the
+host. Listing is not asked about, as it shows names and layout alone. Reading a
+pane you opened yourself is asked about once per pane for the session; commands
+and panes started by `host_run` are readable without a second question. A
+declined pane is not asked about again for a moment, panes are named by id alone
+(never a title or program, which could match another pane than the question
+showed), and captured text is kept out of `network-prompts.log`. Outside Tern,
+`tern_ls` and numeric pane captures say so while `host_capture` still reads
+background host runs.
 
 With native drawing turned off, in a Tern pane that opens agent commands as
 ACP chats (Settings › Agents), `sand <harness>` then sets the sandbox up as usual and opens the session in
@@ -769,40 +771,40 @@ UI, add the agent's id to `agents.keep_tui` in Tern's settings.
 
 ### Running commands on the host
 
-`tern_run` lets the agent propose a command that cannot run in the sandbox,
-such as `docker compose logs -f`, the user's local servers or tools only
-installed on the host. Each command is asked about in the card, which shows
-it whole with its directory and the agent's reason and says it runs on your
-computer, outside the sandbox; nothing is remembered between commands. On
-Allow it runs through your login shell in a new Tern pane split below
-sand's, or to its right with `layout: "right"`; with `layout: "float"`
-it floats over sand's pane instead (picture in picture), and `corner`
-(`tl`, `tr`, `bl`, `br`) picks where it sits. With `beside` the agent splits
-or floats over a pane an earlier `tern_run` opened instead of sand's, to lay
-out several panes; your other panes are never used. The card says where it
-opens. The agent is told to float a command whose output only it needs, such
-as a test run it reads the logs of, and to split for one you will watch or go
-on in, such as a dev server or commands it runs to help you. Once the command
-ends, always, your login shell starts in the pane, in
-the same directory, so you can look into what the agent ran and go on there;
-the pane closes when you exit that shell. A float an earlier `tern_run`
-opened, never one of yours, is reused for the next float over the same pane
-(and in the same corner, when one is asked for) once its command has
-ended: the command is typed into the login shell waiting there, as a script in sand's own directory that goes to its
-directory, shows it and runs it, and the card names that pane instead of a
-new one. A float still running, or a split, is never reused. The agent gets the pane's id: it
-reads the output with `tern_capture`, without a second question for that pane.
+`host_run` lets the agent propose a command that cannot run in the sandbox,
+such as `docker compose logs`, local servers or tools only installed on the
+host. Each command is asked about on the host, showing it whole with its
+directory and the agent's reason; nothing is remembered between commands.
+
+By default, approving runs the command directly in the background on your
+computer (no terminal pane needed, so it works in any terminal). `host_run`
+waits up to `wait` seconds (default 5, max 30, or `0` to return immediately)
+without blocking other host prompts: if the command finishes in time, its exit
+status and output (last 200 lines) come back directly in the tool result; if it
+is still running, the tool returns its run id (e.g. `run-1`) and any output so
+far so the agent can read more later with `host_capture`. Commands still
+running when the session ends are stopped, with what they started, and their
+output is removed. The agent can stop one sooner with `host_stop` and its run
+id, which needs no question; its output stays readable. A command run in a Tern
+pane stops when you close the pane.
+
+On Tern, the permission card also offers **Run in pane**, which opens the
+command in a Tern pane instead (using optional `layout`, `beside`, and `corner`
+hints from the agent, and reusing an idle float the agent opened over the same
+pane). Once a pane's command ends, your login shell stays open in the pane so
+you can inspect what it did and continue there; the pane closes when you exit
+that shell.
+
 The directory defaults to the primary workspace; `~/…` and paths relative to
 the workspace work as for mounts. A command must be one line of at most 300
 characters, without control, invisible or direction-changing characters, so
-that nothing in it can hide from the card; anything else is refused without
+that nothing in it can hide from the prompt; anything else is refused without
 asking. A declined command is not asked about again for a moment.
 
-While sand asks in Tern, the agent is also told, in Claude Code's system
-prompt (from the mod) or in the MCP server's instructions over ACP, to reach
-for `tern_run` when something it needs is not in the sandbox rather than ask
-you to run it by hand, and for `tern_ls` and `tern_capture` to read what you
-already have open.
+The agent is told (in Claude Code's system prompt from the mod, or in the MCP
+server's instructions over ACP) to use `host_run` and `host_capture` when
+something it needs is not in the sandbox, and in Tern also about `tern_ls` and
+Tern panes.
 ## Configuration
 
 `sand` reads `config.toml` from the platform config directory
@@ -889,7 +891,7 @@ Windows; a published release builds and attaches the executables.
 
 The Claude Code mod that `sand` ships into sandboxes lives in
 `assets/claude-mod/sand`, and the MCP server that gives ACP agents
-`request_mount`, `tern_ls`, `tern_capture` and `tern_run` in `assets/mcp/sand.mjs`; both
+`request_mount`, `tern_ls`, `host_capture`, `host_run` and `host_stop` in `assets/mcp/sand.mjs`; both
 are compiled into the binary. The mod's Tern tools run that server's
 `call` mode (`node sand.mjs call <tool> <arguments>`), since a hook may not
 wait minutes for the answer. The Tern plugin that answers sand's cards is in

@@ -38,7 +38,7 @@ use crate::mcp::McpStatus;
 use crate::runtime::ApiState;
 use crate::sbx::Sbx;
 use driver::Driver;
-pub use model::{Confirm, Limits};
+pub use model::{Confirm, ConfirmAnswer, Limits};
 pub use view::Info;
 use view::Msg;
 
@@ -66,7 +66,7 @@ pub enum Command {
     /// answer goes to `reply`.
     Confirm {
         ask: Confirm,
-        reply: Sender<bool>,
+        reply: Sender<ConfirmAnswer>,
     },
     /// Where answers to sbx's pending network approvals, and to hosts seen
     /// blocked, go.
@@ -271,8 +271,9 @@ pub fn bridge_hooks() -> Option<crate::network::Hooks> {
             return Answer::Unavailable("the native session has ended".to_string());
         }
         match answer.recv_timeout(CONFIRM_TIMEOUT) {
-            Ok(true) => Answer::Allow,
-            Ok(false) | Err(mpsc::RecvTimeoutError::Timeout) => Answer::Deny,
+            Ok(ConfirmAnswer::Allow) => Answer::Allow,
+            Ok(ConfirmAnswer::AllowInPane) => Answer::AllowInPane,
+            Ok(ConfirmAnswer::Deny) | Err(mpsc::RecvTimeoutError::Timeout) => Answer::Deny,
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 Answer::Unavailable("the native session has ended".to_string())
             }
@@ -307,7 +308,10 @@ pub fn update_ui() -> Option<crate::update::Ui> {
         ask: Box::new(move |question, yes, no| {
             let (reply, answer) = mpsc::channel();
             // Unanswered, the card stays; the chat's end drops it.
-            ask(Command::Confirm { ask: Confirm::new(question, yes, no), reply }).then(|| answer.recv().ok()).flatten()
+            ask(Command::Confirm { ask: Confirm::new(question, yes, no), reply })
+                .then(|| answer.recv().ok())
+                .flatten()
+                .map(|said| !matches!(said, ConfirmAnswer::Deny))
         }),
         status: Box::new(move |image| {
             status(Command::Update(Update::Image(image)));

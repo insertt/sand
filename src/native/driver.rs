@@ -24,7 +24,7 @@ use super::model::{
     Approval, Entry, Image, Mode, Prompt, Question, SessionEntry, SessionPicker, Setting, Transcript, Turn,
 };
 use super::view::{Completion, EDITOR, Info, Msg, STYLE, completions, view};
-use super::{ChatSpec, Command, Mounts, Update};
+use super::{ChatSpec, Command, ConfirmAnswer, Mounts, Update};
 use crate::log::Line;
 use crate::network::{Answered, Asked, Outcome};
 use crate::sbx::Sbx;
@@ -111,7 +111,7 @@ pub struct Driver {
     /// Set when a turn ends, for the limits to be asked for again.
     usage_poke: Arc<AtomicBool>,
     /// Where the answers to the person's questions go, oldest first.
-    confirm_replies: Vec<Sender<bool>>,
+    confirm_replies: Vec<Sender<ConfirmAnswer>>,
     /// Where answers to sbx's network approvals, and to blocked hosts, go.
     approvals: Option<Sender<Answered>>,
     /// What sand tells the agent with the next message (a host allowed since).
@@ -1620,8 +1620,8 @@ mod tests {
         });
         assert_eq!(d.t.confirms.len(), 1);
         assert_eq!(d.t.notes[0].text, "Sandbox 'x' asks to mount a directory:");
-        d.msg(Msg::Confirm(0, true));
-        assert!(answer.recv().unwrap());
+        d.msg(Msg::Confirm(0, ConfirmAnswer::Allow));
+        assert_eq!(answer.recv().unwrap(), ConfirmAnswer::Allow);
         assert!(d.t.confirms.is_empty());
 
         let (answers, answered) = std::sync::mpsc::channel();

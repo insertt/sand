@@ -66,7 +66,7 @@ pub fn terminal_ui(end: Arc<AtomicBool>, inline: Option<crate::network::Inline>)
             // Forging this answer gives the agent nothing: an update, or none.
             None if inline.is_some() => inline.as_ref().and_then(|i| i.ask(question, yes, no)),
             None => match crate::network::confirm(question) {
-                crate::network::Answer::Allow => Some(true),
+                crate::network::Answer::Allow | crate::network::Answer::AllowInPane => Some(true),
                 // The dialog's own timeout says Deny too: that is "not now", never "skip".
                 crate::network::Answer::Deny | crate::network::Answer::Unavailable(_) => None,
             },
