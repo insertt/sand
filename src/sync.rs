@@ -85,17 +85,59 @@ fn strip_secret_env(settings: &mut Value) -> Vec<String> {
     secret
 }
 
-/// Merged settings plus the names of host `env` entries withheld as credentials.
+/// Removes, at any depth, entries whose key is one of `keys` (any case) and
+/// returns their paths (`provider.openai.options.apiKey`). A value that only
+/// names an environment variable (`{env:NAME}`) is no credential and stays.
+fn strip_secret_keys(settings: &mut Value, keys: &[String]) -> Vec<String> {
+    fn walk(value: &mut Value, keys: &[String], path: &str, out: &mut Vec<String>) {
+        match value {
+            Value::Object(map) => {
+                let secret: Vec<String> = map
+                    .iter()
+                    .filter(|(k, v)| {
+                        keys.iter().any(|key| key.eq_ignore_ascii_case(k)) && !is_env_reference(v) && !v.is_object()
+                    })
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                for key in secret {
+                    map.remove(&key);
+                    out.push(format!("{path}{key}"));
+                }
+                for (k, v) in map.iter_mut() {
+                    walk(v, keys, &format!("{path}{k}."), out);
+                }
+            }
+            Value::Array(items) => {
+                for (i, v) in items.iter_mut().enumerate() {
+                    walk(v, keys, &format!("{path}{i}."), out);
+                }
+            }
+            _ => {}
+        }
+    }
+    fn is_env_reference(value: &Value) -> bool {
+        value.as_str().is_some_and(|s| {
+            s.strip_prefix("{env:").and_then(|rest| rest.strip_suffix('}')).is_some_and(|name| !name.contains('}'))
+        })
+    }
+    let mut out = Vec::new();
+    if !keys.is_empty() {
+        walk(settings, keys, "", &mut out);
+    }
+    out
+}
+
+/// Merged settings plus the host entries withheld as credentials.
 pub struct Merged {
     pub content: String,
-    pub withheld_env: Vec<String>,
+    pub withheld: Vec<String>,
 }
 
 /// Merges settings in precedence order: sandbox defaults < host settings < sand overlay.
 pub fn merge_settings(base: &str, host: Option<&str>, profile: &Profile) -> Result<Merged> {
     let format = profile.settings_format;
     let mut merged = parse_settings(base, format, "the sandbox's settings file")?;
-    let mut withheld_env = Vec::new();
+    let mut withheld = Vec::new();
     if let Some(host) = host {
         let mut host = parse_settings(host, format, "the host settings file")?;
         if let Value::Object(map) = &mut host {
@@ -103,11 +145,12 @@ pub fn merge_settings(base: &str, host: Option<&str>, profile: &Profile) -> Resu
                 map.remove(key);
             }
         }
-        withheld_env = strip_secret_env(&mut host);
+        withheld = strip_secret_env(&mut host);
+        withheld.extend(strip_secret_keys(&mut host, &profile.secret_keys));
         deep_merge(&mut merged, host);
     }
     deep_merge(&mut merged, profile.overlay.clone());
-    Ok(Merged { content: render_settings(merged, format)?, withheld_env })
+    Ok(Merged { content: render_settings(merged, format)?, withheld })
 }
 
 /// Host path prefixes and the sandbox paths they are copied to.
@@ -306,7 +349,7 @@ pub struct SettingsFile {
     pub rel: String,
     pub content: String,
     /// Host `env` entries left out because their names look like credentials.
-    pub withheld_env: Vec<String>,
+    pub withheld: Vec<String>,
 }
 
 /// Builds `<sync_dir>/home` (a mirror of what goes into the sandbox home) and
@@ -429,8 +472,8 @@ pub fn plan_settings(
         }
         None => None,
     };
-    let Merged { content, withheld_env } = merge_settings(&base, host_text.as_deref(), profile)?;
-    Ok(Some(SettingsFile { rel: rel_join(sandbox_dir, &name), content, withheld_env }))
+    let Merged { content, withheld } = merge_settings(&base, host_text.as_deref(), profile)?;
+    Ok(Some(SettingsFile { rel: rel_join(sandbox_dir, &name), content, withheld }))
 }
 
 /// Script run inside the sandbox to apply the staged configuration: removes
@@ -529,12 +572,43 @@ mod tests {
     fn credentials_in_the_host_env_block_are_withheld() {
         let host = r#"{"env": {"ANTHROPIC_API_KEY": "sk-secret", "GITHUB_TOKEN": "ghp", "ANTHROPIC_BASE_URL": "https://proxy", "DEBUG": "1"}}"#;
         let merged = merge_settings("{}", Some(host), &profile("claude")).unwrap();
-        assert_eq!(merged.withheld_env, vec!["ANTHROPIC_API_KEY", "GITHUB_TOKEN"]);
+        assert_eq!(merged.withheld, vec!["ANTHROPIC_API_KEY", "GITHUB_TOKEN"]);
         assert!(!merged.content.contains("sk-secret") && !merged.content.contains("ghp"));
         let value: Value = serde_json::from_str(&merged.content).unwrap();
         assert_eq!(value["env"]["ANTHROPIC_BASE_URL"], "https://proxy");
         assert_eq!(value["env"]["DEBUG"], "1");
         assert!(value["env"].get("ANTHROPIC_API_KEY").is_none() && value["env"].get("GITHUB_TOKEN").is_none());
+    }
+
+    #[test]
+    fn opencode_provider_credentials_are_withheld() {
+        let host = r#"{
+            "model": "anthropic/claude-sonnet-5",
+            "provider": {
+                "openai": {"options": {"apiKey": "sk-secret", "baseURL": "https://proxy"}},
+                "gw": {"options": {"apiKey": "{env:GW_KEY}", "headers": {"Authorization": "Bearer t", "x-api-key": "k", "X-Team": "a"}}}
+            },
+            "providers": {"google-vertex": {"settings": {"accessToken": "ya29", "project": "p"}}}
+        }"#;
+        let merged = merge_settings("{}", Some(host), &profile("opencode")).unwrap();
+        assert_eq!(
+            merged.withheld,
+            vec![
+                "provider.openai.options.apiKey",
+                "provider.gw.options.headers.Authorization",
+                "provider.gw.options.headers.x-api-key",
+                "providers.google-vertex.settings.accessToken"
+            ]
+        );
+        assert!(!merged.content.contains("sk-secret") && !merged.content.contains("ya29"));
+        let value: Value = serde_json::from_str(&merged.content).unwrap();
+        assert_eq!(value["provider"]["gw"]["options"]["apiKey"], "{env:GW_KEY}");
+        assert_eq!(value["provider"]["gw"]["options"]["headers"]["X-Team"], "a");
+        assert_eq!(value["provider"]["openai"]["options"]["baseURL"], "https://proxy");
+        assert_eq!(value["providers"]["google-vertex"]["settings"]["project"], "p");
+        // Claude Code keeps its credentials in `env` alone.
+        let claude = merge_settings("{}", Some(r#"{"apiKey": "x"}"#), &profile("claude")).unwrap();
+        assert!(claude.withheld.is_empty());
     }
 
     #[test]
@@ -586,7 +660,7 @@ mod tests {
         let settings = SettingsFile {
             rel: ".claude/settings.json".into(),
             content: "{\"merged\":true}\n".into(),
-            withheld_env: vec![],
+            withheld: vec![],
         };
         let generated = [(".local/share/sand/mods/m/plugin.json".to_string(), "{}")];
         let staged = stage(&p, &home, "/home/agent", &sync, Some(settings), &generated).unwrap();
@@ -618,7 +692,7 @@ mod tests {
         let settings = SettingsFile {
             rel: ".claude/settings.json".into(),
             content: "{\"merged\":true}\n".into(),
-            withheld_env: vec![],
+            withheld: vec![],
         };
         let staged = stage(&p, &home, "/home/agent", &sync, Some(settings), &[]).unwrap();
         assert_eq!((staged.total, staged.updated), (3, 0));
@@ -660,7 +734,7 @@ mod tests {
         let settings = SettingsFile {
             rel: ".config/opencode/opencode.json".into(),
             content: "{\"permission\":\"allow\"}\n".into(),
-            withheld_env: vec![],
+            withheld: vec![],
         };
         let staged = stage(&p, &home, "/home/agent", &sync, Some(settings), &[]).unwrap();
         assert_eq!((staged.total, staged.updated), (5, 5));
@@ -694,7 +768,7 @@ mod tests {
         let settings = SettingsFile {
             rel: ".config/opencode/opencode.json".into(),
             content: "{\"permission\":\"allow\"}\n".into(),
-            withheld_env: vec![],
+            withheld: vec![],
         };
         let staged = stage(&p, &home, "/home/agent", &sync, Some(settings), &[]).unwrap();
         assert_eq!((staged.total, staged.updated), (4, 0));

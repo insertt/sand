@@ -521,6 +521,65 @@ fn network_prompts_are_confirmed_on_the_host_and_applied_for_that_sandbox() {
 }
 
 #[test]
+fn opencode_gets_sands_plugin_and_sbx_approvals_are_asked_on_the_host() {
+    let env = Env::new();
+    let approvals = r#"{"approvals": [
+        {"id": "ap-1", "host": "pypi.org:443", "sandbox": "opencode-proj",
+         "options": [{"id": "deny", "label": "Deny"}, {"id": "once", "label": "Allow once"}]}
+    ]}"#;
+    fs::write(env.fake.join("approvals.json"), approvals).unwrap();
+    let asked = env.root.join("asked");
+    let confirm = env.root.join("confirm");
+    fs::write(&confirm, format!("#!/bin/sh\nprintf '%s\\n---\\n' \"$1\" >> '{}'\n", asked.display())).unwrap();
+    fs::set_permissions(&confirm, fs::Permissions::from_mode(0o755)).unwrap();
+    let host_config = env.home.join(".config/opencode");
+    fs::create_dir_all(&host_config).unwrap();
+    fs::write(host_config.join("opencode.json"), r#"{"provider": {"openai": {"options": {"apiKey": "sk-x"}}}}"#)
+        .unwrap();
+
+    let gate = env.root.join("gate");
+    let session: Child = env
+        .command(&["opencode"])
+        .env("FAKE_SBX_RUN_WAIT", &gate)
+        .env("SAND_CONFIRM", &confirm)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let sbx_log = || fs::read_to_string(env.fake.join("log")).unwrap_or_default();
+    while !sbx_log().contains("policy approval respond") {
+        assert!(Instant::now() < deadline, "the approval was never answered: {}", sbx_log());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let questions = fs::read_to_string(&asked).unwrap();
+    assert!(questions.contains("network access to pypi.org:443.\n\nAnswer: Allow once"), "{questions}");
+
+    let staged = env.sandbox_dir("opencode-proj").join("runtime/sync/home");
+    let plugin = fs::read_to_string(staged.join(".config/opencode/plugins/sand.js")).unwrap();
+    assert!(plugin.contains("id: 'sand'") && plugin.contains("request_mount"));
+    assert!(staged.join(".local/share/sand/mcp/sand.mjs").is_file());
+    let settings = fs::read_to_string(staged.join(".config/opencode/opencode.json")).unwrap();
+    assert!(!settings.contains("sk-x") && !settings.contains("CLAUDE_CODE_PLUGIN_DIRS"), "{settings}");
+    let targets: Vec<String> = env.state("opencode-proj")["internal_mounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["target"].as_str().unwrap().to_string())
+        .collect();
+    assert!(targets.contains(&"/home/agent/.sand-policy".into()), "{targets:?}");
+    assert!(targets.contains(&"/home/agent/.sand-requests".into()), "{targets:?}");
+
+    fs::write(&gate, "").unwrap();
+    let out = session.wait_with_output().unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    let log = env.take_log();
+    assert_eq!(starting(&log, "policy approval respond"), vec!["policy approval respond ap-1 --option once"]);
+    let run = log.iter().find(|l| l.starts_with("run --name opencode-proj")).unwrap();
+    assert!(run.contains("-e SAND_SESSION="), "{run}");
+}
+
+#[test]
 fn extra_mounts_are_working_directories_of_claude_code() {
     let env = Env::new();
     env.ok(&["claude", ".", "../other:ro", "--no-attach"]);

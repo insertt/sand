@@ -44,6 +44,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::args;
+use crate::harness::{AgentMod, Profile};
 use crate::mounts::{self, Mode, Mount, MountSet};
 use crate::panes::{self, Tern};
 use crate::paths::{Dirs, POLICY_DIR_NAME, REQUESTS_DIR_NAME, container_path};
@@ -67,12 +68,28 @@ const MOD_FILES: &[(&str, &str)] = &[
 /// which a session sand draws itself does not run.
 pub const MCP_SERVER: &str = ".local/share/sand/mcp/sand.mjs";
 
-/// The mod's files, and the MCP server's, as the sandbox gets them: paths
-/// relative to the sandbox home.
-pub fn mod_files() -> Vec<(String, &'static str)> {
-    let mut files: Vec<(String, &'static str)> =
-        MOD_FILES.iter().map(|(rel, content)| (format!("{MOD_DIR}/{rel}"), *content)).collect();
-    files.push((MCP_SERVER.to_string(), include_str!("../assets/mcp/sand.mjs")));
+/// OpenCode's mod: one plugin file in the plugins folder of OpenCode's
+/// configuration directory, which OpenCode loads without being told.
+const OPENCODE_PLUGIN: &str = include_str!("../assets/opencode-mod/sand.js");
+
+/// The files `profile` ships into the sandbox, as the sandbox gets them: paths
+/// relative to the sandbox home. The mod of the agent's UI, and the MCP server
+/// it runs sand's tools through (which ACP sessions get as an MCP server).
+pub fn mod_files(profile: &Profile) -> Vec<(String, &'static str)> {
+    let mut files: Vec<(String, &'static str)> = match profile.shipped_mod() {
+        Some(AgentMod::Claude) => {
+            MOD_FILES.iter().map(|(rel, content)| (format!("{MOD_DIR}/{rel}"), *content)).collect()
+        }
+        Some(AgentMod::OpenCode) => {
+            let config = profile.sandbox_config_dir.as_deref().unwrap_or(".config/opencode");
+            vec![(format!("{}/plugins/sand.js", config.trim_end_matches('/')), OPENCODE_PLUGIN)]
+        }
+        None => Vec::new(),
+    };
+    // The mod runs sand's tools through it, and sessions over ACP get it as an MCP server.
+    if profile.shipped_mod().is_some() || profile.acp_tools {
+        files.push((MCP_SERVER.to_string(), include_str!("../assets/mcp/sand.mjs")));
+    }
     files
 }
 
@@ -345,6 +362,13 @@ fn valid_id(id: &str) -> bool {
 pub fn is_deny(choice: &Choice) -> bool {
     let text = format!("{} {}", choice.id, choice.label).to_ascii_lowercase();
     ["deny", "reject", "block", "decline"].iter().any(|word| text.contains(word))
+}
+
+/// The option of an approval that allows it the least: the one that allows
+/// it once, else the first that allows it at all.
+fn allow_once(options: &[Choice]) -> Option<&Choice> {
+    let allows = || options.iter().filter(|c| !is_deny(c));
+    allows().find(|c| format!("{} {}", c.id, c.label).to_ascii_lowercase().contains("once")).or_else(|| allows().next())
 }
 
 /// The rule id in what `sbx policy check network` prints for a host a local
@@ -645,16 +669,27 @@ pub struct Bridge {
 
 impl Bridge {
     /// Answers the mod's requests, and its answers to `inline`'s questions when given.
-    pub fn start(sbx: Sbx, dirs: Dirs, sandbox: String, inline: Option<Inline>) -> Self {
-        Self::start_full(sbx, dirs, sandbox, None, inline)
+    /// `ask_pending` when no mod offers sbx's approvals in the agent's UI:
+    /// sand then asks about each one itself, as it comes.
+    pub fn start(sbx: Sbx, dirs: Dirs, sandbox: String, inline: Option<Inline>, ask_pending: bool) -> Self {
+        Self::start_full(sbx, dirs, sandbox, None, inline, ask_pending)
     }
 
-    /// Like `start`, asking and showing through `hooks` when given.
-    pub fn start_with(sbx: Sbx, dirs: Dirs, sandbox: String, hooks: Option<Hooks>) -> Self {
-        Self::start_full(sbx, dirs, sandbox, hooks, None)
+    /// Like `start`, asking and showing through `hooks` when given; without
+    /// them sand asks about sbx's approvals itself when `ask_pending`.
+    pub fn start_with(sbx: Sbx, dirs: Dirs, sandbox: String, hooks: Option<Hooks>, ask_pending: bool) -> Self {
+        let ask_pending = ask_pending && hooks.is_none();
+        Self::start_full(sbx, dirs, sandbox, hooks, None, ask_pending)
     }
 
-    fn start_full(sbx: Sbx, dirs: Dirs, sandbox: String, hooks: Option<Hooks>, inline: Option<Inline>) -> Self {
+    fn start_full(
+        sbx: Sbx,
+        dirs: Dirs,
+        sandbox: String,
+        hooks: Option<Hooks>,
+        inline: Option<Inline>,
+        ask_pending: bool,
+    ) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let summary = Arc::new(Mutex::new(Summary::default()));
         let mounter: Mounter = {
@@ -700,6 +735,8 @@ impl Bridge {
             auto: &AUTO_APPROVE,
             session: crate::attention::session_id(),
             asker: None,
+            ask_pending,
+            asked: HashSet::new(),
         };
         if let Some(hooks) = hooks {
             worker.confirm = hooks.confirm;
@@ -784,6 +821,10 @@ struct Worker {
     /// session sharing the sandbox is asked in that session's pane (`relay`).
     session: String,
     asker: Option<String>,
+    /// No mod offers sbx's approvals in the agent's UI and no hooks show
+    /// them: sand asks about each itself, once (`asked` holds their ids).
+    ask_pending: bool,
+    asked: HashSet<String>,
 }
 
 /// Exit status of a background host command.
@@ -991,6 +1032,7 @@ impl Worker {
     fn round(&mut self, stop: &AtomicBool) {
         if self.pending_at.is_none_or(|at| at.elapsed() >= PENDING_EVERY) {
             self.refresh_pending();
+            self.ask_new_approvals();
         }
         let answered: Vec<Answered> = self.answers.as_ref().map(|rx| rx.try_iter().collect()).unwrap_or_default();
         for answer in answered {
@@ -1054,6 +1096,31 @@ impl Worker {
             }
             self.pending = approvals;
             let _ = write_json(&self.dir.join("pending.json"), &json!({ "approvals": self.pending }));
+        }
+    }
+
+    /// Asks about each approval sbx published for the sandbox that nothing
+    /// else offers, with the option that allows it once (else the first that
+    /// allows): the agent's UI has no mod to offer it in, so without this the
+    /// request would wait unseen. One declined, or that cannot be asked, stays
+    /// pending in sbx.
+    fn ask_new_approvals(&mut self) {
+        if !self.ask_pending {
+            return;
+        }
+        let fresh: Vec<Approval> = self.pending.iter().filter(|a| !self.asked.contains(&a.id)).cloned().collect();
+        for approval in fresh {
+            self.asked.insert(approval.id.clone());
+            let Some(choice) = allow_once(&approval.options).cloned() else { continue };
+            let outcome = self.answer_approval(&approval.id, Some(&choice.id), false);
+            let request = Request {
+                kind: Some("approval".into()),
+                host: approval.host.clone(),
+                approval: Some(approval.id.clone()),
+                option: Some(choice.id.clone()),
+                ..Request::default()
+            };
+            self.record(&request, &outcome);
         }
     }
 
@@ -2420,9 +2487,38 @@ mod tests {
             auto: Box::leak(Box::new(AtomicBool::new(false))),
             session: "1".into(),
             asker: None,
+            ask_pending: false,
+            asked: HashSet::new(),
         };
         worker.reset();
         (worker, asked)
+    }
+
+    #[test]
+    fn without_a_mod_to_offer_them_approvals_are_asked_about_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut worker, asked) = worker(tmp.path(), Answer::Allow);
+        let choice = |id: &str, label: &str| Choice { id: id.into(), label: label.into() };
+        worker.pending = vec![
+            Approval {
+                id: "a1".into(),
+                host: "pypi.org".into(),
+                options: vec![choice("deny", "Deny"), choice("always", "Allow always"), choice("once", "Allow once")],
+            },
+            Approval { id: "a2".into(), host: "evil.example".into(), options: vec![choice("deny", "Deny")] },
+        ];
+        // A mod in the agent's UI offers them: nothing is asked on the host.
+        worker.ask_new_approvals();
+        assert!(asked.lock().unwrap().is_empty());
+
+        worker.ask_pending = true;
+        worker.ask_new_approvals();
+        worker.ask_new_approvals();
+        let questions = asked.lock().unwrap().clone();
+        assert_eq!(questions.len(), 1, "{questions:?}");
+        assert!(questions[0].contains("network access to pypi.org") && questions[0].contains("Answer: Allow once"));
+        let log = fs::read_to_string(tmp.path().join("log")).unwrap();
+        assert!(log.contains("\"approval\":\"a1\"") && log.contains("\"option\":\"once\""), "{log}");
     }
 
     #[test]
@@ -2463,12 +2559,27 @@ mod tests {
     }
 
     #[test]
+    fn each_harness_gets_its_own_mod() {
+        let config = crate::config::Config::default();
+        let rels = |name: &str| -> Vec<String> {
+            mod_files(&Profile::resolve(name, &config).unwrap()).into_iter().map(|(rel, _)| rel).collect()
+        };
+        let claude = rels("claude");
+        assert!(claude.contains(&format!("{MOD_DIR}/hooks/register.tsx")) && claude.contains(&MCP_SERVER.into()));
+        assert_eq!(rels("opencode"), vec![".config/opencode/plugins/sand.js".to_string(), MCP_SERVER.into()]);
+        assert!(rels("codex").is_empty());
+        let off: crate::config::Config = toml::from_str("[harness.claude]\nnetwork_prompts = false").unwrap();
+        let only_server = mod_files(&Profile::resolve("claude", &off).unwrap());
+        assert_eq!(only_server.into_iter().map(|(rel, _)| rel).collect::<Vec<_>>(), vec![MCP_SERVER.to_string()]);
+    }
+
+    #[test]
     fn the_mcp_server_files_mount_requests_for_the_bridge() {
         use std::io::{BufRead, BufReader};
         let tmp = tempfile::tempdir().unwrap();
         fs::create_dir_all(tmp.path().join("requests")).unwrap();
         let script = tmp.path().join("sand.mjs");
-        fs::write(&script, mod_files().iter().find(|(rel, _)| rel == MCP_SERVER).unwrap().1).unwrap();
+        fs::write(&script, include_str!("../assets/mcp/sand.mjs")).unwrap();
         let Ok(mut node) = Command::new("node")
             .arg(&script)
             .env("SAND_REQUESTS_DIR", tmp.path().join("requests"))
@@ -3216,7 +3327,7 @@ mod tests {
         fs::create_dir_all(&requests).unwrap();
         fs::create_dir_all(&results).unwrap();
         let script = tmp.path().join("sand.mjs");
-        fs::write(&script, mod_files().iter().find(|(rel, _)| rel == MCP_SERVER).unwrap().1).unwrap();
+        fs::write(&script, include_str!("../assets/mcp/sand.mjs")).unwrap();
         // sand's side: answers each request it finds.
         let answering = {
             let (requests, results) = (requests.clone(), results.clone());

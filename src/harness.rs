@@ -72,9 +72,20 @@ pub struct Profile {
     /// mounts read-only over the skills directory), so sand runs
     /// `sbx skills import` instead of copying them.
     pub import_skills: bool,
-    /// Ship the `sand` mod, which asks in the agent's UI whether to
-    /// allow hosts the network policy blocked, and answer its requests.
+    /// Ask whether to allow hosts the network policy blocked: in the agent's
+    /// own UI through the `sand` mod when sand has one for it (`agent_mod`),
+    /// which also gives the agent sand's tools, and otherwise on the host
+    /// about the approvals sbx publishes for the sandbox.
     pub network_prompts: bool,
+    /// The kind of mod the agent's UI loads, from the agent it runs.
+    pub agent_mod: Option<AgentMod>,
+    /// Give the agent sand's MCP server (`request_mount`, `host_run`,
+    /// `host_capture`, `host_stop`, `tern_ls`) when sand runs it over ACP.
+    pub acp_tools: bool,
+    /// Keys, at any depth of the host settings, that hold credentials and are
+    /// left out (case-insensitive), unless the value only names an
+    /// environment variable (`{env:NAME}`). The config's adds to these.
+    pub secret_keys: Vec<String>,
     /// Settings that point the agent at Vertex AI, merged over the overlay when
     /// `auth = "vertex"` (placeholders: `{project}`, `{region}`, `{host}`, `{token}`).
     pub vertex_overlay: Option<Value>,
@@ -82,6 +93,25 @@ pub struct Profile {
     pub vertex_token_env: Option<String>,
     /// Set when the harness authenticates through Vertex AI.
     pub vertex: Option<Vertex>,
+}
+
+/// sand's mod for an agent's own UI.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AgentMod {
+    /// A Claude Code plugin, loaded through `CLAUDE_CODE_PLUGIN_DIRS`.
+    Claude,
+    /// An OpenCode plugin, found in OpenCode's global plugins folder.
+    OpenCode,
+}
+
+impl AgentMod {
+    fn of(agent: &str) -> Option<Self> {
+        match agent {
+            "claude" => Some(Self::Claude),
+            "opencode" => Some(Self::OpenCode),
+            _ => None,
+        }
+    }
 }
 
 fn strings(items: &[&str]) -> Vec<String> {
@@ -116,6 +146,9 @@ impl Profile {
             nightly: false,
             import_skills: false,
             network_prompts: false,
+            agent_mod: None,
+            acp_tools: false,
+            secret_keys: vec![],
             vertex_overlay: None,
             vertex_token_env: None,
             vertex: None,
@@ -155,6 +188,7 @@ impl Profile {
                 api_check_url: Some("https://api.anthropic.com/v1/models".into()),
                 import_skills: true,
                 network_prompts: true,
+                acp_tools: true,
                 // Claude Code leaves Google authentication alone and sends the
                 // token placeholder as its bearer token.
                 vertex_overlay: Some(json!({
@@ -196,6 +230,8 @@ impl Profile {
                 acp_command: strings(&["npx", "-y", "@agentclientprotocol/codex-acp"]),
                 api_check_url: Some("https://api.openai.com/v1/models".into()),
                 import_skills: true,
+                // No mod: sand asks about sbx's approvals on the host.
+                network_prompts: true,
                 ..base
             },
             "opencode" => Self {
@@ -212,9 +248,26 @@ impl Profile {
                 },
                 settings_files: strings(&["opencode.jsonc", "opencode.json"]),
                 strip_keys: strings(&["mcp"]),
+                // Provider keys and headers live in `provider`/`providers`, not in an `env` table.
+                secret_keys: strings(&[
+                    "apiKey",
+                    "api_key",
+                    "api-key",
+                    "x-api-key",
+                    "accessToken",
+                    "refreshToken",
+                    "token",
+                    "authorization",
+                    "secret",
+                    "clientSecret",
+                    "password",
+                    "privateKey",
+                ]),
                 overlay: json!({ "permission": "allow" }),
                 history: strings(&[".local/share/opencode"]),
                 acp_command: strings(&["opencode", "acp"]),
+                network_prompts: true,
+                acp_tools: true,
                 // opencode 2 sends `accessToken` as the bearer token instead of
                 // asking Google's application default credentials for one.
                 vertex_overlay: Some(json!({
@@ -254,8 +307,15 @@ impl Profile {
             acp_command,
             nightly,
             import_skills,
-            network_prompts
+            network_prompts,
+            acp_tools
         );
+        // The config's credential keys add to the harness's own, so that naming one does not drop the rest.
+        for key in o.secret_keys.iter().flatten() {
+            if !self.secret_keys.iter().any(|k| k.eq_ignore_ascii_case(key)) {
+                self.secret_keys.push(key.clone());
+            }
+        }
         set_some!(host_config_dir, sandbox_config_dir, api_check_url, template, vertex_token_env);
         if let Some(overlay) = &o.vertex_overlay {
             self.vertex_overlay = Some(serde_json::to_value(overlay)?);
@@ -282,7 +342,8 @@ impl Profile {
         if let Some(overrides) = overrides {
             profile.apply(overrides)?;
         }
-        if profile.network_prompts {
+        profile.agent_mod = AgentMod::of(&profile.agent);
+        if profile.shipped_mod() == Some(AgentMod::Claude) {
             deep_merge(&mut profile.overlay, network::settings(config.sandbox_home()));
         }
         if overrides.and_then(|o| o.auth) == Some(Auth::Vertex) {
@@ -307,6 +368,18 @@ impl Profile {
         if let (Some(vertex), Some(overlay)) = (&self.vertex, &self.vertex_overlay) {
             deep_merge(&mut self.overlay, vertex.render(overlay, &vertex::placeholder(sandbox)));
         }
+    }
+
+    /// The mod shipped into the agent's own UI, if any.
+    pub fn shipped_mod(&self) -> Option<AgentMod> {
+        self.agent_mod.filter(|_| self.network_prompts)
+    }
+
+    /// Whether something in a session files requests for sand, so that the
+    /// sandbox gets the bridge directories: the mod, or, in a session over ACP
+    /// (`acp`, Tern's native surface included), sand's MCP server.
+    pub fn bridged(&self, acp: bool) -> bool {
+        self.shipped_mod().is_some() || (self.acp_tools && acp)
     }
 
     /// True when sand only knows how to launch this harness, nothing more.
@@ -348,7 +421,37 @@ mod tests {
         let off: Config = toml::from_str("[harness.claude]\nnetwork_prompts = false").unwrap();
         let off = Profile::resolve("claude", &off).unwrap();
         assert!(!off.network_prompts && off.overlay.get("env").is_none());
-        assert!(!Profile::resolve("codex", &config).unwrap().network_prompts);
+        // Codex has no mod: its network prompts are sbx's approvals, asked about on the host.
+        let codex = Profile::resolve("codex", &config).unwrap();
+        assert!(codex.network_prompts && codex.shipped_mod().is_none());
+    }
+
+    #[test]
+    fn each_mod_and_the_acp_tools_are_switched_on_their_own() {
+        let config = Config::default();
+        let opencode = Profile::resolve("opencode", &config).unwrap();
+        assert_eq!(opencode.shipped_mod(), Some(AgentMod::OpenCode));
+        assert!(opencode.bridged(false) && opencode.acp_tools);
+        assert!(opencode.overlay.get("env").is_none(), "OpenCode's settings have no Claude Code env");
+        let codex = Profile::resolve("codex", &config).unwrap();
+        assert!(codex.shipped_mod().is_none() && !codex.bridged(false) && !codex.bridged(true));
+
+        // Without the mod the bridge directories are mounted only for sessions over ACP, which get the tools.
+        let off: Config = toml::from_str("[harness.claude]\nnetwork_prompts = false").unwrap();
+        let claude = Profile::resolve("claude", &off).unwrap();
+        assert!(claude.shipped_mod().is_none() && !claude.bridged(false) && claude.bridged(true), "the ACP tools stay");
+        let none: Config = toml::from_str("[harness.opencode]\nnetwork_prompts = false\nacp_tools = false").unwrap();
+        assert!(!Profile::resolve("opencode", &none).unwrap().bridged(true));
+
+        // Credential keys from the config add to the harness's own.
+        let keys: Config = toml::from_str("[harness.opencode]\nsecret_keys = [\"sessionKey\", \"APIKEY\"]").unwrap();
+        let keys = Profile::resolve("opencode", &keys).unwrap().secret_keys;
+        assert!(keys.iter().any(|k| k == "sessionKey") && keys.iter().any(|k| k == "accessToken"), "{keys:?}");
+        assert_eq!(keys.iter().filter(|k| k.eq_ignore_ascii_case("apikey")).count(), 1, "{keys:?}");
+
+        // A harness of its own that runs OpenCode gets its mod once it asks for it.
+        let own: Config = toml::from_str("[harness.oc]\nagent = \"opencode\"\nnetwork_prompts = true").unwrap();
+        assert_eq!(Profile::resolve("oc", &own).unwrap().shipped_mod(), Some(AgentMod::OpenCode));
     }
 
     #[test]
