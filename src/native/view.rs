@@ -358,7 +358,7 @@ pub fn completions(t: &Transcript, composer: &Composer) -> Vec<Completion> {
 fn layer(t: &Transcript, composer: &Composer, info: &Info) -> Vec<Node<Msg>> {
     let mut nodes = floating(t, composer, info);
     if let Some(on) = t.auto_approve {
-        nodes.push(auto_approve(on));
+        nodes.push(auto_approve(on, t.auto_in_pane));
     }
     if let Some(id) = composer.expand_hint().filter(|_| t.exit_armed.is_none()) {
         nodes.push(ui::toast("Paste again to expand").key(format!("paste-{id}")).ttl(8000u64).into());
@@ -418,8 +418,10 @@ fn floating(t: &Transcript, composer: &Composer, info: &Info) -> Vec<Node<Msg>> 
 
 /// The toggle at the pane's top right: whether host actions (commands run on
 /// the host, Tern panes read) are approved without asking.
-fn auto_approve(on: bool) -> Node<Msg> {
-    let (icon, title) = if on {
+fn auto_approve(on: bool, in_pane: bool) -> Node<Msg> {
+    let (icon, title) = if on && in_pane {
+        ("bolt", "Host actions are approved without asking, commands in a pane (click to ask first again)")
+    } else if on {
         ("bolt", "Host actions are approved without asking (click to ask first again)")
     } else {
         ("shield", "Host actions ask first (click to approve them without asking)")
@@ -1382,6 +1384,15 @@ fn confirm_card(index: usize, ask: &super::Confirm) -> Node<Msg> {
                 .size("sm")
                 .title("Allow this, and approve the next host actions without asking (toggle it at the top right)")
                 .on_click(Msg::Confirm(index, super::ConfirmAnswer::AllowAll)),
+        );
+    }
+    if let Some(all_pane) = &ask.all_pane {
+        answers = answers.child(
+            ui::button(all_pane.clone())
+                .key("all-pane")
+                .size("sm")
+                .title("Run this in a pane, and open the next commands in panes without asking (toggle it at the top right)")
+                .on_click(Msg::Confirm(index, super::ConfirmAnswer::AllowAllInPane)),
         );
     }
     if let Some(alt) = &ask.alt {
