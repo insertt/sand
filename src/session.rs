@@ -29,8 +29,10 @@ use crate::mcp;
 use crate::mounts::{self, Mode, Mount, MountSet, Plan, Strategy};
 use crate::native;
 use crate::network::{self, Bridge};
+use crate::panes;
 use crate::paths::{Dirs, POLICY_DIR_NAME, REQUESTS_DIR_NAME, RUNTIME_DIR_NAME, container_path};
 use crate::registry;
+use crate::relay;
 use crate::runtime::{self, ApiState, Refresher};
 use crate::sbx::{KeepAlive, Sbx, shell_quote};
 use crate::state::{self, InternalMount, Kind, SandboxState};
@@ -1540,9 +1542,19 @@ fn attach_native(
             Helpers { refresher: None, bridge, updater }
         })
     };
+    // Questions for this session's agent, from whichever session answers the sandbox's requests.
+    let relay = native::confirm_hook().map(|confirm| {
+        relay::Relay::start(&dirs.sandbox_dir(&state.name), &attention::session_id(), panes::own_pane(), confirm)
+    });
     IN_SESSION.store(true, Ordering::SeqCst);
     let code = native::chat(spec).unwrap_or_else(|| Err(anyhow::anyhow!("the native session is gone")));
     IN_SESSION.store(false, Ordering::SeqCst);
+    if let Some(relay) = relay {
+        relay.finish();
+    }
+    // This session's Allow all ends with it.
+    panes::AutoToggle::end();
+    network::set_auto_approve(false);
     let summary = helpers.finish(Helpers::finish).unwrap_or_default();
     drop(keep_alive);
     let code = code?;
@@ -1657,9 +1669,14 @@ fn attach(
         for pair in terminal_env(|name| env::var(name).ok()) {
             cmd.extend(args!["-e", pair]);
         }
-        // The mod reports what the agent does under this name, for Tern (`attention`).
-        if attention::wanted() && profile.network_prompts {
+        // The mod files its requests under this name, so that their questions are
+        // asked in this session's pane (`relay`), and in Tern reports what the agent
+        // does under it (`attention`).
+        if profile.network_prompts {
             cmd.extend(args!["-e", format!("{}={}", attention::SESSION_ENV, attention::session_id())]);
+            if !attention::wanted() {
+                cmd.extend(args!["-e", format!("{}=0", attention::REPORT_ENV)]);
+            }
         }
         let extra = agent_args(profile, &args.agent_args);
         if !extra.is_empty() {
@@ -1689,6 +1706,11 @@ fn attach(
             Helpers { refresher, bridge, updater }
         })
     };
+    // Questions for this session's agent, from whichever session answers the sandbox's requests.
+    let relay = (profile.network_prompts && !args.acp).then(|| {
+        let confirm: network::Confirm = Box::new(network::confirm);
+        relay::Relay::start(&dirs.sandbox_dir(&state.name), &attention::session_id(), panes::own_pane(), confirm)
+    });
     if !args.acp {
         attention::begin(
             &profile.name,
@@ -1704,6 +1726,12 @@ fn attach(
         None => sbx.attach_until(launch, &end),
     };
     IN_SESSION.store(false, Ordering::SeqCst);
+    if let Some(relay) = relay {
+        relay.finish();
+    }
+    // This session's Allow all ends with it.
+    panes::AutoToggle::end();
+    network::set_auto_approve(false);
     attention::end();
     let summary = helpers.finish(Helpers::finish).unwrap_or_default();
     drop(keep_alive);

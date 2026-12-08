@@ -27,8 +27,12 @@ use std::time::Duration;
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 
-/// The variable by which the agent's mod names the session it reports for.
+/// The variable by which the agent's mod names the session it reports for,
+/// and files its requests under.
 pub const SESSION_ENV: &str = "SAND_SESSION";
+
+/// `0` when the session does not report what the agent does (it is not in Tern).
+pub const REPORT_ENV: &str = "SAND_REPORT_STATUS";
 
 /// How often a session looks at its status file.
 const WATCH_EVERY: Duration = Duration::from_millis(300);

@@ -214,7 +214,16 @@ Several `sand` sessions can run in one sandbox at once, in terminals or from
 editors. A session joining a running sandbox waits while another one is setting
 it up, then starts its agent beside the others. One of the sessions answers the
 sandbox's network prompts and looks for newer nightly images for all of them;
-when it ends, another takes over. What would remove the sandbox from under the
+when it ends, another takes over. Each question is still asked in the pane of
+the session whose agent asked (a mount, a host, a command to run, a pane to
+read): its requests name the session, and the answering session hands the
+question to it, falling back to its own pane when that session does not answer.
+A request names its session, but agents sharing a sandbox can see each other,
+so this only routes questions: it is not a boundary between them. **Allow all**
+chosen in one session applies to requests that name that session, and any agent
+in the sandbox can name it.
+sbx's own network approvals are not tied to a session and are asked in the
+answering one. What would remove the sandbox from under the
 others waits: `--recreate` and `--force-recreate` fail while another session is
 attached, a switch to a newer nightly image happens once the session is alone,
 and a `--dedicated-scratch` sandbox still in use is left in place. All of this
