@@ -21,7 +21,7 @@ use crate::args;
 use crate::attention;
 use crate::cli::{ConflictChoice, MountArgs, RunArgs, WorktreeCommand};
 use crate::config::{Attach, Config, StatuslineKind};
-use crate::harness::{self, Profile};
+use crate::harness::{self, AgentMod, Profile};
 use crate::image;
 use crate::lock;
 use crate::log;
@@ -733,7 +733,8 @@ fn apply_plan(sbx: &Sbx, dirs: &Dirs, state: &mut SandboxState, plan: Plan) -> R
 /// the network-prompt bridge and, unless the sandbox is disposable, host-backed
 /// history directories.
 /// With `worktrees`, also the directory of the session worktrees, at the same
-/// path as on the host.
+/// path as on the host. The bridge is mounted once something in the session
+/// files requests for sand: the mod, or over ACP (`acp`) sand's MCP server.
 fn ensure_internal_mounts(
     sbx: &Sbx,
     dirs: &Dirs,
@@ -741,6 +742,7 @@ fn ensure_internal_mounts(
     profile: &Profile,
     state: &mut SandboxState,
     worktrees: bool,
+    acp: bool,
 ) -> Result<()> {
     let home = config.sandbox_home();
     let runtime = dirs.runtime_dir(&state.name);
@@ -750,7 +752,7 @@ fn ensure_internal_mounts(
         let target = container_path(&worktrees_dir.to_string_lossy());
         wanted.push((worktrees_dir, target, Mode::Rw));
     }
-    if profile.network_prompts {
+    if profile.bridged(acp) {
         wanted.push((dirs.policy_dir(&state.name), format!("{home}/{POLICY_DIR_NAME}"), Mode::Ro));
         wanted.push((dirs.requests_dir(&state.name), format!("{home}/{REQUESTS_DIR_NAME}"), Mode::Rw));
     }
@@ -847,14 +849,14 @@ fn sync_config(sbx: &Sbx, dirs: &Dirs, config: &Config, profile: &Profile, name:
             "settings: sandbox defaults + host settings + bypass-permissions overlay → ~/{}",
             settings.rel
         ));
-        if !settings.withheld_env.is_empty() {
+        if !settings.withheld.is_empty() {
             log::warn(format!(
-                "not copying credential-like env entries from the host settings: {} (use `sbx secret set` instead)",
-                settings.withheld_env.join(", ")
+                "not copying credential-like entries from the host settings: {} (use `sbx secret set` instead)",
+                settings.withheld.join(", ")
             ));
         }
     }
-    let generated = if profile.network_prompts { network::mod_files() } else { Vec::new() };
+    let generated = network::mod_files(profile);
     let staged = sync::stage(profile, &dirs.home, home, &runtime.join("sync"), settings, &generated)?;
     fs::write(runtime.join("apply.sh"), sync::apply_script(home))?;
     log::info(format!(
@@ -1249,7 +1251,8 @@ pub fn run(args: RunArgs, dirs: &Dirs, config: &Config) -> Result<i32> {
     log::ok("sandbox is running");
 
     apply_plan(&sbx, dirs, &mut state, plan)?;
-    ensure_internal_mounts(&sbx, dirs, config, profile, &mut state, args.worktree.is_some())?;
+    let acp = args.acp || native::active();
+    ensure_internal_mounts(&sbx, dirs, config, profile, &mut state, args.worktree.is_some(), acp)?;
 
     if !load_mcp.is_empty() {
         log::step(format!("Attaching MCP servers: {}", load_mcp.join(", ")));
@@ -1266,7 +1269,8 @@ pub fn run(args: RunArgs, dirs: &Dirs, config: &Config) -> Result<i32> {
 
     // Extra mounts are working directories of Claude Code, so that `@` suggests their files.
     let mut synced = profile.clone();
-    if let Some(extra) = network::working_directories(&state.mounts).filter(|_| profile.network_prompts) {
+    let claude_mod = profile.shipped_mod() == Some(AgentMod::Claude);
+    if let Some(extra) = network::working_directories(&state.mounts).filter(|_| claude_mod) {
         sync::deep_merge(&mut synced.overlay, extra);
     }
     let runtime_dir = dirs.runtime_dir(&state.name);
@@ -1516,7 +1520,7 @@ fn attach_native(
         profile: profile.clone(),
         sandbox: state.name.clone(),
         mcp: state.mcp.clone(),
-        servers: if profile.network_prompts {
+        servers: if profile.acp_tools {
             serde_json::json!([network::mcp_server(config.sandbox_home())])
         } else {
             serde_json::json!([])
@@ -1533,11 +1537,14 @@ fn attach_native(
     };
     let helpers = {
         let watch = updater_watch(sbx, dirs, config, profile, state);
-        let (sbx, dirs2, name, prompts) = (sbx.clone(), dirs.clone(), state.name.clone(), profile.network_prompts);
+        let (sbx, dirs2, name) = (sbx.clone(), dirs.clone(), state.name.clone());
+        let (prompts, bridged) = (profile.network_prompts, profile.bridged(true));
         lock::Leadership::start(dirs, &state.name, move || {
-            // Mounts and hosts the agent asks for, and sbx's network approvals, show in the pane.
+            // Mounts and hosts the agent asks for, and sbx's network approvals, show in the pane;
+            // without it sand asks about the approvals on the host, unless network prompts are off.
             let hooks = native::bridge_hooks();
-            let bridge = (hooks.is_some() || prompts).then(|| Bridge::start_with(sbx, dirs2, name, hooks));
+            let bridge =
+                (hooks.is_some() || bridged || prompts).then(|| Bridge::start_with(sbx, dirs2, name, hooks, prompts));
             let updater = watch.zip(native::update_ui()).and_then(|(watch, ui)| update::start(watch, ui));
             Helpers { refresher: None, bridge, updater }
         })
@@ -1672,10 +1679,14 @@ fn attach(
         // The mod files its requests under this name, so that their questions are
         // asked in this session's pane (`relay`), and in Tern reports what the agent
         // does under it (`attention`).
-        if profile.network_prompts {
+        if let Some(agent_mod) = profile.shipped_mod() {
             cmd.extend(args!["-e", format!("{}={}", attention::SESSION_ENV, attention::session_id())]);
             if !attention::wanted() {
                 cmd.extend(args!["-e", format!("{}=0", attention::REPORT_ENV)]);
+            }
+            // Claude Code's mod reads it from its settings' `env`.
+            if agent_mod == AgentMod::OpenCode && panes::asks_in_tern() {
+                cmd.extend(args!["-e", "SAND_ASK_ON_HOST=1"]);
             }
         }
         let extra = agent_args(profile, &args.agent_args);
@@ -1696,18 +1707,25 @@ fn attach(
     let helpers = {
         let watch = config.filter(|_| !args.acp).and_then(|config| updater_watch(sbx, dirs, config, profile, state));
         let (sbx, dirs2, name, mcp) = (sbx.clone(), dirs.clone(), state.name.clone(), state.mcp.clone());
-        let (acp, prompts, end) = (args.acp, profile.network_prompts, Arc::clone(&end));
+        // The mod running in the agent's UI; over ACP the UI is the editor's.
+        let ui_mod = profile.shipped_mod().filter(|_| !args.acp);
+        let (prompts, bridged) = (profile.network_prompts, profile.bridged(args.acp));
+        let (acp, end) = (args.acp, Arc::clone(&end));
         lock::Leadership::start(dirs, &state.name, move || {
             let refresher = (!acp).then(|| Refresher::start(sbx.clone(), dirs2.runtime_dir(&name), mcp)).flatten();
-            // The mod asks sand's questions that are not about access in the agent's UI, outside Tern.
-            let inline = (prompts && !acp).then(|| network::Inline::new(dirs2.policy_dir(&name)));
-            let bridge = prompts.then(|| Bridge::start(sbx, dirs2, name, inline.clone()));
+            // Claude Code's mod asks sand's questions that are not about access in the agent's UI, outside Tern,
+            // and offers sbx's network approvals there; for any other agent sand asks about those itself,
+            // unless network prompts are off. The bridge also answers what the mod or the MCP server files.
+            let claude_ui = ui_mod == Some(AgentMod::Claude);
+            let inline = claude_ui.then(|| network::Inline::new(dirs2.policy_dir(&name)));
+            let ask_pending = prompts && !claude_ui;
+            let bridge = (bridged || ask_pending).then(|| Bridge::start(sbx, dirs2, name, inline.clone(), ask_pending));
             let updater = watch.and_then(|watch| update::start(watch, update::terminal_ui(end, inline)));
             Helpers { refresher, bridge, updater }
         })
     };
     // Questions for this session's agent, from whichever session answers the sandbox's requests.
-    let relay = (profile.network_prompts && !args.acp).then(|| {
+    let relay = (profile.shipped_mod().is_some() && !args.acp).then(|| {
         let confirm: network::Confirm = Box::new(network::confirm);
         relay::Relay::start(&dirs.sandbox_dir(&state.name), &attention::session_id(), panes::own_pane(), confirm)
     });

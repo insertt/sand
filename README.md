@@ -21,7 +21,7 @@ What it gives you on top of `sbx run`:
 - a status line with the sandbox, git branch, API and MCP state, and your
   subscription limits;
 - blocked network access and mounts can be granted while the agent works,
-  from a second terminal, from a prompt inside Claude Code, or from
+  from a second terminal, from a prompt inside Claude Code or OpenCode, or from
   [Tern](#tern);
 - in Tern, the agent can read the other panes of your window (a server log, a
   build) once you allow it, and run commands the sandbox lacks in a pane of
@@ -192,7 +192,9 @@ $ sand claude --resume . ../shared-lib:ro
 In Claude Code you can also just ask the agent: "mount ~/notes read-only", or
 in the command line's syntax, "mount ~/notes:ro" or "mount ../shared-lib:rw",
 or type `/mount ../shared-lib:ro`, a command the mod adds that has the agent
-pass the path on as written.
+pass the path on as written. In OpenCode the same works through sand's
+[OpenCode plugin](#prompts-in-opencode): its `/mount` files the request itself,
+and the agent's `request_mount` asks in the host dialog straight away.
 The `sand` mod gives it a `request_mount` tool; the request shows up above the
 prompt with **Mount read-write**, **Mount read-only** and **Dismiss**, and
 choosing a mount has `sand` confirm it in a dialog on the host (see
@@ -281,7 +283,11 @@ store yourself). A sandbox created before `sbx` had the store has to be
 recreated (`--recreate`) to see it.
 
 Not copied: credential files (`.credentials.json`, `auth.json`), `env` entries
-in settings whose names look like credentials (use `sbx secret set`, or see
+in settings whose names look like credentials, keys and tokens in OpenCode's
+provider settings (`apiKey`, `x-api-key`, `accessToken`, `Authorization`,
+`password`, `clientSecret` and the like, at any depth, unless the value is only
+an `{env:NAME}` reference; list more under `secret_keys` in
+`[harness.<name>]`, which adds to these) (use `sbx secret set`, or see
 [Authentication](#authentication)), and MCP servers defined in the host
 configuration (use `--mcp`).
 
@@ -472,14 +478,47 @@ Requests go through a directory of each sandbox's own, mounted read-write at
 `~/.sand-policy`, which the sandbox can only read. `sand` never follows a link
 the agent puts in the first. Since a request names its sandbox by where it
 appears, keep sand's data directory out of your mounts: `sand` warns about a
-mount that contains it. The mod is loaded through `CLAUDE_CODE_PLUGIN_DIRS` in
-the sandbox's Claude Code settings. Set `network_prompts = false` under
-`[harness.claude]` to leave it out.
+mount that contains it. The two directories are mounted when the mod is
+shipped, or for a session over ACP (Tern's native surface included) that gets
+sand's MCP server, and stay mounted from then on. The mod is loaded through
+`CLAUDE_CODE_PLUGIN_DIRS` in the sandbox's Claude Code settings. Set
+`network_prompts = false` under `[harness.claude]` to leave it out; `sand` then
+asks about nothing on its own. Sessions over ACP still get the MCP server and
+its requests; `acp_tools = false` turns that off too.
 
 A host is only allowed, from the mod or from sand's own UI, when `sbx policy
 log` shows the sandbox was really blocked from reaching it, so the agent cannot
 get a row for a host by printing a block message. It can still try to reach any
 host to get one, so read the host before you allow it.
+
+### Prompts in OpenCode
+
+For OpenCode (2.x), `sand` ships a plugin, `sand`, into the plugins folder of
+the sandbox's OpenCode configuration (`~/.config/opencode/plugins/sand.js`),
+which OpenCode loads by itself. It has no row above the prompt to offer
+choices in, so everything it files is asked about on the host at once, in the
+same dialog or Tern card as above:
+
+- when a command runs into the network policy, the plugin asks `sand` to allow
+  the blocked host for this sandbox, after `sbx policy log` confirms the block,
+  and tells the agent in the command's output that you are being asked;
+- the agent gets `request_mount`, `host_run`, `host_capture`, `host_stop` and
+  `tern_ls`, and is told about them in its system prompt, as in Claude Code;
+- `/mount <dir>[:ro|:rw]` asks to mount a directory;
+- in a Tern pane it reports whether the agent is working, waiting on a
+  permission or a question, or done, for Tern's notifications.
+
+How a mount or a host turned out comes back as a message in the session,
+which the agent reads with its next step. sbx's own approvals (hosts the
+daemon holds for your answer) are not offered in OpenCode: the session asks
+about each in the host dialog, with the approval's option that allows it once
+(else its first that allows; declining leaves it pending in sbx). The same goes
+for Codex, which has no mod, and for sessions over ACP outside Tern's native
+surface. OpenCode's background server is shared by the sessions of a sandbox,
+so its questions are asked in the pane of the session that started it. Set
+`network_prompts = false` under `[harness.opencode]` to leave the plugin out
+and stop these host dialogs, or under `[harness.codex]` to stop them for Codex;
+a harness of your own asks only with `network_prompts = true`.
 
 ## MCP servers
 
@@ -670,7 +709,7 @@ click, for any harness. Claude Code's requests to mount a directory or allow a
 host ask there too, instead of in a host dialog: the mod cannot run, since
 Claude Code's own UI is not on screen, so `sand` gives the agent the same
 `request_mount` tool through a small MCP server of its own (`sand-acp`, in the
-session's MCP list; `network_prompts = false` leaves it out). Both are noted
+session's MCP list; `acp_tools = false` leaves it out). Both are noted
 when they come in while the pane is hidden.
 
 You can type during setup; the first message is sent once the agent is ready.
@@ -728,9 +767,9 @@ their row. When the card cannot be drawn, the system dialog asks instead;
 Tern sees only sand running in the pane, so sand tells it what the session
 is doing with Tern's program status reports (OSC 7501). An open card, such as
 a newer image to download, a host to allow or a directory to mount, reports
-the pane as waiting for you. So does Claude Code waiting on a permission
-prompt, a question or a dialog, which the `sand` mod reports from inside the
-sandbox. A session at work shows as working, and a finished turn as done.
+the pane as waiting for you. So does Claude Code (or OpenCode) waiting on a
+permission prompt, a question or a dialog, which the `sand` mod reports from
+inside the sandbox. A session at work shows as working, and a finished turn as done.
 Waiting panes go to Tern's needs-attention inbox, and while Tern is in the
 background they raise a system notification, as Settings › Agents ›
 Notifications says (Needs attention, Turn finished). When several sessions
@@ -742,7 +781,7 @@ terminal's variables.
 
 ### Reading output and Tern panes
 
-The agent gets `host_capture` (from the mod in Claude Code's own UI and from
+The agent gets `host_capture` (from the mod in Claude Code's or OpenCode's own UI and from
 sand's MCP server over ACP) to read output from a background host command
 started by `host_run` (e.g. `id: "run-1"`) or from a pane of your Tern window
 (using its numeric id). When sand runs in Tern, `tern_ls` lists the panes of
@@ -823,7 +862,7 @@ network access still ask. It starts off in every session and turns off when
 the session ends, and a pane read while it was on is asked about again once it
 is off. Outside Tern, the system dialog has no Allow all.
 
-The agent is told (in Claude Code's system prompt from the mod, or in the MCP
+The agent is told (in Claude Code's or OpenCode's system prompt from the mod, or in the MCP
 server's instructions over ACP) to use `host_run` and `host_capture` when
 something it needs is not in the sandbox, and in Tern also about `tern_ls` and
 Tern panes.
@@ -873,6 +912,7 @@ All harness keys: `agent`, `host_config_dir`, `sandbox_config_dir`, `copy`,
 `extra_copy`, `exclude`, `settings_files`, `settings_format`, `strip_keys`,
 `overlay`, `history`, `bypass_args`, `statusline`, `acp_command`,
 `api_check_url`, `template`, `nightly`, `import_skills`, `network_prompts`,
+`acp_tools`, `secret_keys`,
 `attach` (overrides the top-level one for that harness), `auth`, `vertex_overlay`, `vertex_token_env`.
 
 State lives in the platform data directory (`~/.local/share/sand`,

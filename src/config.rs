@@ -177,8 +177,15 @@ pub struct HarnessOverride {
     pub template: Option<String>,
     pub nightly: Option<bool>,
     pub import_skills: Option<bool>,
-    /// Ask in the agent's UI whether to allow hosts the network policy blocked.
+    /// Ask whether to allow hosts the network policy blocked: through sand's
+    /// mod in the agent's UI (Claude Code, OpenCode), which also gives the
+    /// agent sand's tools, or else on the host about sbx's approvals.
     pub network_prompts: Option<bool>,
+    /// Give the agent sand's MCP server when sand runs it over ACP.
+    pub acp_tools: Option<bool>,
+    /// More keys of the host settings that hold credentials, left out at any
+    /// depth along with the harness's own.
+    pub secret_keys: Option<Vec<String>>,
     /// What a session opens once the sandbox is set up; overrides the top-level `attach`.
     pub attach: Option<Attach>,
     /// How the agent authenticates to its model API (default: sbx).
