@@ -1114,7 +1114,14 @@ impl Worker {
             return self.run_in_float(id, command, &shown, &done, &own, &whose);
         }
         let side = direction.as_deref().unwrap_or("right");
-        // A login shell after the command, always, on a line of its own so that
+        // The command runs in an interactive login shell, as if the user typed it:
+        // their rc files' personal aliases and functions work, and
+        // with job control the shell takes the terminal back after each command.
+        // A non-interactive one does not, so an interactive shell nested in the
+        // command (`zsh -ic '…' | head`) could leave the terminal with a process
+        // group that is gone, and the shell after it fail with "can't set tty
+        // pgrp" and "error on TTY read: Input/output error".
+        // An interactive login shell after the command, always, on a line of its own so that
         // nothing in the command (a comment, a `;`) can keep it from starting: a
         // command that ends at once still leaves the user a shell to look into what
         // it did. The pane closes when the user exits that shell.
@@ -1127,8 +1134,8 @@ impl Worker {
             None if marked => format!(": > {}\n", q(&done)),
             _ => String::new(),
         };
-        let script = format!("trap true INT\n{command}\n{mark}exec {} -l", crate::sbx::shell_quote(&shell));
-        let args = ["split", &target, side, "--json", "--cwd", &shown, "--", &shell, "-lc", &script];
+        let script = format!("trap true INT\n{command}\n{mark}exec {} -il", crate::sbx::shell_quote(&shell));
+        let args = ["split", &target, side, "--json", "--cwd", &shown, "--", &shell, "-ilc", &script];
         let split = tern(&args);
         let block = match split {
             Ok(json) => serde_json::from_str::<Value>(&json).ok().and_then(|v| v["block"].as_u64()),
@@ -1225,7 +1232,8 @@ impl Worker {
         let _ = fs::remove_file(float.done.with_extension("sh"));
         float.done = done.to_path_buf();
         float.run = self.runs;
-        let line = format!("{} {}", q(&shell), q(&script.display().to_string()));
+        // Interactive, as a new pane's command is: the rc files' aliases work.
+        let line = format!("{} -i {}", q(&shell), q(&script.display().to_string()));
         if let Err(err) = tern(&["run", &id.to_string(), &line]) {
             return Outcome::failed(format!("tern run failed: {err}"));
         }
@@ -2059,7 +2067,7 @@ mod tests {
         assert!(!called.iter().any(|c| c.starts_with("split")), "{called:?}");
         let run = called.iter().find(|c| c.starts_with("run 77 ")).unwrap();
         let script = worker.floats[&77].done.with_extension("sh");
-        assert!(run.ends_with(&crate::sbx::shell_quote(&script.display().to_string())), "{run}");
+        assert!(run.ends_with(&format!(" -i {}", crate::sbx::shell_quote(&script.display().to_string()))), "{run}");
         let body = fs::read_to_string(&script).unwrap();
         assert!(body.contains("\nmake lint\n: > ") && body.starts_with("trap true INT\ncd "), "{body}");
         assert!(!done.exists(), "busy again until make lint ends");
@@ -2123,7 +2131,7 @@ mod tests {
         let shell = std::env::var("SHELL").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "/bin/sh".into());
         assert!(
             split.ends_with(&format!(
-                " -lc trap true INT\nmake test # all\nexec {} -l",
+                " -ilc trap true INT\nmake test # all\nexec {} -il",
                 crate::sbx::shell_quote(&shell)
             )),
             "{split}"
