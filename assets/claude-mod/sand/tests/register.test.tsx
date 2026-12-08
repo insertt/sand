@@ -345,3 +345,29 @@ test('when sand cannot ask on the host, the row stays with what to run there', a
   expect(await ui.find({ type: 'Text', text: /example.com:443/ })).toBeUndefined()
   await ui.unmount()
 })
+
+test('in a session sand names, what the agent does is reported to sand, in order', async ($, on) => {
+  const files = bridge(on, {}, [], [], { SAND_SESSION: '4242' })
+  on('session.state', (_, e) => ({ status: e.status }))
+  await $.session.state({ status: 'busy' })
+  await $.session.state({ status: 'waiting', waitingFor: 'permission prompt' })
+  await $.session.state({ status: 'idle' })
+
+  const reports = Object.entries(files)
+    .filter(([p]) => p.startsWith(`${REQUESTS}/`))
+    .map(([, text]) => JSON.parse(text) as { seq: number })
+    .sort((a, b) => a.seq - b.seq)
+  expect(reports.map(({ seq: _, ...r }) => r)).toEqual([
+    { kind: 'status', status: 'busy', waiting: null, session: '4242' },
+    { kind: 'status', status: 'waiting', waiting: 'permission prompt', session: '4242' },
+    { kind: 'status', status: 'idle', waiting: null, session: '4242' },
+  ])
+  expect(new Set(reports.map(r => r.seq)).size).toBe(3)
+})
+
+test('without a session named, nothing is reported', async ($, on) => {
+  const files = bridge(on, {})
+  on('session.state', (_, e) => ({ status: e.status }))
+  await $.session.state({ status: 'busy' })
+  expect(Object.keys(files).filter(p => p.startsWith(`${REQUESTS}/`))).toEqual([])
+})

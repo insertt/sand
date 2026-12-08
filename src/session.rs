@@ -18,6 +18,7 @@ use dialoguer::{MultiSelect, Select};
 
 use crate::acp;
 use crate::args;
+use crate::attention;
 use crate::cli::{ConflictChoice, MountArgs, RunArgs, WorktreeCommand};
 use crate::config::{Attach, Config, StatuslineKind};
 use crate::harness::{self, Profile};
@@ -1656,6 +1657,10 @@ fn attach(
         for pair in terminal_env(|name| env::var(name).ok()) {
             cmd.extend(args!["-e", pair]);
         }
+        // The mod reports what the agent does under this name, for Tern (`attention`).
+        if attention::wanted() && profile.network_prompts {
+            cmd.extend(args!["-e", format!("{}={}", attention::SESSION_ENV, attention::session_id())]);
+        }
         let extra = agent_args(profile, &args.agent_args);
         if !extra.is_empty() {
             if profile.bypass_args.is_empty() && !args.agent_args[0].starts_with('-') {
@@ -1684,6 +1689,12 @@ fn attach(
             Helpers { refresher, bridge, updater }
         })
     };
+    if !args.acp {
+        attention::begin(
+            &profile.name,
+            attention::status_file(&dirs.sandbox_dir(&state.name), &attention::session_id()),
+        );
+    }
     IN_SESSION.store(true, Ordering::SeqCst);
     let status = match acp::PathMap::new(&state.mounts).filter(|_| args.acp) {
         Some(paths) => {
@@ -1693,6 +1704,7 @@ fn attach(
         None => sbx.attach_until(launch, &end),
     };
     IN_SESSION.store(false, Ordering::SeqCst);
+    attention::end();
     let summary = helpers.finish(Helpers::finish).unwrap_or_default();
     drop(keep_alive);
     let status = status?;

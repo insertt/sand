@@ -15,6 +15,9 @@
 //! ~/.sand-requests/<id>.json      the mod: {"host": ..., "approval": ..., "option": ...},
 //!                                 or {"kind": "mount", "path": ..., "mode": ..., "reason": ...},
 //!                                 or {"kind": "blocked", "hosts": [...]}: which of these sbx blocked
+//!                                 or {"kind": "status", "status": ..., "waiting": ..., "session": ..., "seq": ...}:
+//!                                 what the agent does, for that session's Tern pane (`attention`),
+//!                                 filed when sand names the session in `SAND_SESSION`
 //! ~/.sand-policy/pending.json     sand: the sbx approvals waiting for this sandbox
 //! ~/.sand-policy/results/<id>.json  sand: {"ok": ..., "allowed": ..., "message": ..., "text": ...}
 //! ~/.sand-policy/question.json    sand: {"id": ..., "question": ..., "yes": ..., "no": ...},
@@ -200,6 +203,16 @@ struct Request {
     /// For a check: the hosts a tool's output says the policy blocked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     hosts: Option<Vec<String>>,
+    /// For what the agent does (`status`: busy, waiting or idle; `waiting`: on
+    /// what): the session it runs in, and the report's place in the mod's order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    waiting: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    session: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    seq: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -843,6 +856,11 @@ impl Worker {
             }
         };
         let _ = fs::remove_file(path);
+        // Nobody reads a status's result, and the log would fill with them.
+        if request.kind.as_deref() == Some("status") {
+            self.pass_status(&request);
+            return None;
+        }
         let outcome = self.answer(&request);
         // A check asks nothing of the person and changes nothing.
         if request.kind.as_deref() != Some("blocked") {
@@ -892,6 +910,25 @@ impl Worker {
             Some(approval) => self.answer_approval(approval, request.option.as_deref(), false),
             None => self.answer_allow(&request.host, false),
         }
+    }
+
+    /// Hands what the agent does to the session it runs in, which tells its
+    /// Tern pane (`attention`): sessions sharing the sandbox each watch their own file.
+    fn pass_status(&self, request: &Request) {
+        let Some(session) = request.session.as_deref().filter(|s| crate::attention::valid_session(s)) else { return };
+        let report = crate::attention::Report {
+            status: request.status.clone().unwrap_or_default(),
+            waiting: request.waiting.clone(),
+            seq: request.seq.unwrap_or_default(),
+        };
+        if report.agent().is_none() {
+            return;
+        }
+        let file = crate::attention::status_file(&self.dirs.sandbox_dir(&self.sandbox), session);
+        if let Some(dir) = file.parent() {
+            let _ = fs::create_dir_all(dir);
+        }
+        let _ = write_json(&file, &report);
     }
 
     /// Mounts `path`; `confirmed` when the person asked for it in a UI the
@@ -1821,6 +1858,38 @@ mod tests {
         fs::write(worker.inbox.join(format!("{id}.json")), request.to_string()).unwrap();
         worker.round(&AtomicBool::new(false));
         serde_json::from_str(&fs::read_to_string(worker.dir.join(format!("results/{id}.json"))).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn status_reports_go_to_the_session_they_name_and_leave_no_trace() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut worker, asked) = worker(tmp.path(), Answer::Deny);
+        worker.reset();
+        let put = |worker: &mut Worker, id: &str, request: Value| {
+            fs::write(worker.inbox.join(format!("{id}.json")), request.to_string()).unwrap();
+            worker.round(&AtomicBool::new(false));
+        };
+        let report =
+            json!({"kind": "status", "status": "waiting", "waiting": "permission prompt", "session": "4242", "seq": 7});
+        put(&mut worker, "s1", report);
+        let status = crate::attention::status_file(&worker.dirs.sandbox_dir("claude-proj"), "4242");
+        let passed: crate::attention::Report = serde_json::from_str(&fs::read_to_string(&status).unwrap()).unwrap();
+        assert_eq!(passed.agent(), Some(crate::attention::Agent::Waiting(crate::attention::Kind::Permission)));
+        assert_eq!(passed.seq, 7);
+
+        for (id, bad) in [
+            ("s2", json!({"kind": "status", "status": "idle", "session": "../../x", "seq": 8})),
+            ("s3", json!({"kind": "status", "status": "dancing", "session": "4242", "seq": 9})),
+        ] {
+            put(&mut worker, id, bad);
+        }
+        let again: crate::attention::Report = serde_json::from_str(&fs::read_to_string(&status).unwrap()).unwrap();
+        assert_eq!(again.seq, 7, "a bad report changes nothing");
+        assert_eq!(fs::read_dir(status.parent().unwrap()).unwrap().count(), 1);
+        assert_eq!(fs::read_dir(worker.inbox.clone()).unwrap().count(), 0, "taken");
+        assert_eq!(fs::read_dir(worker.dir.join("results")).unwrap().count(), 0, "no results");
+        assert!(!worker.log.exists(), "not logged");
+        assert!(asked.lock().unwrap().is_empty(), "nobody asked");
     }
 
     #[test]

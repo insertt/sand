@@ -15,12 +15,17 @@
 // newer image), which sand asks here when it cannot show a Tern card. When sand
 // cannot ask on the host at all (no dialog there), the row stays with what to run.
 //
+// In a Tern pane sand names the session in SAND_SESSION, and the mod reports
+// what the agent does, so that Tern can say when it waits for the person:
+//
+//   ~/.sand-requests/<id>.json        this mod: { kind: 'status', status, waiting, session, seq }
+//
 // Its tern_ls and tern_capture tools read the panes of the Tern window sand runs
 // in on the host, and tern_run runs a command there in a new pane. They wait for sand's answer (the person is asked before a pane
 // is read), longer than a hook may run, so the MCP server sand ships beside the
 // mod files the request and waits: `node sand.mjs call <tool> <arguments>`.
 import { atom, read, update } from 'claude-code'
-import type { EngineInterface, Register, ToolCallResult } from 'claude-code'
+import type { EngineInterface, Register, SessionState, ToolCallResult } from 'claude-code'
 
 import type { Block, Choice, Question } from '../types'
 
@@ -305,6 +310,18 @@ const pollQuestion = async ($: EngineInterface, dir: string) => {
   await $.ui.notify(`sand asks: ${title}. Answer in Claude Code.`).catch(() => undefined)
 }
 
+/** Orders the status reports, across reloads of the mod too: sand drops one older than the last. */
+let statusSeq = 0
+
+/** Tells sand what the agent does (busy, waiting on the person, idle), for the Tern pane the session runs in. */
+const reportState = async ($: EngineInterface, state: SessionState) => {
+  const session = await $.env.get('SAND_SESSION')
+  if (!session) return
+  statusSeq = Math.max(Date.now() * 1000, statusSeq + 1)
+  const report = { kind: 'status', status: state.status, waiting: state.waitingFor ?? null, session, seq: statusSeq }
+  await $.fs.write(`${await requestsDir($)}/${crypto.randomUUID()}.json`, JSON.stringify(report)).catch(() => undefined)
+}
+
 /** Runs a Tern tool through sand's MCP server, which waits for sand's answer. */
 const ternTool = async ($: EngineInterface, name: string, args: Record<string, unknown>) => {
   const server = `${await home($)}/${MCP_SERVER}`
@@ -456,6 +473,12 @@ export const register: Register = on => {
     const reason = typeof e.reason === 'string' ? e.reason.slice(0, 300) : undefined
     return ternTool($, 'tern_run', { command, cwd, layout, beside, corner, reason })
   }).catch(() => ({ deny: 'sand could not be asked.' }))
+
+  on('session.state', async ($, e, next) => {
+    const echoed = next(e)
+    await reportState($, e)
+    return echoed
+  }).catch(($, e, next) => next(e))
 
   // The agent hears when to use the Tern tools, while sand can ask in Tern.
   on('prompt.compose', async ($, e, next) => {
