@@ -437,6 +437,8 @@ pub struct Transcript {
     /// approved without asking: `None` while this session answers none (it
     /// runs no bridge, another session sharing the sandbox does).
     pub auto_approve: Option<bool>,
+    /// While approving without asking, whether commands open in a Tern pane.
+    pub auto_in_pane: bool,
     /// (tool call, host) pairs already offered, so that a tool's output
     /// sent again, or a dismissed host, is not offered twice.
     blocked_seen: HashSet<(String, String)>,
@@ -506,6 +508,7 @@ impl Default for Transcript {
             above: None,
             blocked: Vec::new(),
             auto_approve: None,
+            auto_in_pane: false,
             blocked_seen: HashSet::new(),
             checks: Vec::new(),
             checking: HashMap::new(),
@@ -1043,6 +1046,8 @@ pub enum ConfirmAnswer {
     AllowInPane,
     /// Allowed, and the host actions after it approved without asking.
     AllowAll,
+    /// Run in a pane, and the commands after it opened in panes without asking.
+    AllowAllInPane,
     Deny,
 }
 
@@ -1055,12 +1060,15 @@ pub struct Confirm {
     /// For a host action (a command, a pane to read): the button that allows
     /// it and approves the ones after it without asking.
     pub all: Option<String>,
+    /// For a command run in a Tern pane: the button that runs it in one and
+    /// opens the ones after it in panes without asking.
+    pub all_pane: Option<String>,
     pub no: String,
 }
 
 impl Confirm {
     pub fn new(question: impl Into<String>, yes: impl Into<String>, no: impl Into<String>) -> Self {
-        Self { question: question.into(), yes: yes.into(), alt: None, all: None, no: no.into() }
+        Self { question: question.into(), yes: yes.into(), alt: None, all: None, all_pane: None, no: no.into() }
     }
 }
 
@@ -1073,6 +1081,7 @@ impl From<&str> for Confirm {
                 yes: "Run".into(),
                 alt: crate::panes::own_pane().map(|_| "Run in pane".into()),
                 all: Some(crate::panes::ALLOW_ALL.into()),
+                all_pane: crate::panes::own_pane().map(|_| crate::panes::ALLOW_ALL_IN_PANE.into()),
                 no: "Deny".into(),
             }
         } else if question.contains("asks to read a Tern pane") {

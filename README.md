@@ -862,6 +862,13 @@ network access still ask. It starts off in every session and turns off when
 the session ends, and a pane read while it was on is asked about again once it
 is off. Outside Tern, the system dialog has no Allow all.
 
+A card asking to run a command in Tern also has **Allow all in pane**: the same,
+except this command and the ones after it open in a Tern pane (as with **Run in
+pane**, using the agent's `layout`, `beside` and `corner` hints) instead of the
+background. Panes are still read without asking. Turning the bolt icon off and
+on again keeps commands in panes; to switch, turn it off and pick the other
+button on the next card.
+
 The agent is told (in Claude Code's or OpenCode's system prompt from the mod, or in the MCP
 server's instructions over ACP) to use `host_run` and `host_capture` when
 something it needs is not in the sandbox, and in Tern also about `tern_ls` and

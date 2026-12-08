@@ -393,7 +393,7 @@ const CARD_CSS: &str = r#"
   100% { box-shadow: 0 6px 24px rgba(0,0,0,.4); }
 }
 [data-id^="sa-allow-"] { background: var(--ok); border-color: var(--ok); color: #fff; }
-[data-id^="sa-all-"] { color: var(--warn); box-shadow: inset 0 0 0 1px rgb(from var(--warn) r g b / 45%); }
+[data-id^="sa-all-"], [data-id^="sa-allpane-"] { color: var(--warn); box-shadow: inset 0 0 0 1px rgb(from var(--warn) r g b / 45%); }
 [data-id^="sa-pane-"] { color: var(--ok); box-shadow: inset 0 0 0 1px rgb(from var(--ok) r g b / 45%); }
 [data-id^="sa-deny-"] { color: var(--bad); box-shadow: inset 0 0 0 1px rgb(from var(--bad) r g b / 45%); }
 [data-id^="sa-pill-"] {
@@ -491,6 +491,9 @@ struct Card {
     /// For a host action (a command, a pane to read): the button that allows
     /// it and approves the ones after it without asking.
     all: Option<String>,
+    /// For a command: the button that runs it in a pane and opens the ones
+    /// after it in panes without asking.
+    all_pane: Option<String>,
 }
 
 impl Card {
@@ -521,7 +524,8 @@ impl Card {
         let (yes, pane) = if is_run { ("Run".into(), Some("Run in pane".into())) } else { ("Allow".into(), None) };
         let host_action = is_run || first.contains("asks to read a Tern pane");
         let all = host_action.then(|| ALLOW_ALL.to_string());
-        Self { icon, head, meta, body: paragraphs, yes, no: "Deny".into(), pane, all }
+        let all_pane = is_run.then(|| ALLOW_ALL_IN_PANE.to_string());
+        Self { icon, head, meta, body: paragraphs, yes, no: "Deny".into(), pane, all, all_pane }
     }
 
     /// The card's node for question `n`, its buttons links the plugin answers.
@@ -548,6 +552,13 @@ impl Card {
             let mut all = button(&format!("sa-all-{n}"), label, "bolt", "quiet", "always");
             all["p"]["title"] =
                 json!("Allow this, and approve the next host actions without asking (toggle it at the top right)");
+            actions.push(all);
+        }
+        if let Some(label) = &self.all_pane {
+            let mut all = button(&format!("sa-allpane-{n}"), label, "bolt", "quiet", "allpane");
+            all["p"]["title"] = json!(
+                "Run this in a pane, and open the next commands in panes without asking (toggle it at the top right)"
+            );
             actions.push(all);
         }
         actions.push(button(&format!("sa-allow-{n}"), &self.yes, "check", "primary", "allow"));
@@ -615,9 +626,14 @@ pub fn ask_in_tern(question: &str) -> Option<Answer> {
         Some("allow") => Answer::Allow,
         Some("pane") => Answer::AllowInPane,
         Some("always") => {
-            crate::network::set_auto_approve(true);
+            crate::network::approve_all(false);
             AutoToggle::show();
             Answer::Allow
+        }
+        Some("allpane") => {
+            crate::network::approve_all(true);
+            AutoToggle::show();
+            Answer::AllowInPane
         }
         _ => Answer::Deny,
     })
@@ -626,7 +642,8 @@ pub fn ask_in_tern(question: &str) -> Option<Answer> {
 /// [`ask_in_tern`] with buttons that say `yes` and `no`: `Some(None)` when the
 /// question was not answered in time.
 pub fn ask_in_tern_with(question: &str, yes: &str, no: &str) -> Option<Option<bool>> {
-    let card = Card { yes: yes.to_string(), no: no.to_string(), pane: None, all: None, ..Card::of(question) };
+    let card =
+        Card { yes: yes.to_string(), no: no.to_string(), pane: None, all: None, all_pane: None, ..Card::of(question) };
     Some(ask_in_tern_card(question, card)?.map(|said| said == "allow"))
 }
 
@@ -837,7 +854,9 @@ const TOGGLE_ID: &str = "sa-auto";
 /// The toggle's button: whether host actions are approved without asking, a
 /// link the plugin answers like a card's buttons.
 fn toggle_node(on: bool, href: &str) -> Value {
-    let (icon, title) = if on {
+    let (icon, title) = if on && crate::network::auto_in_pane() {
+        ("bolt", "Host actions are approved without asking, commands in a pane (click to ask first again)")
+    } else if on {
         ("bolt", "Host actions are approved without asking (click to ask first again)")
     } else {
         ("shield", "Host actions ask first (click to approve them without asking)")
@@ -850,6 +869,10 @@ fn toggle_node(on: bool, href: &str) -> Value {
 
 /// What the button that allows a host action and approves the next ones without asking says.
 pub const ALLOW_ALL: &str = "Allow all";
+
+/// What the button that runs a command in a pane and opens the next ones in
+/// panes without asking says.
+pub const ALLOW_ALL_IN_PANE: &str = "Allow all in pane";
 
 /// The auto-approve toggle at the top right of sand's pane: it appears the
 /// first time the person picks "Allow all" on a card, and stays for the rest
@@ -1071,12 +1094,15 @@ mod tests {
         let run = Card::of("Sandbox 'x' asks to run a command on this computer:\n\n$ docker ps\n\nRun it?");
         assert_eq!((run.head, run.yes.as_str(), run.pane.as_deref()), ("Run a command", "Run", Some("Run in pane")));
         let run_buttons = &run.node(9, &|said| format!("sand-answer://{said}/t/00"))["c"][0]["c"];
-        assert_eq!(run_buttons.as_array().unwrap().len(), 5);
+        assert_eq!(run_buttons.as_array().unwrap().len(), 6);
         assert_eq!(run_buttons[2]["p"]["href"], "sand-answer://pane/t/00");
-        assert_eq!(run_buttons[3]["p"]["href"], "sand-answer://always/t/00", "Allow all, next to Run");
+        assert_eq!(run_buttons[3]["p"]["href"], "sand-answer://always/t/00", "Allow all");
         assert_eq!(run_buttons[3]["p"]["text"], ALLOW_ALL);
-        assert_eq!(run_buttons[4]["p"]["href"], "sand-answer://allow/t/00");
-        assert_eq!(Card::of("Sandbox 'x' asks to read a Tern pane:\n\nx").all.as_deref(), Some(ALLOW_ALL));
+        assert_eq!(run_buttons[4]["p"]["href"], "sand-answer://allpane/t/00", "Allow all in pane, next to Run");
+        assert_eq!(run_buttons[4]["p"]["text"], ALLOW_ALL_IN_PANE);
+        assert_eq!(run_buttons[5]["p"]["href"], "sand-answer://allow/t/00");
+        let read = Card::of("Sandbox 'x' asks to read a Tern pane:\n\nx");
+        assert_eq!((read.all.as_deref(), read.all_pane.as_deref()), (Some(ALLOW_ALL), None), "a read opens no pane");
         assert_eq!(card.all, None, "network access is no host action");
         assert_eq!(mount.all, None, "nor is a mount");
     }

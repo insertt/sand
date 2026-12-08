@@ -138,7 +138,8 @@ pub struct Relay {
 impl Relay {
     /// Answers questions for session `session` of the sandbox in `sandbox_dir`,
     /// asking them with `confirm`. A host action is allowed without asking
-    /// while this session approves them all (`network::auto_approve`).
+    /// while this session approves them all (`network::auto_approve`), a
+    /// command in a pane when that was chosen (`network::auto_in_pane`).
     pub fn start(sandbox_dir: &Path, session: &str, pane: Option<String>, confirm: Confirm) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let dir = dir(sandbox_dir, session);
@@ -197,7 +198,8 @@ fn answer(taken: &Path, confirm: &Mutex<Confirm>) {
         return;
     };
     let answer = if asked.host_action && crate::network::auto_approve() {
-        Answer::Allow
+        // A pane to read takes "pane" as allowed; a command opens in one.
+        if crate::network::auto_in_pane() { Answer::AllowInPane } else { Answer::Allow }
     } else {
         // One at a time, as the leader asks them: it waits for each answer.
         let confirm = confirm.lock().unwrap_or_else(PoisonError::into_inner);

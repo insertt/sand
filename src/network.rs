@@ -287,6 +287,23 @@ pub fn set_auto_approve(on: bool) {
     AUTO_APPROVE.store(on, Ordering::Relaxed);
 }
 
+/// While host actions are approved without asking, whether commands open in a
+/// Tern pane instead of the background: chosen by "Allow all in pane", and
+/// kept when the toggle turns approving off and on again.
+static AUTO_IN_PANE: AtomicBool = AtomicBool::new(false);
+
+/// Whether commands approved without asking open in a Tern pane.
+pub fn auto_in_pane() -> bool {
+    AUTO_IN_PANE.load(Ordering::Relaxed)
+}
+
+/// Approves host actions without asking from now on: commands in a Tern pane
+/// (`in_pane`) or in the background.
+pub fn approve_all(in_pane: bool) {
+    AUTO_IN_PANE.store(in_pane, Ordering::Relaxed);
+    set_auto_approve(true);
+}
+
 /// What the person answered in the host dialog.
 #[derive(Debug, PartialEq)]
 pub enum Answer {
@@ -733,6 +750,7 @@ impl Bridge {
             runs: 0,
             inline: inline.clone(),
             auto: &AUTO_APPROVE,
+            auto_pane: &AUTO_IN_PANE,
             session: crate::attention::session_id(),
             asker: None,
             ask_pending,
@@ -816,6 +834,8 @@ struct Worker {
     /// It is this session's choice, for the requests that name this session (or none):
     /// a request's session is its agent's claim, which any agent in the sandbox can make.
     auto: &'static AtomicBool,
+    /// Whether commands approved without asking open in a Tern pane: `AUTO_IN_PANE`.
+    auto_pane: &'static AtomicBool,
     /// This session (`attention::session_id`), and the one whose agent filed
     /// the request being answered, when it says: a question for another
     /// session sharing the sandbox is asked in that session's pane (`relay`).
@@ -1482,7 +1502,13 @@ impl Worker {
         let shown = dir.display().to_string();
         let key = format!("run:{shown}:{command}");
         if self.auto_here() {
-            return self.start_background_run(req_id, request, command, &dir, &shown, wait);
+            let in_pane = self.auto_pane.load(Ordering::Relaxed) && self.tern.is_some();
+            return match (asker_pane, target) {
+                (Some(own), Some(target)) if in_pane => {
+                    self.start_pane_run(req_id, request, command, &shown, direction, corner, own, target, wait)
+                }
+                _ => self.start_background_run(req_id, request, command, &dir, &shown, wait),
+            };
         }
         if self.declined.get(&key).is_some_and(|at| at.elapsed() < DECLINE_COOLDOWN) {
             return RunOutcome::Immediate(Outcome::done(format!(
@@ -2485,6 +2511,7 @@ mod tests {
             inline: None,
             // Each test its own: the global one is the session's.
             auto: Box::leak(Box::new(AtomicBool::new(false))),
+            auto_pane: Box::leak(Box::new(AtomicBool::new(false))),
             session: "1".into(),
             asker: None,
             ask_pending: false,
@@ -3115,6 +3142,33 @@ mod tests {
         assert_eq!(read["ok"], false, "the fake lists no pane 77: {read}");
         assert_eq!(asked.lock().unwrap().len(), 1);
         assert!(worker.readable.contains(&(77, true)));
+    }
+
+    #[test]
+    fn with_allow_all_in_pane_commands_open_in_a_pane_without_asking() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut worker, asked) = worker(tmp.path(), Answer::Deny);
+        let (tern, calls) = fake_tern("compose output");
+        worker.tern = Some(tern);
+        worker.own_pane = Some("11".into());
+        worker.auto.store(true, Ordering::Relaxed);
+        worker.auto_pane.store(true, Ordering::Relaxed);
+        fs::create_dir_all(tmp.path().join("home/proj")).unwrap();
+
+        let ran =
+            file(&mut worker, "p1", json!({"kind": "host_run", "command": "docker ps", "path": "~/proj", "wait": 0}));
+        assert_eq!(ran["ok"], true, "{ran}");
+        assert!(ran["text"].as_str().unwrap().contains("Tern pane 77"), "{ran}");
+        assert!(calls.lock().unwrap().iter().any(|c| c.starts_with("split 11 down")), "{:?}", calls.lock().unwrap());
+        assert!(asked.lock().unwrap().is_empty(), "nothing was asked");
+
+        // Outside a Tern pane there is none to open: it runs in the background.
+        worker.own_pane = None;
+        let bg =
+            file(&mut worker, "p2", json!({"kind": "host_run", "command": "echo bg", "path": "~/proj", "wait": 0}));
+        assert!(bg["text"].as_str().unwrap_or_default().contains("in the background"), "{bg}");
+        assert_eq!(calls.lock().unwrap().iter().filter(|c| c.starts_with("split")).count(), 1, "no second pane");
+        assert!(asked.lock().unwrap().is_empty());
     }
 
     #[test]

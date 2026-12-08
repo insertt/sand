@@ -31,6 +31,9 @@ use crate::sbx::Sbx;
 
 /// Said in the transcript when host actions start being approved without asking.
 const AUTO_ON: &str = "Host actions are approved without asking until you turn it off with the icon at the top right";
+/// The same, when commands open in a Tern pane.
+const AUTO_ON_PANE: &str = "Host actions are approved without asking, commands in a Tern pane, until you turn it off \
+                            with the icon at the top right";
 
 /// Follow-ups that can wait for the agent at once.
 const QUEUE: usize = 8;
@@ -1219,22 +1222,30 @@ impl Driver {
                 if let Some(on) = self.t.auto_approve.map(|on| !on) {
                     crate::network::set_auto_approve(on);
                     self.t.auto_approve = Some(on);
-                    let said = if on { AUTO_ON } else { "Host actions ask first again" };
+                    let said = match (on, self.t.auto_in_pane) {
+                        (true, true) => AUTO_ON_PANE,
+                        (true, false) => AUTO_ON,
+                        (false, _) => "Host actions ask first again",
+                    };
                     self.t.entries.push(Entry::Notice(said.to_string()));
                 }
             }
-            Msg::Confirm(index, ConfirmAnswer::AllowAll) => {
+            Msg::Confirm(index, all @ (ConfirmAnswer::AllowAll | ConfirmAnswer::AllowAllInPane)) => {
                 if index < self.t.confirms.len() {
                     // This one, and the host actions still waiting: from now on none is asked about.
-                    crate::network::set_auto_approve(true);
+                    let in_pane = all == ConfirmAnswer::AllowAllInPane;
+                    crate::network::approve_all(in_pane);
                     self.t.auto_approve = Some(true);
-                    self.t.entries.push(Entry::Notice(AUTO_ON.to_string()));
+                    self.t.auto_in_pane = in_pane;
+                    self.t.entries.push(Entry::Notice(if in_pane { AUTO_ON_PANE } else { AUTO_ON }.to_string()));
+                    // A pane to read takes "in pane" as allowed.
+                    let reply = if in_pane { ConfirmAnswer::AllowInPane } else { ConfirmAnswer::Allow };
                     let answered: Vec<usize> = (0..self.t.confirms.len())
                         .filter(|&i| i == index || self.t.confirms[i].all.is_some())
                         .collect();
                     for i in answered.into_iter().rev() {
                         self.t.confirms.remove(i);
-                        let _ = self.confirm_replies.remove(i).send(ConfirmAnswer::Allow);
+                        let _ = self.confirm_replies.remove(i).send(reply);
                     }
                 }
             }
@@ -1694,6 +1705,26 @@ mod tests {
         d.msg(Msg::AutoApprove);
         assert_eq!(d.t.auto_approve, Some(false), "the toggle stays, off");
         assert!(!crate::network::auto_approve());
+
+        // Allow all in pane: commands, and the reads waiting, answered "in pane".
+        let mut replies = Vec::new();
+        for ask in [
+            "Sandbox 'x' asks to run a command on this computer:\n\n$ docker logs\n\nRun it?",
+            "Sandbox 'x' asks to read a Tern pane:\n\n\u{201c}logs\u{201d}\n\nLet it read the pane?",
+        ] {
+            let (reply, answer) = std::sync::mpsc::channel();
+            d.command(Command::Confirm { ask: ask.into(), reply });
+            replies.push(answer);
+        }
+        d.msg(Msg::Confirm(1, ConfirmAnswer::AllowAllInPane));
+        assert_eq!(replies[0].try_recv().unwrap(), ConfirmAnswer::AllowInPane);
+        assert_eq!(replies[1].try_recv().unwrap(), ConfirmAnswer::AllowInPane, "the waiting host action too");
+        assert_eq!((d.t.auto_approve, d.t.auto_in_pane), (Some(true), true));
+        assert!(crate::network::auto_approve() && crate::network::auto_in_pane());
+        d.msg(Msg::AutoApprove);
+        d.msg(Msg::AutoApprove);
+        assert!(crate::network::auto_approve() && crate::network::auto_in_pane(), "off and on again: still in pane");
+        crate::network::set_auto_approve(false);
     }
 
     #[test]

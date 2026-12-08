@@ -293,7 +293,7 @@ pub fn confirm_hook() -> Option<crate::network::Confirm> {
         }
         match answer.recv_timeout(CONFIRM_TIMEOUT) {
             Ok(ConfirmAnswer::Allow | ConfirmAnswer::AllowAll) => Answer::Allow,
-            Ok(ConfirmAnswer::AllowInPane) => Answer::AllowInPane,
+            Ok(ConfirmAnswer::AllowInPane | ConfirmAnswer::AllowAllInPane) => Answer::AllowInPane,
             Ok(ConfirmAnswer::Deny) | Err(mpsc::RecvTimeoutError::Timeout) => Answer::Deny,
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 Answer::Unavailable("the native session has ended".to_string())
