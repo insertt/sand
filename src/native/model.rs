@@ -630,9 +630,10 @@ impl ToolCall {
             self.target = Some(target);
         }
         // Claude Code's CLI accepts `command_description` for a command's
-        // `description` (since 2.1.295), and the input keeps the key the model used.
+        // `description` (since 2.1.295), and the input keeps the key the model used;
+        // sand's own MCP tools take a `reason`.
         let input = &fields["rawInput"];
-        if let Some(description) = ["description", "command_description"]
+        if let Some(description) = ["description", "command_description", "reason"]
             .iter()
             .find_map(|key| input[*key].as_str().map(str::trim).filter(|d| !d.is_empty()))
         {

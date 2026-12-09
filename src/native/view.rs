@@ -1076,7 +1076,12 @@ fn tool_node(key: String, tool: &ToolCall, permission: Option<&Permission>, t: &
             match tool.summary().filter(|_| execute) {
                 // A described command reads `Bash  what it does`; the
                 // command itself is the body's code.
-                Some(summary) => node.title(verb(&tool.kind)).target(summary.to_string()).target_kind("text"),
+                // Tern's folded work line reads the intent, else the command.
+                Some(summary) => node
+                    .title(verb(&tool.kind))
+                    .target(summary.to_string())
+                    .target_kind("text")
+                    .intent(summary.to_string()),
                 None => {
                     let node = node.title(verb(&tool.kind)).target(target.clone()).target_kind(kind);
                     // Tern heads with the intent: only when it says more than the target.
@@ -1088,8 +1093,12 @@ fn tool_node(key: String, tool: &ToolCall, permission: Option<&Permission>, t: &
         None if tool.title.is_empty() => node.title(verb(&tool.kind)),
         None => node.title(tool.title.clone()),
     };
+    // What the agent says another call does (an MCP tool's `reason`, a
+    // subagent's `description`) is its line in a folded run and the head's tooltip.
+    if !execute && let Some(description) = &tool.description {
+        node = node.intent(description.clone());
+    }
     let failed = tool.status == ToolStatus::Failed;
-    let live = !tool.status.settled();
     // Waiting for permission, it rings as asking; the approval itself is above the composer.
     let status = if permission.is_some() { "ask" } else { tool_status(tool.status) };
     node = node.status(status).frame(if inline_tool(&tool.kind) { "inline" } else { "card" });
@@ -1109,16 +1118,10 @@ fn tool_node(key: String, tool: &ToolCall, permission: Option<&Permission>, t: &
     }
     let has_body = !tool.content.is_empty() || (execute && (tool.status != ToolStatus::Pending || shows_command(tool)));
     if has_body {
-        // As omp: everything starts folded to its preview but an edit, which
-        // stays open while it is written; a failure stays open; what the person
-        // folded or opened stays so.
-        let default = if failed {
-            false
-        } else if stat.is_some() {
-            !live
-        } else {
-            true
-        };
+        // Everything starts open but a read, whose contents are the agent's
+        // business (a failed one opens on its error); what the person folded
+        // or opened stays so.
+        let default = tool.kind == "read" && !failed;
         let collapsed = t.folds.get(&key).copied().unwrap_or(default);
         node = node.collapsible(true).collapsed(collapsed).on_toggle({
             let key = key.clone();
@@ -2282,7 +2285,8 @@ mod tests {
         let edit = &main[2];
         assert_eq!(edit.props()["frame"], "card");
         assert_eq!(edit.props()["meta"], json!(["+2 −1"]));
-        assert_eq!(edit.props()["collapsed"], true, "an edit folds once written");
+        assert_eq!(edit.props()["collapsed"], false, "a tool call starts open");
+        assert_eq!(bash.props()["intent"], "Run the tests", "a folded run's line reads the description");
         let reply = &main[3];
         assert_eq!(reply.props()["role"], "omp.assistant");
         let usage = find(reply.child_nodes(), "omp.turn.usage").expect("the usage closes the reply");
