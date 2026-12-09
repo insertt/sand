@@ -20,6 +20,7 @@ mod describe;
 mod driver;
 mod files;
 mod model;
+pub mod prompts;
 mod view;
 
 use std::env;

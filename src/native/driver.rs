@@ -24,6 +24,7 @@ use super::files;
 use super::model::{
     Approval, Entry, Image, Mode, Prompt, Question, SessionEntry, SessionPicker, Setting, Transcript, Turn,
 };
+use super::prompts;
 use super::view::{Completion, EDITOR, Info, Msg, STYLE, completions, view};
 use super::{ChatSpec, Command, ConfirmAnswer, Mounts, Update};
 use crate::log::Line;
@@ -141,9 +142,14 @@ pub fn open(session: &mut Session<Msg>, info: &Info) -> Result<Surface> {
 
 impl Driver {
     pub fn new(info: Info, commands: Sender<Command>, waker: Option<Waker>) -> Self {
+        let t = Transcript::default();
+        let mut composer = Composer::default();
+        if let Some(path) = &info.prompts {
+            composer.load_sent(prompts::load(path));
+        }
         Self {
-            t: Transcript::default(),
-            composer: Composer::default(),
+            t,
+            composer,
             info,
             agent: None,
             session: None,
@@ -745,6 +751,7 @@ impl Driver {
             self.composer.set(&draft);
             return self.submit();
         }
+        self.keep_sent(&draft);
         let links = self.links(&text);
         let prompt = Prompt { text, images: std::mem::take(&mut self.composer.images), links, context: Vec::new() };
         self.force(prompt);
@@ -956,7 +963,10 @@ impl Driver {
         let draft = self.composer.take();
         let text = self.composer.expand(&draft);
         match commands::parse(&text).filter(|_| self.composer.images.is_empty()) {
-            Some(command) if self.t.turn == Turn::Idle => self.builtin(command),
+            Some(command) if self.t.turn == Turn::Idle => {
+                self.keep_sent(&draft);
+                self.builtin(command);
+            }
             // sand's commands wait for the session; the agent's go as a prompt.
             Some(_) => self.composer.set(&draft),
             None => {
@@ -967,13 +977,26 @@ impl Driver {
                     links,
                     context: Vec::new(),
                 };
-                if !self.send(prompt.clone()) {
+                if self.send(prompt.clone()) {
+                    self.keep_sent(&draft);
+                } else {
                     self.composer.set(&draft);
                     self.composer.images = prompt.images;
                     self.t
                         .error(format!("{QUEUE} follow-ups are waiting already; this one stays in the composer"), None);
                 }
             }
+        }
+    }
+
+    /// Keeps a draft sent for ↑, here and in the sandbox's file of them.
+    fn keep_sent(&mut self, draft: &str) {
+        let sent = self.composer.sent_of(draft);
+        if self.composer.record(sent.clone())
+            && let Some(path) = &self.info.prompts
+            && let Err(err) = prompts::append(path, &sent)
+        {
+            crate::log::warn(format!("could not keep the message for ↑ in {}: {err}", path.display()));
         }
     }
 
@@ -1456,6 +1479,7 @@ fn branch(dir: &Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::native::model::{Permission, PermissionOption};
 
     fn idle() -> Driver {
         let (tx, _) = std::sync::mpsc::channel();
@@ -1901,5 +1925,58 @@ mod tests {
         type_and_send(&mut d, "/fork");
         d.response(Call::ForkSession, Err("no".into()), Instant::now());
         assert_eq!((d.session.as_deref(), d.t.turn, d.previous.as_deref()), (Some("F"), Turn::Idle, None));
+    }
+
+    #[test]
+    fn up_brings_back_messages_sent_in_the_sandbox_across_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history").join(prompts::FILE);
+        let with_file = || {
+            let (tx, _) = std::sync::mpsc::channel();
+            let info = Info { prompts: Some(path.clone()), ..Info::default() };
+            let mut d = Driver::new(info, tx, None);
+            d.session = Some("S".into());
+            d.t.turn = Turn::Idle;
+            d
+        };
+        let (up, down) = (Key::named("up"), Key::named("down"));
+        let mut d = with_file();
+        type_and_send(&mut d, "first");
+        end_turn(&mut d, "end_turn");
+        type_and_send(&mut d, "/fork");
+        assert!(d.composer.is_empty());
+        d.key(&up);
+        assert_eq!(d.composer.draft, "/fork");
+        assert!(d.completions().is_empty(), "a recalled command leaves ↑ walking back");
+        d.key(&up);
+        assert_eq!(d.composer.draft, "first");
+        d.key(&down);
+        d.key(&down);
+        assert!(d.composer.is_empty(), "past the newest, the draft there was");
+
+        // While the agent asks, ↑ in an empty composer picks among its options.
+        let option = |id: &str| PermissionOption { id: id.into(), name: id.into(), kind: "allow_once".into() };
+        d.t.permission = Some(Permission {
+            request: serde_json::json!(1),
+            tool: "rm".into(),
+            options: vec![option("a"), option("b")],
+            selected: 0,
+        });
+        d.key(&up);
+        assert_eq!((d.composer.draft.as_str(), d.t.permission.as_ref().map(|p| p.selected)), ("", Some(1)));
+        d.t.permission = None;
+
+        // A message that stays in the composer is not kept.
+        d.t.turn = Turn::Working;
+        d.t.queue = vec![Prompt::text("waiting"); QUEUE];
+        type_and_send(&mut d, "bounced");
+        assert_eq!(d.composer.draft, "bounced");
+
+        // The next run, or a resumed session, has them all.
+        let mut d = with_file();
+        d.key(&up);
+        assert_eq!(d.composer.draft, "/fork");
+        d.key(&up);
+        assert_eq!(d.composer.draft, "first");
     }
 }

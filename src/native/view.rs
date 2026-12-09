@@ -315,6 +315,8 @@ pub struct Info {
     pub effort: Option<String>,
     /// A newer image of the sandbox on its way (`new image 31%`), or ready.
     pub image: Option<crate::update::Status>,
+    /// Where the sandbox's messages sent are kept, for the composer's ↑ (`prompts`).
+    pub prompts: Option<std::path::PathBuf>,
 }
 
 impl Info {
@@ -2146,6 +2148,7 @@ mod tests {
             model: Some("opus".into()),
             effort: Some("high".into()),
             image: None,
+            prompts: None,
         }
     }
 
