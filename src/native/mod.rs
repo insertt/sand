@@ -96,8 +96,8 @@ pub enum Update {
     Mounts(Vec<String>),
     /// The network approvals sbx has pending for the sandbox.
     Pending(Vec<crate::network::Approval>),
-    /// How a newer image's download goes; `None` once there is nothing to show.
-    Image(Option<String>),
+    /// How a newer image's download goes, or that it is ready; `None` once there is nothing to show.
+    Image(Option<crate::update::Status>),
 }
 
 /// How to start the agent, and what to keep looking at while it runs.

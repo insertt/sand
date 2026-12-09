@@ -268,6 +268,8 @@ pub enum Msg {
     Confirm(usize, super::ConfirmAnswer),
     /// The toggle at the top right: approve host actions without asking, or ask again.
     AutoApprove,
+    /// The status's "new image ready": offer the restart on it again.
+    OfferImage,
 }
 
 /// What the session runs in: what the status line shows besides the agent's own facts.
@@ -292,7 +294,7 @@ pub struct Info {
     pub model: Option<String>,
     pub effort: Option<String>,
     /// A newer image of the sandbox on its way (`new image 31%`), or ready.
-    pub image: Option<String>,
+    pub image: Option<crate::update::Status>,
 }
 
 impl Info {
@@ -1903,8 +1905,22 @@ fn facts(t: &Transcript, info: &Info) -> Node<Msg> {
     }
     facts.push(mcp_menu(&info.mcp));
     if let Some(image) = &info.image {
-        let title = "A newer nightly image of the sandbox, downloading in the background".to_string();
-        facts.push(fact("image", "download", image.clone(), "accent", title));
+        facts.push(if image.ready {
+            // Ready: a button that offers the restart again, after "Later" or a card scrolled away.
+            ui::button(image.text.clone())
+                .key("image")
+                .role("sand.image")
+                .icon("download")
+                .tone("accent")
+                .variant("quiet")
+                .size("sm")
+                .title("A newer nightly image of the sandbox is ready (click to restart on it)")
+                .on_click(Msg::OfferImage)
+                .into()
+        } else {
+            let title = "A newer nightly image of the sandbox, downloading in the background".to_string();
+            fact("image", "download", image.text.clone(), "accent", title)
+        });
     }
     ui::row().key("facts").role("sand.composer.facts").align("center").wrap(true).children(facts).into()
 }
@@ -2459,7 +2475,7 @@ mod tests {
             "Skip this build",
         )];
         let mut info = info();
-        info.image = Some("new image 31%".into());
+        info.image = Some(crate::update::Status { text: "new image 31%".into(), ready: false });
         let v = view(&t, &Composer::default(), &info);
         let card = &region(&v, 1)[0];
         assert_eq!((card.props()["icon"].as_str(), card.props()["tone"].as_str()), (Some("download"), Some("info")));
@@ -2476,6 +2492,18 @@ mod tests {
                 .and_then(|t| t.as_str())
                 .is_some_and(|t| t.contains("newer")))
         );
+    }
+
+    #[test]
+    fn a_ready_image_is_a_button_that_offers_the_restart_again() {
+        let mut info = info();
+        info.image = Some(crate::update::Status { text: "new image ready".into(), ready: true });
+        let v = view(&Transcript::default(), &Composer::default(), &info);
+        let button = find(region(&v, 1), "sand.image").expect("the image button");
+        assert_eq!(button.props()["text"], "new image ready");
+        info.image = Some(crate::update::Status { text: "new image 31%".into(), ready: false });
+        let v = view(&Transcript::default(), &Composer::default(), &info);
+        assert!(find(region(&v, 1), "sand.image").is_none(), "a download under way is no button");
     }
 
     #[test]

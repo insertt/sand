@@ -1201,6 +1201,7 @@ impl Driver {
                 self.t.queue_paused = false;
             }
             Msg::DismissNotes => self.t.notes.clear(),
+            Msg::OfferImage => crate::update::offer_again(),
             Msg::Network(id, option) => {
                 if let Some(answers) = &self.approvals {
                     let _ = answers.send(Answered::Approval(id.clone(), option));
