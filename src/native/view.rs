@@ -14,7 +14,8 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 use tern_sdk::ui::{
-    self, Bound, ChecklistItem, Extent, Node, Phase, Span, Thresholds, ToolButton, ToolPreview, TraceLine, View,
+    self, Bound, ChecklistItem, Extent, IconAction, Node, Phase, Span, Thresholds, ToolButton, ToolPreview, TraceLine,
+    View,
 };
 
 use super::commands::{self, SlashCommand};
@@ -256,6 +257,9 @@ pub enum Msg {
     DismissNotes,
     /// A pasted image taken out of the next message.
     RemoveImage(usize),
+    /// An image shown full size over the session, and that closed.
+    PreviewImage(Box<Image>),
+    ClosePreview,
     /// The welcome card's Continue, and its suggested prompts.
     ContinueLast,
     Suggest(String),
@@ -374,6 +378,9 @@ fn floating(t: &Transcript, composer: &Composer, info: &Info) -> Vec<Node<Msg>> 
         // As long as the second press is awaited.
         return vec![ui::toast(format!("Press {key} again to {what}")).key("exit").ttl(2000u64).into()];
     }
+    if let Some(image) = &t.preview {
+        return vec![preview(image)];
+    }
     if let Some(picker) = &t.picker {
         return vec![session_picker(picker, info)];
     }
@@ -450,6 +457,29 @@ fn marked(label: &str, typed: &str) -> Vec<Span> {
         }
         None => vec![Span::new(label)],
     }
+}
+
+/// An image full size over the session, from the blob Tern already holds.
+fn preview(image: &Image) -> Node<Msg> {
+    let mut head = image.name.clone();
+    let mut picture = ui::image().key("image").alt(image.name.clone());
+    if let Some(blob) = &image.blob {
+        picture = picture.blob(blob.clone());
+    }
+    if let Some((w, h)) = image.dims {
+        head = format!("{head} · {w}×{h}");
+        picture = picture.w(f64::from(w)).h(f64::from(h));
+    }
+    ui::overlay()
+        .key("preview")
+        .role("sand.preview")
+        .anchor(ui::Anchor::Center)
+        .size("lg")
+        .modal(true)
+        .head(head)
+        .end(ui::button("Close").key("close").variant("quiet").size("sm").keys(["esc"]).on_click(Msg::ClosePreview))
+        .child(picture)
+        .into()
 }
 
 /// The sessions `/sessions` and `/resume` offer, newest first as the agent lists them.
@@ -860,13 +890,14 @@ fn user(key: String, text: &str, images: &[Image]) -> Node<Msg> {
     card.into()
 }
 
-/// Images as attachment tiles (their thumbnails once Tern has their blobs);
-/// `removable` ones send `RemoveImage`.
+/// Images as attachment chips (their thumbnails once Tern has their blobs);
+/// `removable` ones send `RemoveImage`. Chips, not tiles: Tern draws no
+/// action icons on a tile, so it would have no Preview to click.
 fn attachments(key: &str, images: &[Image], removable: bool) -> Node<Msg> {
     let tiles = images.iter().enumerate().map(|(i, image)| {
         let mut tile = ui::attachment(image.name.clone())
             .key(i)
-            .variant("tile")
+            .variant("chip")
             .mime(image.mime.clone())
             .size(image.data.len() as u64)
             .removable(removable);
@@ -874,7 +905,11 @@ fn attachments(key: &str, images: &[Image], removable: bool) -> Node<Msg> {
             tile = tile.meta(format!("{w}×{h}"));
         }
         if let Some(blob) = &image.blob {
-            tile = tile.blob(blob.clone());
+            // Tern holds the image: it opens full size in the pane.
+            tile = tile
+                .blob(blob.clone())
+                .actions(vec![IconAction::new("open").icon("eye").title("Preview")])
+                .on_action("open", Msg::PreviewImage(Box::new(image.clone())));
         }
         if removable {
             tile = tile.on_action("remove", Msg::RemoveImage(i));
@@ -2556,6 +2591,15 @@ mod tests {
             (tile["blob"].as_str(), tile["meta"].as_str(), tile["removable"].as_bool()),
             (Some("ab12"), Some("640×480"), Some(true))
         );
+        assert_eq!(tile["actions"][0]["act"], "open", "Tern holds it: it previews in the pane");
+        assert_eq!(tile["variant"], "chip", "Tern draws a tile without its action icons");
+        t.preview = Some(image.clone());
+        let v = view(&t, &composer, &info());
+        let overlay = find(region(&v, 2), "sand.preview").expect("the preview");
+        assert_eq!(overlay.props()["head"], "Image 1 · 640×480");
+        let picture = overlay.child_nodes().iter().find(|n| n.kind() == "image").expect("the image");
+        assert_eq!(picture.props()["blob"], "ab12");
+        t.preview = None;
         t.prompt(
             &super::super::model::Prompt { text: "what is this?".into(), images: vec![image], ..Default::default() },
             Instant::now(),

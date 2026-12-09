@@ -1270,6 +1270,8 @@ impl Driver {
                     self.composer.images.remove(index);
                 }
             }
+            Msg::PreviewImage(image) => self.t.preview = Some(*image),
+            Msg::ClosePreview => self.t.preview = None,
             Msg::Suggest(prompt) => {
                 self.composer.set(&prompt);
                 self.submit();
@@ -1282,6 +1284,13 @@ impl Driver {
         // Any other key takes back a first press of the exit keys.
         if !is_interrupt(key) && !key.is("ctrl+d") {
             self.t.exit_armed = None;
+        }
+        // The preview is modal: it takes the keys but those that quit.
+        if self.t.preview.is_some() && !is_interrupt(key) && !key.is("ctrl+d") {
+            if key.is("escape") || key.is("enter") {
+                self.t.preview = None;
+            }
+            return;
         }
         if self.t.picker.is_some() {
             return self.picker_key(key);
@@ -1824,6 +1833,18 @@ mod tests {
         assert_eq!((d.composer.images.len(), d.composer.draft.as_str()), (1, "look"));
         d.msg(Msg::RemoveImage(0));
         assert!(d.composer.images.is_empty());
+
+        // A preview opens over the session, takes the keys, and Esc closes it.
+        let mut d = working();
+        d.command(Command::Pasted(Ok((b"png!".to_vec(), "image/png"))));
+        d.msg(Msg::PreviewImage(Box::new(d.composer.images[0].clone())));
+        assert!(d.t.preview.is_some());
+        d.composer.insert("look");
+        d.key(&Key::named("enter"));
+        assert_eq!((d.t.preview.is_none(), d.composer.draft.as_str()), (true, "look"), "Enter closes, not sends");
+        d.msg(Msg::PreviewImage(Box::new(d.composer.images[0].clone())));
+        d.key(&Key::named("escape"));
+        assert!(d.t.preview.is_none());
     }
 
     #[test]

@@ -467,6 +467,8 @@ pub struct Transcript {
     /// A directory above the workspace an `@../` mention reaches, and what is in it.
     pub above: Option<(String, Vec<String>)>,
     pub picker: Option<SessionPicker>,
+    /// A pasted or sent image shown full size over the session.
+    pub preview: Option<Image>,
     /// A session being resumed: the working line says so until the agent answers.
     pub resuming: Option<String>,
     /// A first press of an exit key (when, and which), waiting for the second.
@@ -517,6 +519,7 @@ impl Default for Transcript {
             checks: Vec::new(),
             checking: HashMap::new(),
             picker: None,
+            preview: None,
             resuming: None,
             exit_armed: None,
             model: None,
