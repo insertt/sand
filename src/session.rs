@@ -663,6 +663,7 @@ fn create_sandbox(sbx: &Sbx, dirs: &Dirs, config: &Config, req: &Request) -> Res
         internal_mounts: Vec::new(),
         vertex_secret: None,
         created_at: state::now(),
+        host_actions: None,
     };
     state::save(dirs, &state)?;
     log::ok("sandbox created");
@@ -1229,6 +1230,7 @@ pub fn run(args: RunArgs, dirs: &Dirs, config: &Config) -> Result<i32> {
                 internal_mounts: Vec::new(),
                 vertex_secret: None,
                 created_at: state::now(),
+                host_actions: None,
             });
             log::step(format!("Using existing sandbox '{}'", req.name));
             state.vertex_secret = register_vertex_secret(&sbx, profile, &req.name, state.vertex_secret.as_deref())?;
@@ -1552,6 +1554,8 @@ fn attach_native(
             Helpers { refresher: None, bridge, updater }
         })
     };
+    // Host actions as the person left them in this sandbox's last session: the toggle beside the mode shows it.
+    network::remember_auto_approve(dirs, &state.name);
     // Questions for this session's agent, from whichever session answers the sandbox's requests.
     let relay = native::confirm_hook().map(|confirm| {
         relay::Relay::start(&dirs.sandbox_dir(&state.name), &attention::session_id(), panes::own_pane(), confirm)
@@ -1564,7 +1568,7 @@ fn attach_native(
     }
     // This session's Allow all ends with it.
     panes::AutoToggle::end();
-    network::set_auto_approve(false);
+    network::end_auto_approve();
     let summary = helpers.finish(Helpers::finish).unwrap_or_default();
     drop(keep_alive);
     let code = code?;
@@ -1732,6 +1736,11 @@ fn attach(
         let confirm: network::Confirm = Box::new(network::confirm);
         relay::Relay::start(&dirs.sandbox_dir(&state.name), &attention::session_id(), panes::own_pane(), confirm)
     });
+    // Host actions as the person left them in this sandbox's last session, with
+    // the toggle that turns that off again, where sand asks about them in Tern.
+    if relay.is_some() && network::remember_auto_approve(dirs, &state.name) {
+        panes::AutoToggle::show();
+    }
     if !args.acp {
         attention::begin(
             &profile.name,
@@ -1752,7 +1761,7 @@ fn attach(
     }
     // This session's Allow all ends with it.
     panes::AutoToggle::end();
-    network::set_auto_approve(false);
+    network::end_auto_approve();
     attention::end();
     let summary = helpers.finish(Helpers::finish).unwrap_or_default();
     drop(keep_alive);
@@ -2021,6 +2030,7 @@ mod tests {
             internal_mounts: vec![],
             vertex_secret: None,
             created_at: 0,
+            host_actions: None,
         };
         assert_eq!(
             keepable(&req, Some(&state), true),

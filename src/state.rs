@@ -53,6 +53,16 @@ pub struct SandboxState {
     pub vertex_secret: Option<String>,
     #[serde(default)]
     pub created_at: u64,
+    /// The person's "Allow all" for host actions, kept for this sandbox's next
+    /// sessions (`network::remember_auto_approve`). Here, out of the sandbox's reach.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_actions: Option<HostActions>,
+}
+
+/// Host actions approved without asking: commands in a Tern pane (`in_pane`) or in the background.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostActions {
+    pub in_pane: bool,
 }
 
 pub fn now() -> u64 {
@@ -203,6 +213,7 @@ mod tests {
             internal_mounts: vec![],
             vertex_secret: None,
             created_at: 0,
+            host_actions: None,
         }
     }
 

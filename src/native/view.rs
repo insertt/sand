@@ -212,20 +212,21 @@ pub const STYLE: &str = r#"
 .sf-tool > .sf-tool-head > :is(.sf-tool-ic, .sf-tool-line, .sf-tool-time, .sf-tool-st, .sf-chev) { align-self: center; }
 .sf-tool > .sf-tool-head > .sf-tool-ic { display: inline-flex; align-items: center; }
 [data-role='omp.run.status'] { align-items: center; }
-/* The auto-approve toggle: at the pane's top right, amber while it is on. */
+/* The auto-approve toggle: in the composer's bar beside the mode, a round pill
+   ringed as the chips are; amber while it is on. */
 [data-role='sand.auto'] {
-	position: absolute !important;
-	top: 10px;
-	right: 26px;
-	z-index: 5;
 	width: 28px; height: 28px;
-	border-radius: 14px !important;
-	background: var(--card);
-	box-shadow: 0 0 0 1px color-mix(in srgb, var(--t1) 14%, transparent), 0 4px 14px rgba(0, 0, 0, 0.25);
+	padding: 0 !important;
+	justify-content: center;
+	border-radius: 999px !important;
+	background: transparent;
+	box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--t1) 13%, transparent) !important;
 }
+[data-role='sand.auto']:hover { background: color-mix(in srgb, var(--t1) 6%, transparent); }
 [data-role='sand.auto'][aria-pressed='true'], [data-role='sand.auto'].on {
 	color: var(--sf-warn, var(--warn, #d97706)) !important;
-	box-shadow: 0 0 0 1px color-mix(in srgb, var(--sf-warn, var(--warn, #d97706)) 60%, transparent), 0 4px 14px rgba(0, 0, 0, 0.25);
+	background: color-mix(in srgb, var(--sf-warn, var(--warn, #d97706)) 14%, transparent) !important;
+	box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--sf-warn, var(--warn, #d97706)) 35%, transparent) !important;
 }
 .sf-row[data-role='omp.working'] {
 	width: calc(100% - 24px);
@@ -301,7 +302,7 @@ pub enum Msg {
     DismissHost(String),
     /// The person's answer to question `index` (a mount, a host, a command).
     Confirm(usize, super::ConfirmAnswer),
-    /// The toggle at the top right: approve host actions without asking, or ask again.
+    /// The toggle beside the mode: approve host actions without asking, or ask again.
     AutoApprove,
     /// The status's "new image ready": offer the restart on it again.
     OfferImage,
@@ -400,9 +401,6 @@ pub fn completions(t: &Transcript, composer: &Composer) -> Vec<Completion> {
 /// for a while after a long paste, that pasting it again expands it.
 fn layer(t: &Transcript, composer: &Composer, info: &Info) -> Vec<Node<Msg>> {
     let mut nodes = floating(t, composer, info);
-    if let Some(on) = t.auto_approve {
-        nodes.push(auto_approve(on, t.auto_in_pane));
-    }
     if let Some(id) = composer.expand_hint().filter(|_| t.exit_armed.is_none()) {
         nodes.push(ui::toast("Paste again to expand").key(format!("paste-{id}")).ttl(8000u64).into());
     }
@@ -462,8 +460,8 @@ fn floating(t: &Transcript, composer: &Composer, info: &Info) -> Vec<Node<Msg>> 
     ]
 }
 
-/// The toggle at the pane's top right: whether host actions (commands run on
-/// the host, Tern panes read) are approved without asking.
+/// The toggle in the composer's bar, beside the mode: whether host actions
+/// (commands run on the host, Tern panes read) are approved without asking.
 fn auto_approve(on: bool, in_pane: bool) -> Node<Msg> {
     let (icon, title) = if on && in_pane {
         ("bolt", "Host actions are approved without asking, commands in a pane (click to ask first again)")
@@ -1634,7 +1632,7 @@ fn confirm_card(index: usize, ask: &super::Confirm) -> Node<Msg> {
             ui::button(all.clone())
                 .key("all")
                 .size("sm")
-                .title("Allow this, and approve the next host actions without asking (toggle it at the top right)")
+                .title("Allow this, and approve the next host actions without asking (toggle it beside the mode, under the input)")
                 .on_click(Msg::Confirm(index, super::ConfirmAnswer::AllowAll)),
         );
     }
@@ -1643,7 +1641,7 @@ fn confirm_card(index: usize, ask: &super::Confirm) -> Node<Msg> {
             ui::button(all_pane.clone())
                 .key("all-pane")
                 .size("sm")
-                .title("Run this in a pane, and open the next commands in panes without asking (toggle it at the top right)")
+                .title("Run this in a pane, and open the next commands in panes without asking (toggle it beside the mode, under the input)")
                 .on_click(Msg::Confirm(index, super::ConfirmAnswer::AllowAllInPane)),
         );
     }
@@ -2197,6 +2195,8 @@ fn bar(t: &Transcript, info: &Info) -> Node<Msg> {
     if let Some(mode) = t.mode_name() {
         row = row.child(chip(t, "mode", "sand.composer.mode", "shield", mode, "Mode", Setting::Mode));
     }
+    // Host actions approved without asking: a permission setting too, so beside the mode.
+    row = row.child(auto_approve(t.auto_approve, t.auto_in_pane));
 
     // The chips take what they need; cost and send sit at the right.
     row = row.child(ui::row().key("fill").grow(1.0));
@@ -2566,6 +2566,20 @@ mod tests {
         assert_eq!(mode["value"], "bypassPermissions");
         assert_eq!((mode["variant"].as_str(), mode["tone"].as_str()), (Some("quiet"), Some("warning")));
         assert_eq!(mode["options"][1]["label"], "Bypass Permissions");
+        // The auto-approve toggle is always there, off at first.
+        let toggle = find(region(&v, 1), "sand.auto").expect("the toggle, before any Allow all").props().clone();
+        assert_eq!((toggle["icon"].as_str(), toggle["on"].as_bool()), (Some("shield"), Some(false)));
+
+        // On, it sits right after the mode, not over the pane.
+        t.auto_approve = true;
+        let v = view(&t, &Composer::default(), &info());
+        assert!(find(region(&v, 2), "sand.auto").is_none(), "nothing at the top right");
+        let bar = find(region(&v, 1), "sand.composer.bar").unwrap();
+        let roles: Vec<_> = bar.child_nodes().iter().map(|n| n.props().get("role").and_then(|r| r.as_str()).unwrap_or("")).collect();
+        let at = roles.iter().position(|r| *r == "sand.composer.mode").unwrap();
+        assert_eq!(roles[at + 1], "sand.auto");
+        let toggle = bar.child_nodes()[at + 1].props();
+        assert_eq!((toggle["icon"].as_str(), toggle["on"].as_bool()), (Some("bolt"), Some(true)));
     }
 
     #[test]

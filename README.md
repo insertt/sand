@@ -855,10 +855,12 @@ asking. A declined command is not asked about again for a moment.
 The card asking to run a command or read a Tern pane has an **Allow all**
 button next to Allow (or Run): it allows this action and approves the ones
 after it without asking, so that `host_run` commands run in the background and
-panes are read with no question. A bolt icon then appears at the top right of
-sand's pane (in the terminal UI and on the native surface alike) and stays for
-the rest of the session: click it to ask first again, and again to go back to
-approving. Only you can choose either; the agent cannot reach them. Mounts and
+panes are read with no question. In the terminal UI a bolt icon then appears
+at the top right of sand's pane and stays for the rest of the session: click it
+to ask first again, and again to go back to approving. On the native surface
+the toggle is always under the input, beside the permission mode picker: a
+shield while host actions ask first, a bolt while they are approved, so you can
+also turn approving on there before any Allow all. Only you can choose either; the agent cannot reach them. Mounts and
 network access still ask. It starts off in every session and turns off when
 the session ends, and a pane read while it was on is asked about again once it
 is off. Outside Tern, the system dialog has no Allow all.

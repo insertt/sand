@@ -441,9 +441,8 @@ pub struct Transcript {
     /// answer, waiting for the person.
     pub blocked: Vec<Blocked>,
     /// Whether host actions (commands on the host, Tern panes read) are
-    /// approved without asking: `None` while this session answers none (it
-    /// runs no bridge, another session sharing the sandbox does).
-    pub auto_approve: Option<bool>,
+    /// approved without asking: off until Allow all or the toggle turns it on.
+    pub auto_approve: bool,
     /// While approving without asking, whether commands open in a Tern pane.
     pub auto_in_pane: bool,
     /// (tool call, host) pairs already offered, so that a tool's output
@@ -516,7 +515,7 @@ impl Default for Transcript {
             files: Vec::new(),
             above: None,
             blocked: Vec::new(),
-            auto_approve: None,
+            auto_approve: false,
             auto_in_pane: false,
             blocked_seen: HashSet::new(),
             checks: Vec::new(),

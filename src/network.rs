@@ -274,7 +274,8 @@ impl Outcome {
 /// Host actions (commands run on the host, Tern panes read) approved without
 /// asking: turned on by a card's "Allow all", then off and on by the toggle at
 /// the top right of sand's pane. Only the person flips it, in a UI the agent
-/// cannot reach, and it starts off in every session.
+/// cannot reach; it is kept in the sandbox's record on the host, and a session
+/// of that sandbox starts with what its last one left.
 static AUTO_APPROVE: AtomicBool = AtomicBool::new(false);
 
 /// Whether host actions are approved without asking.
@@ -282,9 +283,57 @@ pub fn auto_approve() -> bool {
     AUTO_APPROVE.load(Ordering::Relaxed)
 }
 
-/// Turns approving host actions without asking on or off.
+/// Turns approving host actions without asking on or off, for this sandbox's next sessions too.
 pub fn set_auto_approve(on: bool) {
     AUTO_APPROVE.store(on, Ordering::Relaxed);
+    save_auto_approve();
+}
+
+/// The sandbox whose record keeps the person's choice, while its session runs.
+static REMEMBER: Mutex<Option<(Dirs, String)>> = Mutex::new(None);
+
+/// Keeps what the person chooses for host actions in `name`'s record from now
+/// on, and takes up what they chose in its last session. Answers whether host
+/// actions are approved without asking now.
+pub fn remember_auto_approve(dirs: &Dirs, name: &str) -> bool {
+    let saved = kept_auto_approve(dirs, name);
+    *REMEMBER.lock().unwrap_or_else(PoisonError::into_inner) = Some((dirs.clone(), name.to_string()));
+    if let Some(saved) = saved {
+        AUTO_IN_PANE.store(saved.in_pane, Ordering::Relaxed);
+        AUTO_APPROVE.store(true, Ordering::Relaxed);
+    }
+    saved.is_some()
+}
+
+/// The session ends: host actions ask first in this process again, and what
+/// the person chose stays in the record for the next session.
+pub fn end_auto_approve() {
+    REMEMBER.lock().unwrap_or_else(PoisonError::into_inner).take();
+    AUTO_APPROVE.store(false, Ordering::Relaxed);
+}
+
+/// Host actions ask first again in this session, with no way to turn
+/// approving back on here (no toggle could be drawn): the record keeps the
+/// person's choice for a session that can show one.
+pub fn pause_auto_approve() {
+    AUTO_APPROVE.store(false, Ordering::Relaxed);
+}
+
+fn save_auto_approve() {
+    let Some((dirs, name)) = REMEMBER.lock().unwrap_or_else(PoisonError::into_inner).clone() else { return };
+    let saved = auto_approve().then(|| crate::state::HostActions { in_pane: auto_in_pane() });
+    if let Err(err) = keep_auto_approve(&dirs, &name, saved) {
+        crate::log::warn(format!("could not keep the choice for host actions: {err:#}"));
+    }
+}
+
+/// What `name`'s record keeps for host actions: approved without asking, and how.
+fn kept_auto_approve(dirs: &Dirs, name: &str) -> Option<crate::state::HostActions> {
+    crate::state::load(dirs, name).ok().flatten().and_then(|s| s.host_actions)
+}
+
+fn keep_auto_approve(dirs: &Dirs, name: &str, saved: Option<crate::state::HostActions>) -> anyhow::Result<()> {
+    crate::state::update(dirs, name, |state| state.host_actions = saved).map(drop)
 }
 
 /// While host actions are approved without asking, whether commands open in a
@@ -781,7 +830,7 @@ impl Bridge {
             inline.close();
         }
         panes::AutoToggle::end();
-        set_auto_approve(false);
+        end_auto_approve();
         // Here, not in the worker: it is not joined, and sand may exit before it next looks.
         self.jobs.stop_all();
         std::mem::take(&mut *self.summary.lock().unwrap_or_else(PoisonError::into_inner))
@@ -3648,6 +3697,39 @@ mod tests {
     }
 
     #[test]
+    fn allow_all_for_host_actions_is_kept_in_the_sandboxs_record() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (worker, _) = worker(tmp.path(), Answer::Allow);
+        let dirs = &worker.dirs;
+        assert_eq!(kept_auto_approve(dirs, "claude-proj"), None, "no record yet");
+        let state = crate::state::SandboxState {
+            name: "claude-proj".into(),
+            harness: "claude".into(),
+            agent: "claude".into(),
+            kind: crate::state::Kind::Project,
+            mounts: MountSet::default(),
+            mcp: vec![],
+            template: None,
+            image_digest: None,
+            declined_digest: None,
+            internal_mounts: vec![],
+            vertex_secret: None,
+            created_at: 0,
+            host_actions: None,
+        };
+        crate::state::save(dirs, &state).unwrap();
+        assert_eq!(kept_auto_approve(dirs, "claude-proj"), None, "asks first at first");
+        let in_pane = Some(crate::state::HostActions { in_pane: true });
+        keep_auto_approve(dirs, "claude-proj", in_pane).unwrap();
+        assert_eq!(kept_auto_approve(dirs, "claude-proj"), in_pane);
+        let record = fs::read_to_string(dirs.state_file("claude-proj")).unwrap();
+        assert!(record.contains("\"host_actions\""), "{record}");
+        keep_auto_approve(dirs, "claude-proj", None).unwrap();
+        assert_eq!(kept_auto_approve(dirs, "claude-proj"), None, "the toggle turned it off");
+        assert!(!fs::read_to_string(dirs.state_file("claude-proj")).unwrap().contains("host_actions"));
+    }
+
+    #[test]
     fn mounts_below_a_writable_mount_are_refused_unless_the_person_asked() {
         let tmp = tempfile::tempdir().unwrap();
         let (mut worker, asked) = worker(tmp.path(), Answer::Allow);
@@ -3667,6 +3749,7 @@ mod tests {
             internal_mounts: vec![],
             vertex_secret: None,
             created_at: 0,
+            host_actions: None,
         };
         crate::state::save(&worker.dirs, &state).unwrap();
 

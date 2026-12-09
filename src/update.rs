@@ -405,6 +405,7 @@ mod tests {
             internal_mounts: Vec::new(),
             vertex_secret: None,
             created_at: 0,
+            host_actions: None,
         }
     }
 
