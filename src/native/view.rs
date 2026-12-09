@@ -1401,10 +1401,20 @@ fn confirm_card(index: usize, ask: &super::Confirm) -> Node<Msg> {
     } else {
         ("globe", "warning")
     };
-    let body: Vec<&str> = paragraphs.collect();
     let mut card = ui::card().key(format!("confirm{index}")).role("agent.request").tone(tone).icon(icon).head(head);
-    if !body.is_empty() {
-        card = card.child(ui::md(body.join("\n\n")).key("body"));
+    // Plain text, not Markdown: a command's `$`, `*` and `|` would turn into
+    // math, emphasis and tables. The command itself shows as code.
+    for (i, paragraph) in paragraphs.enumerate() {
+        let key = format!("p{i}");
+        card = card.child(if let Some(command) = paragraph.strip_prefix("$ ") {
+            ui::code(command.to_string()).key(key).lang("bash").into()
+        } else if let Some(said) = paragraph.strip_prefix("The agent says: ") {
+            let node: Node<Msg> =
+                ui::text(spans(&[("The agent says ", "muted"), (said, "em")])).key(key).prop("wrap", "word").into();
+            node
+        } else {
+            ui::text(paragraph.to_string()).key(key).prop("wrap", "word").into()
+        });
     }
     let mut answers = ui::row().key("answers").gap("sm").child(
         ui::button(ask.yes.clone())
@@ -2456,13 +2466,33 @@ mod tests {
         let (mount, network) = (&dock[0], &dock[1]);
         assert_eq!(mount.props()["head"], "Sandbox 'claude-app' asks to mount a directory of this computer:");
         assert_eq!(mount.props()["icon"], "folder-plus");
-        assert_eq!(mount.child_nodes()[0].props()["text"], "/src/lib\n\nMount it?");
+        assert_eq!(mount.child_nodes()[0].props()["text"], "/src/lib");
+        assert_eq!(mount.child_nodes()[1].props()["text"], "Mount it?");
         assert_eq!(network.props()["head"], "Network access to api.github.com");
         let answers = &network.child_nodes()[1].child_nodes();
         assert_eq!(
             (answers[0].props()["variant"].as_str(), answers[1].props()["variant"].as_str()),
             (Some("quiet"), Some("primary"))
         );
+    }
+
+    #[test]
+    fn a_command_question_shows_the_command_as_code_and_the_rest_as_plain_text() {
+        let mut t = Transcript::default();
+        t.turn = Turn::Working;
+        t.confirms = vec![
+            "Sandbox 'x' asks to run a command on this computer:\n\n$ for f in $(ls *.jsonl); do echo $f; done\n\n\
+             in /tmp, in the background.\n\nThe agent says: \u{201c}a *b* $c$\u{201d}\n\nRun it?"
+                .into(),
+        ];
+        let v = view(&t, &Composer::default(), &info());
+        let card = &region(&v, 1)[0];
+        let body = card.child_nodes();
+        assert_eq!(body[0].props()["text"], "for f in $(ls *.jsonl); do echo $f; done");
+        assert_eq!(body[0].props()["lang"], "bash");
+        assert_eq!(body[1].props()["text"], "in /tmp, in the background.");
+        assert_eq!(body[2].props()["spans"][1]["t"], "\u{201c}a *b* $c$\u{201d}");
+        assert_eq!(body[3].props()["text"], "Run it?");
     }
 
     #[test]
