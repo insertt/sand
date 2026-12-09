@@ -2021,9 +2021,22 @@ fn mcp_menu(mcp: &[McpStatus]) -> Node<Msg> {
 /// The composer's bar: the model, effort and mode pickers, the cost and send.
 fn bar(t: &Transcript, info: &Info) -> Node<Msg> {
     let mut row = ui::row().key("bar").role("sand.composer.bar").align("center");
-    row = row.child(chip(t, "model", "sand.composer.model", "sparkle", info.model(t), "Model", Setting::Model));
-    if let Some(effort) = info.effort(t) {
-        row = row.child(chip(t, "effort", "sand.composer.effort", "brain", effort, "Effort", Setting::Effort));
+    // Until the agent names its model, a spinner holds the chips' place: the
+    // host's settings are only a guess, and the agent may pick otherwise.
+    if matches!(t.turn, Turn::Setup | Turn::Starting) && t.model_name().is_none() {
+        row = row.child(
+            ui::row()
+                .key("loading")
+                .role("sand.composer.loading")
+                .align("center")
+                .title("Waiting for the agent's model and effort")
+                .child(ui::spinner().tone("muted").key("spin")),
+        );
+    } else {
+        row = row.child(chip(t, "model", "sand.composer.model", "sparkle", info.model(t), "Model", Setting::Model));
+        if let Some(effort) = info.effort(t) {
+            row = row.child(chip(t, "effort", "sand.composer.effort", "brain", effort, "Effort", Setting::Effort));
+        }
     }
     if let Some(mode) = t.mode_name() {
         row = row.child(chip(t, "mode", "sand.composer.mode", "shield", mode, "Mode", Setting::Mode));
@@ -2261,8 +2274,16 @@ mod tests {
     #[test]
     fn the_composer_always_shows_its_box_and_the_model_with_its_effort() {
         let mut t = Transcript::default();
-        // Before the agent says, the host's settings name them; nothing can be changed yet.
+        // While setting up, a spinner stands for both until the agent says.
         let v = view(&t, &Composer::default(), &info());
+        let loading = find(region(&v, 1), "sand.composer.loading").expect("a spinner");
+        assert_eq!(loading.child_nodes()[0].kind(), "spinner");
+        assert!(find(region(&v, 1), "sand.composer.model").is_none());
+        assert!(find(region(&v, 1), "sand.composer.effort").is_none());
+        // An agent that never says leaves the host's settings to name them; nothing can be changed.
+        t.turn = Turn::Idle;
+        let v = view(&t, &Composer::default(), &info());
+        assert!(find(region(&v, 1), "sand.composer.loading").is_none());
         let composer = find(region(&v, 1), "sand.composer").unwrap();
         assert_eq!(composer.child_nodes()[0].props()["min"], json!({"h": "2lines"}));
         let text = |role: &str, v: &View<Msg>| {
