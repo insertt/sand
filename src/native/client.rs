@@ -139,6 +139,51 @@ pub const INSTRUCTIONS: &str = "Whenever a shell or command tool takes a `descri
 a clear 5-10 word summary of what the command does, in plain words (e.g. \"List files in the current \
 directory\", \"Run the unit tests\"). The interface shows it as the command's title.";
 
+/// The built-in tools Claude Code gets: its default set, plus Grep and Glob.
+/// Its native build leaves those two out (searching through Bash's `grep` and
+/// `find` instead), and `--tools` takes `default` or names, never both, so the
+/// default set is spelled out here. A name Claude Code does not know is
+/// skipped, but one it adds later is missing until it is listed here.
+/// claude-agent-acp reads this from `_meta.claudeCode.options.tools`; other
+/// agents ignore that namespace.
+pub const CLAUDE_TOOLS: &[&str] = &[
+    "Agent",
+    "AskUserQuestion",
+    "Bash",
+    "CronCreate",
+    "CronDelete",
+    "CronList",
+    "DesignSync",
+    "Edit",
+    "EnterPlanMode",
+    "EnterWorktree",
+    "ExitPlanMode",
+    "ExitWorktree",
+    "Glob",
+    "Grep",
+    "ListAgents",
+    "ListMcpResourcesTool",
+    "LSP",
+    "McpTaskCheck",
+    "Monitor",
+    "NotebookEdit",
+    "PushNotification",
+    "Read",
+    "ReadMcpResourceDirTool",
+    "ReadMcpResourceTool",
+    "RemoteTrigger",
+    "ReportFindings",
+    "ScheduleWakeup",
+    "SendMessage",
+    "SendToProject",
+    "SendToProjectContext",
+    "Skill",
+    "TaskStop",
+    "ToolSearch",
+    "WebSearch",
+    "Write",
+];
+
 impl Client {
     pub fn new(to: Box<dyn Write + Send>, paths: Option<PathMap>) -> Self {
         Self { to, paths, next_id: 1, calls: HashMap::new(), servers: json!([]), system_prompt: false }
@@ -193,7 +238,8 @@ impl Client {
 
     /// The params of a session to open in `cwd`, with `fields` and sand's instructions.
     fn session(&self, cwd: &str, fields: Value) -> Value {
-        let mut params = json!({"cwd": cwd, "mcpServers": self.servers});
+        let mut params = json!({"cwd": cwd, "mcpServers": self.servers,
+            "_meta": {"claudeCode": {"options": {"tools": CLAUDE_TOOLS}}}});
         if self.system_prompt {
             params["systemPrompt"] = json!({"mode": "append", "content": [{"type": "text", "text": INSTRUCTIONS}]});
         }
@@ -354,6 +400,10 @@ mod tests {
         let text = String::from_utf8(out.0.lock().unwrap().clone()).unwrap();
         let lines: Vec<Value> = text.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
         assert!(lines[0]["params"].get("systemPrompt").is_none());
+        for line in &lines {
+            let tools = &line["params"]["_meta"]["claudeCode"]["options"]["tools"];
+            assert!(["Grep", "Glob", "Bash", "Read"].iter().all(|t| tools.as_array().unwrap().contains(&json!(t))));
+        }
         let prompt = json!({"mode": "append", "content": [{"type": "text", "text": INSTRUCTIONS}]});
         assert_eq!(lines[1]["params"]["systemPrompt"], prompt);
         assert_eq!((&lines[2]["params"]["systemPrompt"], &lines[2]["params"]["sessionId"]), (&prompt, &json!("S")));

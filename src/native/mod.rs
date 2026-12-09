@@ -772,7 +772,8 @@ mod tests {
         // The first list is the welcome card's quiet lookup, the second the picker's.
         assert_eq!(methods, ["initialize", "session/new", "session/list", "session/list", "session/load"]);
         assert_eq!(seen[3]["params"], json!({"cwd": "/w"}));
-        assert_eq!(seen[4]["params"], json!({"sessionId": "S2", "cwd": "/w", "mcpServers": []}));
+        let tools = json!({"claudeCode": {"options": {"tools": client::CLAUDE_TOOLS}}});
+        assert_eq!(seen[4]["params"], json!({"sessionId": "S2", "cwd": "/w", "mcpServers": [], "_meta": tools}));
         assert!(!seen.iter().any(|m| m["method"] == "session/prompt"), "sand's commands never reach the agent");
 
         let output = output.borrow();
