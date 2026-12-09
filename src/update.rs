@@ -39,6 +39,34 @@ const RETRY_AFTER: Duration = Duration::from_secs(15 * 60);
 /// The build the person chose to restart on, once they have.
 static RESTART: Mutex<Option<String>> = Mutex::new(None);
 
+/// Set when the person asks to be offered the restart again (the status's
+/// "new image ready" clicked after "Later").
+static AGAIN: AtomicBool = AtomicBool::new(false);
+
+/// What the status shows of the newer image: how its download goes, or that it is ready.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Status {
+    pub text: String,
+    /// Downloaded and loaded: clicking it offers the restart again ([`offer_again`]).
+    pub ready: bool,
+}
+
+impl Status {
+    fn busy(text: impl Into<String>) -> Option<Self> {
+        Some(Self { text: text.into(), ready: false })
+    }
+
+    fn ready(text: impl Into<String>) -> Option<Self> {
+        Some(Self { text: text.into(), ready: true })
+    }
+}
+
+/// Asks the updater to offer the restart on the image it has ready again,
+/// even after "Later"; nothing happens when no image is ready.
+pub fn offer_again() {
+    AGAIN.store(true, Ordering::SeqCst);
+}
+
 /// Asks a question with buttons that say yes and no: `Some(true)` for yes.
 pub type Ask = Box<dyn Fn(&str, &str, &str) -> Option<bool> + Send>;
 
@@ -47,8 +75,8 @@ pub struct Ui {
     /// Asks `question` with buttons that say `yes` and `no`; `None` when
     /// nobody can be asked (the session ended, or there is no way to ask).
     pub ask: Ask,
-    /// Shows how the download goes (`None`: nothing to show).
-    pub status: Box<dyn Fn(Option<String>) + Send>,
+    /// Shows how the download goes, or that the image is ready (`None`: nothing to show).
+    pub status: Box<dyn Fn(Option<Status>) + Send>,
     /// Ends the session, for sand to restart on the new image.
     pub end: Box<dyn Fn() + Send>,
 }
@@ -112,35 +140,70 @@ pub fn start(watch: Watch, ui: Ui) -> Option<Updater> {
 
 fn run(watch: &Watch, ui: &Ui, stop: &AtomicBool) {
     let mut offered = None;
+    // The build downloaded and loaded, which the person may ask to be offered again.
+    let mut ready = None;
     // `$SAND_UPDATE_DELAY`: seconds before the first look.
-    let mut wait =
-        env::var("SAND_UPDATE_DELAY").ok().and_then(|s| s.parse().ok()).map_or(FIRST_LOOK, Duration::from_secs);
+    let first = env::var("SAND_UPDATE_DELAY").ok().and_then(|s| s.parse().ok()).map_or(FIRST_LOOK, Duration::from_secs);
+    let mut until = Instant::now() + first;
     loop {
-        if !sleep(wait, stop) {
-            return;
-        }
-        wait = match look(watch, ui, stop, &mut offered) {
-            Ok(Looked::Restart) => return,
-            Ok(Looked::Done) => LOOK_EVERY,
-            Err(err) => {
-                note(watch, &format!("failed: {err:#}"));
-                (ui.status)(None);
-                RETRY_AFTER
-            }
+        let looked = match sleep(until, stop) {
+            Woke::Stopped => return,
+            Woke::Again => match ready.clone() {
+                // Asked again: the time left to the next look stays as it was.
+                Some(latest) => {
+                    offered = None;
+                    offer(watch, ui, latest, &mut offered)
+                }
+                None => continue,
+            },
+            Woke::Due => match look(watch, ui, stop, &mut offered, &mut ready) {
+                Err(err) => {
+                    note(watch, &format!("failed: {err:#}"));
+                    // An image still ready stays offered.
+                    (ui.status)(ready.as_ref().and(Status::ready("new image ready")));
+                    until = Instant::now() + RETRY_AFTER;
+                    continue;
+                }
+                looked => {
+                    until = Instant::now() + LOOK_EVERY;
+                    looked
+                }
+            },
         };
+        match looked {
+            Ok(Looked::Restart) => return,
+            Ok(Looked::Done) => {}
+            Err(err) => note(watch, &format!("failed: {err:#}")),
+        }
     }
 }
 
-/// Sleeps for `wait` unless the session ends first; false when it did.
-fn sleep(wait: Duration, stop: &AtomicBool) -> bool {
-    let until = Instant::now() + wait;
-    while Instant::now() < until {
+/// Why [`sleep`] returned.
+#[derive(Debug, PartialEq, Eq)]
+enum Woke {
+    /// The session ended.
+    Stopped,
+    /// The person asked to be offered the restart again.
+    Again,
+    /// Time for the next look.
+    Due,
+}
+
+/// Sleeps until `until`, unless the session ends or the person asks to be
+/// offered the restart again first.
+fn sleep(until: Instant, stop: &AtomicBool) -> Woke {
+    loop {
         if stop.load(Ordering::Relaxed) {
-            return false;
+            return Woke::Stopped;
+        }
+        if AGAIN.swap(false, Ordering::SeqCst) {
+            return Woke::Again;
+        }
+        if Instant::now() >= until {
+            return Woke::Due;
         }
         thread::sleep(Duration::from_millis(250));
     }
-    !stop.load(Ordering::Relaxed)
 }
 
 enum Looked {
@@ -177,7 +240,13 @@ fn behind(sandbox: &state::SandboxState, image: &str, latest: &str) -> Behind {
     Behind::Yes { running }
 }
 
-fn look(watch: &Watch, ui: &Ui, stop: &AtomicBool, offered: &mut Option<String>) -> Result<Looked> {
+fn look(
+    watch: &Watch,
+    ui: &Ui,
+    stop: &AtomicBool,
+    offered: &mut Option<String>,
+    ready: &mut Option<String>,
+) -> Result<Looked> {
     let Watch { dirs, sbx, sandbox, image, product, mode } = watch;
     let current = state::load(dirs, sandbox)?.ok_or_else(|| anyhow!("sand has no record of '{sandbox}'"))?;
     let mut latest = registry::digest(image)?;
@@ -210,17 +279,23 @@ fn look(watch: &Watch, ui: &Ui, stop: &AtomicBool, offered: &mut Option<String>)
             let percent = done.checked_mul(100).and_then(|d| d.checked_div(total)).unwrap_or(0);
             if shown != Some(percent) {
                 shown = Some(percent);
-                (ui.status)(Some(format!("new image {percent}%")));
+                (ui.status)(Status::busy(format!("new image {percent}%")));
             }
         })?;
         note(watch, "downloaded; loading it with `sbx template load`");
-        (ui.status)(Some("new image: loading".to_string()));
+        (ui.status)(Status::busy("new image: loading"));
         image::load(sbx, dirs, &archive)?;
         note(watch, "loaded");
         latest = archive.digest.clone();
     }
-    (ui.status)(Some("new image ready".to_string()));
+    *ready = Some(latest.clone());
+    (ui.status)(Status::ready("new image ready"));
+    offer(watch, ui, latest, offered)
+}
 
+/// Offers the restart on the build `latest`, downloaded and loaded.
+fn offer(watch: &Watch, ui: &Ui, latest: String, offered: &mut Option<String>) -> Result<Looked> {
+    let Watch { dirs, sandbox, image, product, .. } = watch;
     // "Later" holds for the rest of the session; the next one asks again.
     if offered.as_deref() == Some(latest.as_str()) {
         return Ok(Looked::Done);
@@ -228,7 +303,7 @@ fn look(watch: &Watch, ui: &Ui, stop: &AtomicBool, offered: &mut Option<String>)
     // The restart recreates the sandbox, which waits for the other sessions;
     // asked again once this one is alone.
     if crate::lock::sessions(dirs, sandbox).len() > 1 {
-        (ui.status)(Some("new image ready: restart once the other sessions end".to_string()));
+        (ui.status)(Status::ready("new image ready: restart once the other sessions end"));
         return Ok(Looked::Done);
     }
     let question = format!(
@@ -239,6 +314,8 @@ fn look(watch: &Watch, ui: &Ui, stop: &AtomicBool, offered: &mut Option<String>)
         registry::short(&latest)
     );
     let said = (ui.ask)(&question, "Restart now", "Later");
+    // A click while the card was up asked for what it showed.
+    AGAIN.store(false, Ordering::SeqCst);
     note(
         watch,
         &format!(
@@ -328,6 +405,7 @@ mod tests {
             internal_mounts: Vec::new(),
             vertex_secret: None,
             created_at: 0,
+            host_actions: None,
         }
     }
 
@@ -352,5 +430,15 @@ mod tests {
     fn the_restart_does_not_recreate_twice() {
         let args = ["--recreate", "--name", "x", "--force-recreate", "-v"].map(OsString::from);
         assert_eq!(restart_args(args.into_iter()), ["--name", "x", "-v"].map(OsString::from));
+    }
+
+    #[test]
+    fn asking_again_wakes_the_updater_before_its_next_look() {
+        let (stop, later) = (AtomicBool::new(false), Instant::now() + Duration::from_secs(3600));
+        offer_again();
+        assert_eq!(sleep(later, &stop), Woke::Again);
+        assert_eq!(sleep(Instant::now(), &stop), Woke::Due, "asked once, woken once");
+        stop.store(true, Ordering::Relaxed);
+        assert_eq!(sleep(later, &stop), Woke::Stopped);
     }
 }

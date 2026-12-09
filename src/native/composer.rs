@@ -2,15 +2,32 @@
 //! text is sand's: keys arrive on the pty, and with native editing on,
 //! selections Tern keeps come back as edit events (in UTF-16 units) and the
 //! undo key as an undo event, both applied here.
+//!
+//! ↑ on the draft's first line and ↓ on its last walk through the messages
+//! sent before (`Sent`), which `prompts` keeps on disk for the sandbox.
 
+use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
+use serde::{Deserialize, Serialize};
 use tern_sdk::Key;
 
 use super::model::Image;
 
 /// Undo steps kept.
 const HISTORY: usize = 200;
+
+/// Messages sent kept for ↑.
+pub const SENT: usize = 500;
+
+/// A message sent, as it was typed: the draft with its pastes' placeholders,
+/// and those pastes by the number in their placeholder.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Sent {
+    pub draft: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pastes: BTreeMap<usize, String>,
+}
 
 /// A paste longer than this many chars, or with more line breaks than
 /// `PASTE_BREAKS`, shows as a placeholder (as in Claude Code).
@@ -76,6 +93,13 @@ pub struct Composer {
     last_paste: Option<usize>,
     /// When that paste was made, for the hint that says so.
     hint: Option<(usize, Instant)>,
+    /// Messages sent before, newest last, which ↑ and ↓ bring back.
+    sent: Vec<Sent>,
+    /// The one of them showing, while ↑ and ↓ walk through them.
+    recall: Option<usize>,
+    /// The draft (and caret) that was there before the first ↑, which ↓ past
+    /// the newest brings back.
+    stash: Option<(String, usize)>,
 }
 
 impl Composer {
@@ -128,10 +152,147 @@ impl Composer {
         self.typing = typing;
     }
 
-    /// A new draft brings the completions back, from the top.
+    /// A new draft brings the completions back, from the top, and ends a walk
+    /// through the messages sent.
     fn edited(&mut self) {
         self.pick = 0;
         self.dismissed = false;
+        self.recall = None;
+        self.stash = None;
+    }
+
+    /// The messages sent before, oldest first, as `prompts` kept them.
+    pub fn load_sent(&mut self, sent: Vec<Sent>) {
+        self.sent = sent;
+        let over = self.sent.len().saturating_sub(SENT);
+        self.sent.drain(..over);
+    }
+
+    /// `draft` as a message sent: with the pastes its placeholders stand for.
+    pub fn sent_of(&self, draft: &str) -> Sent {
+        let pastes = placeholders(draft)
+            .into_iter()
+            .filter_map(|(_, id)| Some((id, self.pastes.get(id.checked_sub(1)?)?.clone())))
+            .collect();
+        Sent { draft: draft.to_string(), pastes }
+    }
+
+    /// Keeps a message sent for ↑; false for an empty one or the same as the
+    /// last, which are not kept.
+    pub fn record(&mut self, sent: Sent) -> bool {
+        self.recall = None;
+        self.stash = None;
+        if sent.draft.trim().is_empty() || self.sent.last() == Some(&sent) {
+            return false;
+        }
+        self.sent.push(sent);
+        if self.sent.len() > SENT {
+            self.sent.remove(0);
+        }
+        true
+    }
+
+    /// Shows message `index` sent before, the caret at its end. Its pastes
+    /// are taken in under numbers of this composer's, the placeholders
+    /// renumbered to match. The completions stay away: a recalled `/command`
+    /// leaves ↑ walking back.
+    fn show(&mut self, index: usize) {
+        let Sent { draft, pastes } = self.sent[index].clone();
+        let mut text = String::with_capacity(draft.len());
+        let mut from = 0;
+        for (range, id) in placeholders(&draft) {
+            if let Some(pasted) = pastes.get(&id) {
+                text.push_str(&draft[from..range.start]);
+                self.pastes.push(pasted.clone());
+                text.push_str(&placeholder(self.pastes.len(), pasted.matches('\n').count()));
+                from = range.end;
+            }
+        }
+        text.push_str(&draft[from..]);
+        self.remember(false);
+        self.draft = text;
+        self.cursor = self.len();
+        self.recall = Some(index);
+        self.pick = 0;
+        self.dismissed = true;
+        self.last_paste = None;
+        self.hint = None;
+    }
+
+    /// The message sent before the one showing (or the newest); false when
+    /// there is none older.
+    fn older(&mut self) -> bool {
+        let index = match self.recall {
+            None if self.sent.is_empty() => return false,
+            None => {
+                self.stash = Some((self.draft.clone(), self.cursor));
+                self.sent.len() - 1
+            }
+            Some(0) => return false,
+            Some(i) => i - 1,
+        };
+        self.show(index);
+        true
+    }
+
+    /// The message sent after the one showing, or past the newest the draft
+    /// there was before; false when no walk is under way.
+    fn newer(&mut self) -> bool {
+        match self.recall {
+            None => false,
+            Some(i) if i + 1 < self.sent.len() => {
+                self.show(i + 1);
+                true
+            }
+            Some(_) => {
+                let (draft, cursor) = self.stash.take().unwrap_or_default();
+                self.remember(false);
+                self.draft = draft;
+                self.cursor = cursor.min(self.len());
+                self.edited();
+                true
+            }
+        }
+    }
+
+    /// Where the caret's line starts and ends, in chars.
+    fn line(&self) -> (usize, usize) {
+        let chars: Vec<char> = self.draft.chars().collect();
+        let start = chars[..self.cursor].iter().rposition(|&c| c == '\n').map_or(0, |i| i + 1);
+        let end = chars[self.cursor..].iter().position(|&c| c == '\n').map_or(chars.len(), |i| self.cursor + i);
+        (start, end)
+    }
+
+    /// ↑: the line above, at the same column; on the first line the message
+    /// sent before, or else the draft's start.
+    fn up(&mut self) {
+        let (start, _) = self.line();
+        if start == 0 {
+            if !self.older() {
+                self.cursor = 0;
+            }
+            return;
+        }
+        let column = self.cursor - start;
+        let above = self.draft.chars().take(start - 1).collect::<String>().rfind('\n');
+        let above = above.map_or(0, |at| self.draft[..=at].chars().count());
+        self.cursor = above + column.min(start - 1 - above);
+    }
+
+    /// ↓: the line below, at the same column; on the last line the message
+    /// sent after the one showing, or else the draft's end.
+    fn down(&mut self) {
+        let (start, end) = self.line();
+        if end == self.len() {
+            if !self.newer() {
+                self.cursor = end;
+            }
+            return;
+        }
+        let column = self.cursor - start;
+        let below = end + 1;
+        let below_end = self.draft.chars().skip(below).position(|c| c == '\n').map_or(self.len(), |i| below + i);
+        self.cursor = below + column.min(below_end - below);
     }
 
     fn insert_typed(&mut self, text: &str, typing: bool) {
@@ -308,6 +469,8 @@ impl Composer {
             }
             "left" => self.cursor = self.cursor.saturating_sub(1),
             "right" => self.cursor = (self.cursor + 1).min(self.len()),
+            "up" if !(key.shift || key.alt || key.ctrl || key.meta) => self.up(),
+            "down" if !(key.shift || key.alt || key.ctrl || key.meta) => self.down(),
             "home" => self.cursor = 0,
             "end" => self.cursor = self.len(),
             "u" if key.ctrl => {
@@ -484,5 +647,96 @@ mod tests {
         assert_eq!(c.take(), "draft");
         c.key(&Key { ctrl: true, ..key("z") });
         assert_eq!((c.draft.as_str(), c.cursor_utf16()), ("draft", 5), "a sent draft comes back");
+    }
+
+    fn sent(draft: &str) -> Sent {
+        Sent { draft: draft.into(), ..Sent::default() }
+    }
+
+    #[test]
+    fn up_and_down_walk_through_the_messages_sent_and_back_to_the_draft() {
+        let mut c = Composer::default();
+        assert!(c.record(sent("one")));
+        assert!(c.record(sent("two")));
+        assert!(!c.record(sent("two")), "the same again is kept once");
+        assert!(!c.record(sent("  ")), "nor an empty one");
+        c.insert("half");
+        c.key(&key("left"));
+        c.key(&key("up"));
+        assert_eq!((c.draft.as_str(), c.cursor_utf16()), ("two", 3), "the caret at its end");
+        c.key(&key("up"));
+        assert_eq!(c.draft, "one");
+        c.key(&key("up"));
+        assert_eq!((c.draft.as_str(), c.cursor_utf16()), ("one", 0), "past the oldest, to the start");
+        c.key(&key("down"));
+        assert_eq!(c.draft, "two");
+        c.key(&key("down"));
+        assert_eq!((c.draft.as_str(), c.cursor_utf16()), ("half", 3), "the draft, caret and all");
+        c.key(&key("down"));
+        assert_eq!((c.draft.as_str(), c.cursor_utf16()), ("half", 4), "then only its end");
+
+        // Editing a recalled message ends the walk; ↑ starts again from the newest.
+        c.key(&key("up"));
+        c.key(&key("up"));
+        c.key(&typed("!"));
+        assert_eq!(c.draft, "one!");
+        c.key(&key("down"));
+        assert_eq!(c.draft, "one!");
+        c.key(&key("up"));
+        assert_eq!(c.draft, "two");
+        c.key(&key("down"));
+        assert_eq!(c.draft, "one!");
+        // Undo takes a recall back.
+        c.key(&key("up"));
+        c.undo();
+        assert_eq!(c.draft, "one!");
+        // With a modifier the arrows do not walk.
+        assert!(!c.key(&Key { shift: true, ..key("up") }));
+    }
+
+    #[test]
+    fn up_and_down_move_between_lines_before_walking() {
+        let mut c = Composer::default();
+        c.record(sent("old"));
+        c.insert("ab\nlonger\nc");
+        c.key(&key("up"));
+        assert_eq!(c.cursor_utf16(), 4, "column 1 of the line above");
+        for _ in 0..5 {
+            c.key(&key("right"));
+        }
+        c.key(&key("up"));
+        assert_eq!(c.cursor_utf16(), 2, "a shorter line takes its end");
+        c.key(&key("up"));
+        assert_eq!(c.draft, "old", "from the first line, the message sent");
+        c.key(&key("down"));
+        assert_eq!(c.draft, "ab\nlonger\nc");
+        c.key(&key("home"));
+        c.key(&key("right"));
+        c.key(&key("right"));
+        c.key(&key("down"));
+        assert_eq!(c.cursor_utf16(), 5, "column 2 of the line below");
+        c.key(&key("down"));
+        assert_eq!(c.cursor_utf16(), 11, "a shorter line takes its end");
+    }
+
+    #[test]
+    fn a_recalled_message_keeps_its_pastes_under_new_numbers() {
+        let mut c = Composer::default();
+        let paste = |text: &str| Key { text: Some(text.into()), ..key("paste") };
+        c.key(&paste("1\n2\n3\n4"));
+        c.insert(" and ");
+        c.key(&paste("5\n6\n7\n8"));
+        let draft = c.take();
+        let kept = c.sent_of(&draft);
+        assert_eq!(kept.pastes.keys().copied().collect::<Vec<_>>(), [1, 2]);
+
+        // As in a later run: the composer has a paste of its own as #1.
+        let mut c = Composer::default();
+        c.load_sent(vec![kept]);
+        c.key(&paste("x\ny\nz\nw"));
+        c.take();
+        c.key(&key("up"));
+        assert_eq!(c.draft, "[Pasted text #2 +3 lines] and [Pasted text #3 +3 lines]");
+        assert_eq!(c.expand(&c.draft), "1\n2\n3\n4 and 5\n6\n7\n8");
     }
 }

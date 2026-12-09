@@ -602,9 +602,10 @@ nightly_updates = "auto"   # download it in the background without asking
 nightly_updates = "off"    # do not look
 ```
 
-The download runs while you keep working; in a native Tern session the status
-row shows its progress. Once the image is loaded, a card asks whether to
-restart sand on it. **Restart now** stops the agent and runs sand again with
+The download runs while you keep working; in a native Tern session the bell
+at the right end of the status line lists its progress, and once the image is
+ready it turns amber and pulses (click the notification to be asked again).
+Once the image is loaded, a card asks whether to restart sand on it. **Restart now** stops the agent and runs sand again with
 the same arguments, which recreates the sandbox from the new image. The mounts,
 MCP servers and conversation history are kept; anything you installed in the
 sandbox by hand is lost. **Later** leaves the session alone, and the next
@@ -656,11 +657,15 @@ ACP server in the sandbox and becomes its client:
 - a call that needs permission asks in its card: Enter allows, Esc denies;
 - above the composer: the plan, and a working line with what the agent is
   doing and for how long;
-- the composer stays at the bottom of the pane and shows what the status line
-  shows: a context bar (used and window size), the model and its reasoning
-  effort, the permission mode and the session's cost, and on a line under
-  them the sandbox with its git branch, whether the agent's API is reachable,
-  and the MCP servers: green when all are connected, a warning or failed mark
+- the composer stays at the bottom of the pane, under a context bar (the share
+  used and the window size, on a hairline that fills), and shows what the
+  status line shows: the model and its reasoning
+  effort, the permission mode and the session's cost, all in one font with
+  the editor; on a line under them the sandbox with its git branch, whether
+  the agent's API is reachable and the MCP servers, and on a second line the
+  subscription's limits and, at its right end, a bell with sand's
+  notifications (one waiting on you pulses until you open the bell). The MCP
+  servers show green when all are connected, a warning or failed mark
   when one needs attention or failed, and each server's state in a dropdown. The
   model, effort and mode chips are pickers of the choices the agent offers
   (Shift+Tab also steps through the modes, and a mode other than the default
@@ -854,10 +859,12 @@ asking. A declined command is not asked about again for a moment.
 The card asking to run a command or read a Tern pane has an **Allow all**
 button next to Allow (or Run): it allows this action and approves the ones
 after it without asking, so that `host_run` commands run in the background and
-panes are read with no question. A bolt icon then appears at the top right of
-sand's pane (in the terminal UI and on the native surface alike) and stays for
-the rest of the session: click it to ask first again, and again to go back to
-approving. Only you can choose either; the agent cannot reach them. Mounts and
+panes are read with no question. In the terminal UI a bolt icon then appears
+at the top right of sand's pane and stays for the rest of the session: click it
+to ask first again, and again to go back to approving. On the native surface
+the toggle is always under the input, beside the permission mode picker: a
+shield while host actions ask first, a bolt while they are approved, so you can
+also turn approving on there before any Allow all. Only you can choose either; the agent cannot reach them. Mounts and
 network access still ask. It starts off in every session and turns off when
 the session ends, and a pane read while it was on is asked about again once it
 is off. Outside Tern, the system dialog has no Allow all.

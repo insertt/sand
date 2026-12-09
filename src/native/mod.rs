@@ -16,9 +16,11 @@ mod client;
 mod clipboard;
 mod commands;
 mod composer;
+mod describe;
 mod driver;
 mod files;
 mod model;
+pub mod prompts;
 mod view;
 
 use std::env;
@@ -73,8 +75,8 @@ pub enum Command {
     Approvals(Sender<crate::network::Answered>),
     /// How an answer given on the surface, or a mount the agent asked for, turned out.
     Told(crate::network::Asked, crate::network::Outcome),
-    /// What a paste found on the clipboard: an image and its type, or why not.
-    Pasted(std::result::Result<(Vec<u8>, &'static str), String>),
+    /// What a paste found on the clipboard: an image or text, or why nothing.
+    Pasted(std::result::Result<clipboard::Clip, String>),
     /// The workspace's files, listed for `@` mentions.
     Files(Vec<String>),
     /// What the sandbox has in a directory above the workspace (`../`),
@@ -95,8 +97,8 @@ pub enum Update {
     Mounts(Vec<String>),
     /// The network approvals sbx has pending for the sandbox.
     Pending(Vec<crate::network::Approval>),
-    /// How a newer image's download goes; `None` once there is nothing to show.
-    Image(Option<String>),
+    /// How a newer image's download goes, or that it is ready; `None` once there is nothing to show.
+    Image(Option<crate::update::Status>),
 }
 
 /// How to start the agent, and what to keep looking at while it runs.
@@ -618,6 +620,8 @@ mod tests {
             harness: "claude".into(),
             product: "Claude Code".into(),
             sandbox: "claude-w".into(),
+            // Setup's log shows only with `--verbose`.
+            verbose: true,
             ..Info::default()
         };
         let sf = driver::open(&mut session, &info).unwrap();
@@ -680,9 +684,10 @@ mod tests {
         has(r#""variant":"summary""#);
         has(r#""append","lo"]"#);
         has(r#""approved":"once""#);
-        has(r#""target":"rm -rf build""#);
+        has(r#""target":"Delete build""#);
+        has(r#""text":"rm -rf build""#);
         has("Haiku 5.5");
-        has(r#""label":"25%""#);
+        has(r#""text":"25%","key":"used""#);
         has("$0.12");
     }
 
@@ -767,7 +772,8 @@ mod tests {
         // The first list is the welcome card's quiet lookup, the second the picker's.
         assert_eq!(methods, ["initialize", "session/new", "session/list", "session/list", "session/load"]);
         assert_eq!(seen[3]["params"], json!({"cwd": "/w"}));
-        assert_eq!(seen[4]["params"], json!({"sessionId": "S2", "cwd": "/w", "mcpServers": []}));
+        let tools = json!({"claudeCode": {"options": {"tools": client::CLAUDE_TOOLS}}});
+        assert_eq!(seen[4]["params"], json!({"sessionId": "S2", "cwd": "/w", "mcpServers": [], "_meta": tools}));
         assert!(!seen.iter().any(|m| m["method"] == "session/prompt"), "sand's commands never reach the agent");
 
         let output = output.borrow();

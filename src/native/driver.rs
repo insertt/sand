@@ -12,6 +12,7 @@ use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use super::clipboard::Clip;
 use anyhow::Result;
 use serde_json::Value;
 use tern_sdk::{Event, Input, Key, Session, Surface, SurfaceOptions, Waker};
@@ -21,8 +22,9 @@ use super::commands::{self, Builtin};
 use super::composer::Composer;
 use super::files;
 use super::model::{
-    Approval, Entry, Image, Mode, Prompt, Question, SessionEntry, SessionPicker, Setting, Transcript, Turn,
+    Approval, Entry, Image, Mode, ModelMenu, Prompt, Question, SessionEntry, SessionPicker, Setting, Transcript, Turn,
 };
+use super::prompts;
 use super::view::{Completion, EDITOR, Info, Msg, STYLE, completions, view};
 use super::{ChatSpec, Command, ConfirmAnswer, Mounts, Update};
 use crate::log::Line;
@@ -30,10 +32,11 @@ use crate::network::{Answered, Asked, Outcome};
 use crate::sbx::Sbx;
 
 /// Said in the transcript when host actions start being approved without asking.
-const AUTO_ON: &str = "Host actions are approved without asking until you turn it off with the icon at the top right";
+const AUTO_ON: &str = "Host actions are approved without asking until you turn it off with the icon beside the mode, \
+                       under the input";
 /// The same, when commands open in a Tern pane.
 const AUTO_ON_PANE: &str = "Host actions are approved without asking, commands in a Tern pane, until you turn it off \
-                            with the icon at the top right";
+                            with the icon beside the mode, under the input";
 
 /// Follow-ups that can wait for the agent at once.
 const QUEUE: usize = 8;
@@ -140,9 +143,17 @@ pub fn open(session: &mut Session<Msg>, info: &Info) -> Result<Surface> {
 
 impl Driver {
     pub fn new(info: Info, commands: Sender<Command>, waker: Option<Waker>) -> Self {
+        let mut t = Transcript::default();
+        // What this sandbox's last session left (`network::remember_auto_approve`).
+        t.auto_approve = crate::network::auto_approve();
+        t.auto_in_pane = crate::network::auto_in_pane();
+        let mut composer = Composer::default();
+        if let Some(path) = &info.prompts {
+            composer.load_sent(prompts::load(path));
+        }
         Self {
-            t: Transcript::default(),
-            composer: Composer::default(),
+            t,
+            composer,
             info,
             agent: None,
             session: None,
@@ -242,7 +253,12 @@ impl Driver {
                             return Ok(());
                         }
                     } else {
+                        let open = self.t.model_menu.is_some();
                         self.key(&key);
+                        // The model menu closed from the keys: the composer has them back.
+                        if open && self.t.model_menu.is_none() {
+                            session.focus(sf, Some(EDITOR))?;
+                        }
                     }
                 }
                 Some(Input::Msg(Msg::Focus, _)) => {
@@ -251,8 +267,10 @@ impl Driver {
                 }
                 Some(Input::Msg(msg, _)) => {
                     self.msg(msg);
-                    // A click on a button never leaves the composer without the keys.
-                    session.focus(sf, Some(EDITOR))?;
+                    // A click on a button never leaves the composer without the keys,
+                    // but the model menu takes them while open, for its search.
+                    let field = if self.t.model_menu.is_some() { None } else { Some(EDITOR) };
+                    session.focus(sf, field)?;
                 }
                 Some(Input::Event(event)) => {
                     if !self.event(&event, session.surface_id(sf)) {
@@ -579,11 +597,20 @@ impl Driver {
         match (call, result) {
             (Call::Initialize, Ok(result)) => {
                 let caps = &result["agentCapabilities"];
+                let about = &result["agentInfo"];
+                if let Some(version) = about["version"].as_str() {
+                    let name = about["title"].as_str().or(about["name"].as_str()).unwrap_or(&self.info.product);
+                    self.info.agent = Some((name.to_string(), version.to_string()));
+                }
                 self.can_load = caps["loadSession"].as_bool().unwrap_or(false);
                 self.can_image = caps["promptCapabilities"]["image"].as_bool().unwrap_or(false);
                 self.can_embed = caps["promptCapabilities"]["embeddedContext"].as_bool().unwrap_or(false);
                 self.can_resume = !caps["sessionCapabilities"]["resume"].is_null();
                 self.can_fork = !caps["sessionCapabilities"]["fork"].is_null();
+                let system_prompt = !caps["sessionCapabilities"]["systemPrompt"].is_null();
+                if let Some(client) = self.client() {
+                    client.system_prompt = system_prompt;
+                }
                 let cwd = self.agent.as_ref().map(|a| a.cwd.clone()).unwrap_or_default();
                 let sent = self.client().map(|c| c.new_session(&cwd));
                 self.check(sent);
@@ -630,15 +657,16 @@ impl Driver {
                     return;
                 };
                 picker.loading = false;
+                picker.listed_at = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .ok()
+                    .and_then(|d| i64::try_from(d.as_secs()).ok());
                 match result {
                     Ok(result) => {
                         picker.sessions = result["sessions"]
                             .as_array()
                             .map(|all| all.iter().filter_map(SessionEntry::parse).collect())
                             .unwrap_or_default();
-                        if picker.sessions.is_empty() {
-                            picker.error = Some("No sessions yet in this project".to_string());
-                        }
                     }
                     Err(err) => {
                         let product = &self.info.product;
@@ -740,6 +768,7 @@ impl Driver {
             self.composer.set(&draft);
             return self.submit();
         }
+        self.keep_sent(&draft);
         let links = self.links(&text);
         let prompt = Prompt { text, images: std::mem::take(&mut self.composer.images), links, context: Vec::new() };
         self.force(prompt);
@@ -828,7 +857,8 @@ impl Driver {
     fn builtin(&mut self, command: Builtin) {
         match command {
             Builtin::Sessions | Builtin::Resume(None) => {
-                self.t.picker = Some(SessionPicker { loading: true, ..SessionPicker::default() });
+                let current = self.session.clone();
+                self.t.picker = Some(SessionPicker { loading: true, current, ..SessionPicker::default() });
                 let cwd = self.cwd();
                 let sent = self.client().map(|c| c.list_sessions(&cwd));
                 self.check(sent);
@@ -951,7 +981,10 @@ impl Driver {
         let draft = self.composer.take();
         let text = self.composer.expand(&draft);
         match commands::parse(&text).filter(|_| self.composer.images.is_empty()) {
-            Some(command) if self.t.turn == Turn::Idle => self.builtin(command),
+            Some(command) if self.t.turn == Turn::Idle => {
+                self.keep_sent(&draft);
+                self.builtin(command);
+            }
             // sand's commands wait for the session; the agent's go as a prompt.
             Some(_) => self.composer.set(&draft),
             None => {
@@ -962,7 +995,9 @@ impl Driver {
                     links,
                     context: Vec::new(),
                 };
-                if !self.send(prompt.clone()) {
+                if self.send(prompt.clone()) {
+                    self.keep_sent(&draft);
+                } else {
                     self.composer.set(&draft);
                     self.composer.images = prompt.images;
                     self.t
@@ -972,25 +1007,37 @@ impl Driver {
         }
     }
 
-    /// Reads the clipboard for an image, off this thread: a paste with no
-    /// text is how Tern hands over a pasted image.
-    fn paste_image(&mut self) {
-        if self.composer.images.len() >= MAX_IMAGES {
-            self.t.error(format!("{MAX_IMAGES} images is as many as one message takes"), None);
-            return;
+    /// Keeps a draft sent for ↑, here and in the sandbox's file of them.
+    fn keep_sent(&mut self, draft: &str) {
+        let sent = self.composer.sent_of(draft);
+        if self.composer.record(sent.clone())
+            && let Some(path) = &self.info.prompts
+            && let Err(err) = prompts::append(path, &sent)
+        {
+            crate::log::warn(format!("could not keep the message for ↑ in {}: {err}", path.display()));
         }
+    }
+
+    /// Reads the clipboard, off this thread, for an image or else text: a
+    /// paste with no text is how Tern hands over a pasted image, and Ctrl+V
+    /// comes as a key.
+    fn paste_clipboard(&mut self) {
         let (tx, waker) = (self.commands.clone(), self.waker.clone());
         thread::spawn(move || {
-            let _ = tx.send(Command::Pasted(super::clipboard::image()));
+            let _ = tx.send(Command::Pasted(super::clipboard::read()));
             if let Some(waker) = &waker {
                 waker.wake();
             }
         });
     }
 
-    fn pasted(&mut self, image: std::result::Result<(Vec<u8>, &'static str), String>) {
-        match image {
-            Ok((data, mime)) if self.composer.images.len() < MAX_IMAGES => {
+    fn pasted(&mut self, clip: std::result::Result<Clip, String>) {
+        match clip {
+            Ok(Clip::Text(text)) => self.composer.paste(&text),
+            Ok(Clip::Image(..)) if self.composer.images.len() >= MAX_IMAGES => {
+                self.t.error(format!("{MAX_IMAGES} images is as many as one message takes"), None);
+            }
+            Ok(Clip::Image(data, mime)) => {
                 let dims = super::clipboard::png_size(&data);
                 let name = format!("Image {}", self.pasted_count + 1);
                 self.pasted_count += 1;
@@ -1002,7 +1049,6 @@ impl Driver {
                     blob: None,
                 });
             }
-            Ok(_) => {}
             Err(why) => self.t.entries.push(Entry::Notice(format!("Nothing pasted: {why}"))),
         }
     }
@@ -1078,18 +1124,83 @@ impl Driver {
         }
     }
 
+    /// The session picker's keys: its search, the highlight, Enter and Esc.
     fn picker_key(&mut self, key: &Key) {
         let Some(picker) = self.t.picker.as_mut() else { return };
-        let count = picker.sessions.len();
         if key.is("escape") || key.is("ctrl+c") {
             self.t.picker = None;
+        } else if key.is("up") || key.is("ctrl+p") {
+            picker.step(-1);
+        } else if key.is("down") || key.is("ctrl+n") {
+            picker.step(1);
+        } else if key.is("enter") {
+            if let Some(session) = picker.chosen().cloned() {
+                self.resume(session);
+            }
+        } else if key.is("backspace") {
+            picker.query.pop();
+            picker.selected = 0;
+        } else if key.is("ctrl+u") || key.is("ctrl+backspace") || key.is("alt+backspace") {
+            picker.query.clear();
+            picker.selected = 0;
+        } else if let Some(text) = key.typed().or(key.is("space").then_some(" ")) {
+            picker.query.push_str(text);
+            picker.selected = 0;
+        }
+    }
+
+    /// The session the picker's item `item` names: its id, or a node id ending in it.
+    fn picked(&self, item: &str) -> Option<(usize, SessionEntry)> {
+        let picker = self.t.picker.as_ref()?;
+        picker.matches().iter().enumerate().find_map(|(row, (i, _))| {
+            let session = &picker.sessions[*i];
+            let id = session.id.as_str();
+            (item == id || item.strip_suffix(id).is_some_and(|rest| rest.ends_with('.')))
+                .then(|| (row, session.clone()))
+        })
+    }
+
+    /// The model picker's menu opened, highlighting the current model, or closed.
+    fn open_model_menu(&mut self, open: bool) {
+        if !open {
+            self.t.model_menu = None;
+            return;
+        }
+        if self.t.model_menu.is_some() {
+            return;
+        }
+        let (choices, current) = self.t.choices(Setting::Model);
+        let active = choices.iter().position(|(value, _)| Some(value) == current.as_ref()).unwrap_or(0);
+        self.t.model_menu = Some(ModelMenu { query: String::new(), active });
+    }
+
+    /// The keys while the model menu is open: typing searches, the arrows
+    /// move the highlight, Enter picks it and Escape closes.
+    fn model_menu_key(&mut self, key: &Key) {
+        let matches = self.t.model_matches();
+        let count = matches.len();
+        let Some(menu) = self.t.model_menu.as_mut() else { return };
+        if key.is("escape") || key.is("ctrl+c") {
+            self.t.model_menu = None;
         } else if key.is("up") && count > 0 {
-            picker.selected = (picker.selected + count - 1) % count;
+            menu.active = (menu.active + count - 1) % count;
         } else if key.is("down") && count > 0 {
-            picker.selected = (picker.selected + 1) % count;
-        } else if key.is("enter") && count > 0 {
-            let session = picker.sessions[picker.selected.min(count - 1)].clone();
-            self.resume(session);
+            menu.active = (menu.active + 1) % count;
+        } else if key.is("enter") || key.is("tab") {
+            let picked = matches.into_iter().nth(menu.active.min(count.saturating_sub(1))).map(|(value, _)| value);
+            self.t.model_menu = None;
+            if let Some(value) = picked {
+                self.pick(Setting::Model, &value);
+            }
+        } else if key.is("backspace") {
+            menu.query.pop();
+            menu.active = 0;
+        } else if key.is("ctrl+u") || key.is("ctrl+backspace") || key.is("alt+backspace") {
+            menu.query.clear();
+            menu.active = 0;
+        } else if let Some(text) = key.typed().or(key.is("space").then_some(" ")) {
+            menu.query.push_str(text);
+            menu.active = 0;
         }
     }
 
@@ -1161,16 +1272,29 @@ impl Driver {
                 self.t.folds.insert(key, collapsed);
             }
             Msg::Choose(choice) => self.choose(Some(choice)),
-            Msg::Pick(setting, value) => self.pick(setting, &value),
+            Msg::Pick(setting, value) => {
+                if setting == Setting::Model {
+                    self.t.model_menu = None;
+                }
+                self.pick(setting, &value);
+            }
+            Msg::ModelMenu(open) => self.open_model_menu(open),
             Msg::Complete(index) => self.accept(index, true),
-            Msg::Session(index) => {
-                if let Some(session) = self.t.picker.as_ref().and_then(|p| p.sessions.get(index)).cloned() {
+            Msg::Session(item) => {
+                if let Some((_, session)) = self.picked(&item) {
                     self.resume(session);
                 }
             }
-            Msg::HoverSession(index) => {
-                if let Some(picker) = self.t.picker.as_mut() {
-                    picker.selected = index;
+            Msg::HoverSession(item) => {
+                if let Some((row, _)) = self.picked(&item)
+                    && let Some(picker) = self.t.picker.as_mut()
+                {
+                    picker.selected = row;
+                }
+            }
+            Msg::ResumeChosen => {
+                if let Some(session) = self.t.picker.as_ref().and_then(SessionPicker::chosen).cloned() {
+                    self.resume(session);
                 }
             }
             Msg::ClosePicker => self.t.picker = None,
@@ -1197,6 +1321,14 @@ impl Driver {
                 self.t.queue_paused = false;
             }
             Msg::DismissNotes => self.t.notes.clear(),
+            Msg::OfferImage => crate::update::offer_again(),
+            Msg::SeenNotices(seen) => {
+                for key in seen {
+                    if !self.t.seen_notices.contains(&key) {
+                        self.t.seen_notices.push(key);
+                    }
+                }
+            }
             Msg::Network(id, option) => {
                 if let Some(answers) = &self.approvals {
                     let _ = answers.send(Answered::Approval(id.clone(), option));
@@ -1219,23 +1351,22 @@ impl Driver {
             },
             Msg::DismissHost(host) => self.t.blocked.retain(|b| b.host != host),
             Msg::AutoApprove => {
-                if let Some(on) = self.t.auto_approve.map(|on| !on) {
-                    crate::network::set_auto_approve(on);
-                    self.t.auto_approve = Some(on);
-                    let said = match (on, self.t.auto_in_pane) {
-                        (true, true) => AUTO_ON_PANE,
-                        (true, false) => AUTO_ON,
-                        (false, _) => "Host actions ask first again",
-                    };
-                    self.t.entries.push(Entry::Notice(said.to_string()));
-                }
+                let on = !self.t.auto_approve;
+                crate::network::set_auto_approve(on);
+                self.t.auto_approve = on;
+                let said = match (on, self.t.auto_in_pane) {
+                    (true, true) => AUTO_ON_PANE,
+                    (true, false) => AUTO_ON,
+                    (false, _) => "Host actions ask first again",
+                };
+                self.t.entries.push(Entry::Notice(said.to_string()));
             }
             Msg::Confirm(index, all @ (ConfirmAnswer::AllowAll | ConfirmAnswer::AllowAllInPane)) => {
                 if index < self.t.confirms.len() {
                     // This one, and the host actions still waiting: from now on none is asked about.
                     let in_pane = all == ConfirmAnswer::AllowAllInPane;
                     crate::network::approve_all(in_pane);
-                    self.t.auto_approve = Some(true);
+                    self.t.auto_approve = true;
                     self.t.auto_in_pane = in_pane;
                     self.t.entries.push(Entry::Notice(if in_pane { AUTO_ON_PANE } else { AUTO_ON }.to_string()));
                     // A pane to read takes "in pane" as allowed.
@@ -1265,6 +1396,8 @@ impl Driver {
                     self.composer.images.remove(index);
                 }
             }
+            Msg::PreviewImage(image) => self.t.preview = Some(*image),
+            Msg::ClosePreview => self.t.preview = None,
             Msg::Suggest(prompt) => {
                 self.composer.set(&prompt);
                 self.submit();
@@ -1278,8 +1411,18 @@ impl Driver {
         if !is_interrupt(key) && !key.is("ctrl+d") {
             self.t.exit_armed = None;
         }
+        // The preview is modal: it takes the keys but those that quit.
+        if self.t.preview.is_some() && !is_interrupt(key) && !key.is("ctrl+d") {
+            if key.is("escape") || key.is("enter") {
+                self.t.preview = None;
+            }
+            return;
+        }
         if self.t.picker.is_some() {
             return self.picker_key(key);
+        }
+        if self.t.model_menu.is_some() {
+            return self.model_menu_key(key);
         }
         let completions = self.completions();
         if !completions.is_empty() {
@@ -1361,7 +1504,7 @@ impl Driver {
         } else if key.is("enter") {
             self.submit();
         } else if (key.name == "paste" && key.text.as_deref().is_none_or(str::is_empty)) || key.is("ctrl+v") {
-            self.paste_image();
+            self.paste_clipboard();
         } else {
             self.composer.key(key);
         }
@@ -1441,6 +1584,7 @@ fn branch(dir: &Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::native::model::{Permission, PermissionOption};
 
     fn idle() -> Driver {
         let (tx, _) = std::sync::mpsc::channel();
@@ -1451,6 +1595,40 @@ mod tests {
 
     fn ctrl(name: &str) -> Key {
         Key { ctrl: true, ..Key::named(name) }
+    }
+
+    #[test]
+    fn the_model_menu_searches_from_the_keys_and_leaves_the_draft_alone() {
+        let mut d = idle();
+        d.t.set_options(&serde_json::json!([
+            {"id": "model", "category": "model", "currentValue": "opus",
+             "options": [{"value": "sonnet", "name": "Sonnet 5.5"}, {"value": "opus", "name": "Opus 5.5"},
+                         {"value": "haiku", "name": "Haiku 5.5"}]}]));
+        // Opening highlights the current model.
+        d.msg(Msg::ModelMenu(true));
+        assert_eq!(d.t.model_menu.as_ref().map(|m| m.active), Some(1));
+        for ch in ["H", "a"] {
+            d.key(&Key { text: Some(ch.into()), ..Key::named(ch.to_lowercase()) });
+        }
+        assert_eq!(d.t.model_menu.as_ref().map(|m| m.query.as_str()), Some("Ha"));
+        assert_eq!(d.t.model_matches(), vec![("haiku".to_string(), "Haiku 5.5".to_string())]);
+        assert!(d.composer.is_empty());
+        d.key(&Key::named("backspace"));
+        d.key(&Key::named("backspace"));
+        assert_eq!(d.t.model_matches().len(), 3);
+        // Words match anywhere, in any order.
+        for ch in ["5", " ", "s", "o"] {
+            d.key(&Key { text: Some(ch.into()), ..Key::named(if ch == " " { "space" } else { ch }) });
+        }
+        assert_eq!(d.t.model_matches(), vec![("sonnet".to_string(), "Sonnet 5.5".to_string())]);
+        d.key(&Key::named("escape"));
+        assert!(d.t.model_menu.is_none());
+        // Enter picks and closes; the keys are the composer's again.
+        d.msg(Msg::ModelMenu(true));
+        d.key(&Key::named("enter"));
+        assert!(d.t.model_menu.is_none());
+        d.key(&Key { text: Some("x".into()), ..Key::named("x") });
+        assert!(d.t.model_menu.is_none());
     }
 
     #[test]
@@ -1678,11 +1856,22 @@ mod tests {
     }
 
     #[test]
-    fn allow_all_approves_waiting_host_actions_and_shows_the_toggle() {
+    fn opening_the_bell_marks_its_notifications_seen_once() {
         let mut d = idle();
-        assert_eq!(d.t.auto_approve, None, "no toggle until Allow all");
+        d.msg(Msg::SeenNotices(vec!["image-ready".into()]));
+        d.msg(Msg::SeenNotices(vec!["image-ready".into()]));
+        assert_eq!(d.t.seen_notices, ["image-ready"]);
+    }
+
+    #[test]
+    fn allow_all_approves_waiting_host_actions_and_the_toggle_flips_it() {
+        let mut d = idle();
+        assert!(!d.t.auto_approve, "off at first");
+        // The toggle is there from the start: it turns approving on, and off again.
         d.msg(Msg::AutoApprove);
-        assert!(!crate::network::auto_approve(), "a toggle not shown flips nothing");
+        assert!(d.t.auto_approve && crate::network::auto_approve());
+        d.msg(Msg::AutoApprove);
+        assert!(!d.t.auto_approve && !crate::network::auto_approve());
         let mut replies = Vec::new();
         for ask in [
             "Sandbox 'x' asks to mount a directory:\n\n/src/lib\n\nMount it?",
@@ -1700,10 +1889,10 @@ mod tests {
         assert_eq!(replies[2].try_recv().unwrap(), ConfirmAnswer::Allow, "the waiting host action too");
         assert!(replies[0].try_recv().is_err(), "the mount still asks");
         assert_eq!(d.t.confirms.len(), 1);
-        assert_eq!(d.t.auto_approve, Some(true));
+        assert!(d.t.auto_approve);
         assert!(crate::network::auto_approve());
         d.msg(Msg::AutoApprove);
-        assert_eq!(d.t.auto_approve, Some(false), "the toggle stays, off");
+        assert!(!d.t.auto_approve, "the toggle turns it off");
         assert!(!crate::network::auto_approve());
 
         // Allow all in pane: commands, and the reads waiting, answered "in pane".
@@ -1719,7 +1908,7 @@ mod tests {
         d.msg(Msg::Confirm(1, ConfirmAnswer::AllowAllInPane));
         assert_eq!(replies[0].try_recv().unwrap(), ConfirmAnswer::AllowInPane);
         assert_eq!(replies[1].try_recv().unwrap(), ConfirmAnswer::AllowInPane, "the waiting host action too");
-        assert_eq!((d.t.auto_approve, d.t.auto_in_pane), (Some(true), true));
+        assert!(d.t.auto_approve && d.t.auto_in_pane);
         assert!(crate::network::auto_approve() && crate::network::auto_in_pane());
         d.msg(Msg::AutoApprove);
         d.msg(Msg::AutoApprove);
@@ -1801,11 +1990,15 @@ mod tests {
         let mut d = working();
         d.can_image = true;
         let png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\x02\x80\0\0\x01\xe0".to_vec();
-        d.command(Command::Pasted(Ok((png, "image/png"))));
+        d.command(Command::Pasted(Ok(Clip::Image(png, "image/png"))));
         assert_eq!(d.composer.images.len(), 1);
         assert_eq!((d.composer.images[0].name.as_str(), d.composer.images[0].dims), ("Image 1", Some((640, 480))));
-        d.command(Command::Pasted(Err("there is no image on the clipboard".into())));
-        assert!(matches!(d.t.entries.last(), Some(Entry::Notice(t)) if t.contains("no image")));
+        d.command(Command::Pasted(Err("the clipboard is empty".into())));
+        assert!(matches!(d.t.entries.last(), Some(Entry::Notice(t)) if t.contains("empty")));
+        // Text on the clipboard pastes as text, beside the image.
+        d.command(Command::Pasted(Ok(Clip::Text("hi\r\n".into()))));
+        assert_eq!((d.composer.draft.as_str(), d.composer.images.len()), ("hi\n", 1));
+        d.composer.set("");
         // An image alone sends.
         d.key(&Key::named("enter"));
         assert!(d.composer.images.is_empty());
@@ -1813,12 +2006,24 @@ mod tests {
 
         // An agent that takes no images keeps them in the composer.
         let mut d = working();
-        d.command(Command::Pasted(Ok((b"\xff\xd8\xff\xe0".to_vec(), "image/jpeg"))));
+        d.command(Command::Pasted(Ok(Clip::Image(b"\xff\xd8\xff\xe0".to_vec(), "image/jpeg"))));
         d.composer.insert("look");
         d.key(&Key::named("enter"));
         assert_eq!((d.composer.images.len(), d.composer.draft.as_str()), (1, "look"));
         d.msg(Msg::RemoveImage(0));
         assert!(d.composer.images.is_empty());
+
+        // A preview opens over the session, takes the keys, and Esc closes it.
+        let mut d = working();
+        d.command(Command::Pasted(Ok(Clip::Image(b"png!".to_vec(), "image/png"))));
+        d.msg(Msg::PreviewImage(Box::new(d.composer.images[0].clone())));
+        assert!(d.t.preview.is_some());
+        d.composer.insert("look");
+        d.key(&Key::named("enter"));
+        assert_eq!((d.t.preview.is_none(), d.composer.draft.as_str()), (true, "look"), "Enter closes, not sends");
+        d.msg(Msg::PreviewImage(Box::new(d.composer.images[0].clone())));
+        d.key(&Key::named("escape"));
+        assert!(d.t.preview.is_none());
     }
 
     #[test]
@@ -1870,5 +2075,58 @@ mod tests {
         type_and_send(&mut d, "/fork");
         d.response(Call::ForkSession, Err("no".into()), Instant::now());
         assert_eq!((d.session.as_deref(), d.t.turn, d.previous.as_deref()), (Some("F"), Turn::Idle, None));
+    }
+
+    #[test]
+    fn up_brings_back_messages_sent_in_the_sandbox_across_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history").join(prompts::FILE);
+        let with_file = || {
+            let (tx, _) = std::sync::mpsc::channel();
+            let info = Info { prompts: Some(path.clone()), ..Info::default() };
+            let mut d = Driver::new(info, tx, None);
+            d.session = Some("S".into());
+            d.t.turn = Turn::Idle;
+            d
+        };
+        let (up, down) = (Key::named("up"), Key::named("down"));
+        let mut d = with_file();
+        type_and_send(&mut d, "first");
+        end_turn(&mut d, "end_turn");
+        type_and_send(&mut d, "/fork");
+        assert!(d.composer.is_empty());
+        d.key(&up);
+        assert_eq!(d.composer.draft, "/fork");
+        assert!(d.completions().is_empty(), "a recalled command leaves ↑ walking back");
+        d.key(&up);
+        assert_eq!(d.composer.draft, "first");
+        d.key(&down);
+        d.key(&down);
+        assert!(d.composer.is_empty(), "past the newest, the draft there was");
+
+        // While the agent asks, ↑ in an empty composer picks among its options.
+        let option = |id: &str| PermissionOption { id: id.into(), name: id.into(), kind: "allow_once".into() };
+        d.t.permission = Some(Permission {
+            request: serde_json::json!(1),
+            tool: "rm".into(),
+            options: vec![option("a"), option("b")],
+            selected: 0,
+        });
+        d.key(&up);
+        assert_eq!((d.composer.draft.as_str(), d.t.permission.as_ref().map(|p| p.selected)), ("", Some(1)));
+        d.t.permission = None;
+
+        // A message that stays in the composer is not kept.
+        d.t.turn = Turn::Working;
+        d.t.queue = vec![Prompt::text("waiting"); QUEUE];
+        type_and_send(&mut d, "bounced");
+        assert_eq!(d.composer.draft, "bounced");
+
+        // The next run, or a resumed session, has them all.
+        let mut d = with_file();
+        d.key(&up);
+        assert_eq!(d.composer.draft, "/fork");
+        d.key(&up);
+        assert_eq!(d.composer.draft, "first");
     }
 }

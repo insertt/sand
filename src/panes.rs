@@ -888,7 +888,7 @@ static TOGGLE: Mutex<Option<AutoToggle>> = Mutex::new(None);
 
 impl AutoToggle {
     /// Shows the toggle, unless it is shown already.
-    fn show() {
+    pub fn show() {
         let mut toggle = TOGGLE.lock().unwrap_or_else(PoisonError::into_inner);
         if toggle.is_none() {
             let stop = Arc::new(AtomicBool::new(false));
@@ -930,9 +930,11 @@ fn run_toggle(stop: &AtomicBool) {
             board().unpin();
         }
         // Nothing would turn it off again: "Allow all" allowed this one alone, and the next asks again.
-        _ => drop(TOGGLE.lock().unwrap_or_else(PoisonError::into_inner).take()),
+        _ => {
+            drop(TOGGLE.lock().unwrap_or_else(PoisonError::into_inner).take());
+            crate::network::pause_auto_approve();
+        }
     }
-    crate::network::set_auto_approve(false);
     if let Some(((_, ask, answer, view), _)) = &files {
         for file in [ask, answer, view] {
             let _ = fs::remove_file(file);
