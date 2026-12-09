@@ -300,6 +300,8 @@ pub struct ToolCall {
     pub kind: String,
     pub status: ToolStatus,
     pub target: Option<(String, TargetKind)>,
+    /// What the agent says the call does (Claude Code's `description`).
+    pub description: Option<String>,
     pub content: Vec<ToolContent>,
     pub started: Instant,
     pub finished: Option<Instant>,
@@ -593,6 +595,7 @@ impl ToolCall {
             kind: "other".to_string(),
             status: ToolStatus::Pending,
             target: None,
+            description: None,
             content: Vec::new(),
             started: now,
             finished: None,
@@ -616,9 +619,26 @@ impl ToolCall {
         {
             self.target = Some(target);
         }
+        if let Some(description) = fields["rawInput"]["description"].as_str().map(str::trim).filter(|d| !d.is_empty()) {
+            self.description = Some(description.to_string());
+        }
         if fields.get("content").is_some_and(|c| !c.is_null()) {
             self.content = tool_content(&fields["content"]);
         }
+    }
+
+    /// A command's description for its head: the agent's, else a title that
+    /// says more than the command itself.
+    pub fn summary(&self) -> Option<&str> {
+        if let Some(description) = &self.description {
+            return Some(description);
+        }
+        let title = self.title.trim().trim_matches('`').trim();
+        let command = self.target.as_ref().filter(|(_, kind)| *kind == TargetKind::Command).map(|(c, _)| c.trim());
+        (!title.is_empty()
+            && !command.is_some_and(|c| c.starts_with(title))
+            && !matches!(title, "Terminal" | "Bash" | "bash" | "shell"))
+        .then_some(title)
     }
 
     fn set_status(&mut self, status: ToolStatus, now: Instant) {

@@ -1020,7 +1020,14 @@ fn tool_node(key: String, tool: &ToolCall, permission: Option<&Permission>, t: &
                 // What the head's Copy command copies.
                 node = node.prop("command", target.clone());
             }
-            node.title(verb(&tool.kind)).target(target.clone()).target_kind(kind).intent(tool.title.clone())
+            match tool.summary().filter(|_| execute) {
+                // A described command reads `Bash  what it does`; the
+                // command itself is the body's code.
+                Some(summary) => node.title(verb(&tool.kind)).target(summary.to_string()).target_kind("text"),
+                None => {
+                    node.title(verb(&tool.kind)).target(target.clone()).target_kind(kind).intent(tool.title.clone())
+                }
+            }
         }
         None if tool.title.is_empty() => node.title(verb(&tool.kind)),
         None => node.title(tool.title.clone()),
@@ -1044,7 +1051,7 @@ fn tool_node(key: String, tool: &ToolCall, permission: Option<&Permission>, t: &
     if let Some(stat) = &stat {
         node = node.meta(vec![stat.clone().into()]);
     }
-    let has_body = !tool.content.is_empty() || (execute && tool.status != ToolStatus::Pending);
+    let has_body = !tool.content.is_empty() || (execute && (tool.status != ToolStatus::Pending || shows_command(tool)));
     if has_body {
         // As omp: everything starts folded to its preview but an edit, which
         // stays open while it is written; a failure stays open; what the person
@@ -1098,8 +1105,16 @@ fn tool_node(key: String, tool: &ToolCall, permission: Option<&Permission>, t: &
     node.into()
 }
 
-/// A command's body as omp's run: the command when it takes more than a
-/// line, its output following the tail, and a foot with how it ended and its clock.
+/// Whether a command's body draws the command: when the head has a
+/// description in its place, or the command takes more than a line.
+fn shows_command(tool: &ToolCall) -> bool {
+    tool.target.as_ref().is_some_and(|(command, kind)| {
+        *kind == TargetKind::Command && (tool.summary().is_some() || command.contains('\n'))
+    })
+}
+
+/// A command's body as omp's run: the command (see `shows_command`), its
+/// output following the tail, and a foot with how it ended and its clock.
 fn run(tool: &ToolCall) -> Node<Msg> {
     let tone = match tool.status {
         ToolStatus::Failed => Some("error"),
@@ -1110,7 +1125,7 @@ fn run(tool: &ToolCall) -> Node<Msg> {
     if let Some(tone) = tone {
         col = col.tone(tone);
     }
-    if let Some((command, _)) = tool.target.as_ref().filter(|(command, _)| command.contains('\n')) {
+    if let Some((command, _)) = tool.target.as_ref().filter(|_| shows_command(tool)) {
         col = col.child(
             ui::code(command.clone())
                 .key("command")
@@ -1121,6 +1136,8 @@ fn run(tool: &ToolCall) -> Node<Msg> {
     }
     for (i, content) in tool.content.iter().enumerate() {
         let child: Node<Msg> = match content {
+            // Claude Code sends the description as the content until output comes.
+            ToolContent::Text(text) if tool.description.as_deref() == Some(text.trim()) => continue,
             ToolContent::Text(text) => ui::ansi(text.trim_matches('`').trim().to_string())
                 .key(i)
                 .role("omp.tool.bash.output")
@@ -1551,6 +1568,9 @@ fn working(t: &Transcript, info: &Info) -> Option<Node<Msg>> {
         Turn::Working if t.permission.is_none() => {
             let label = match (t.running_tool(), t.entries.last()) {
                 (Some(tool), _) => match &tool.target {
+                    Some(_) if tool.kind == "execute" && tool.summary().is_some() => {
+                        tool.summary().unwrap_or_default().to_string()
+                    }
                     Some((target, _)) => format!("{} {target}", verb(&tool.kind)),
                     None => tool.title.clone(),
                 },
@@ -1685,12 +1705,10 @@ fn approval(t: &Transcript, permission: &Permission) -> Option<Node<Msg>> {
             .role("omp.approval.title")
             .tone("accent"),
     );
-    if !tool.title.is_empty() && tool.title != title {
+    let details = if tool.kind == "execute" { tool.summary().unwrap_or_default() } else { tool.title.as_str() };
+    if !details.is_empty() && details != title {
         node = node.child(
-            ui::text(spans(&[(&tool.title, "muted")]))
-                .key("details")
-                .role("omp.approval.details")
-                .prop("truncate", "end"),
+            ui::text(spans(&[(details, "muted")])).key("details").role("omp.approval.details").prop("truncate", "end"),
         );
     }
     let selected = permission.selected.min(permission.options.len().saturating_sub(1));
@@ -2483,6 +2501,32 @@ mod tests {
         );
         assert_eq!(failed.props()["items"][2]["danger"], true);
         assert_eq!(mcp_menu(&[]).kind(), "row");
+    }
+
+    #[test]
+    fn a_described_command_heads_with_its_description_and_shows_the_command_in_its_body() {
+        let (mut t, now) = (Transcript::default(), Instant::now());
+        t.turn = Turn::Working;
+        t.apply(
+            &json!({"sessionUpdate": "tool_call", "toolCallId": "t1", "title": "`cargo test`", "kind": "execute",
+                "status": "in_progress", "rawInput": {"command": "cargo test", "description": "Run the tests"},
+                "content": [{"type": "content", "content": {"type": "text", "text": "Run the tests"}}]}),
+            now,
+        );
+        let v = view(&t, &Composer::default(), &info());
+        let tool = &region(&v, 0)[0];
+        assert_eq!(tool.props()["title"], json!("Bash"));
+        assert_eq!(tool.props()["target"], json!("Run the tests"));
+        assert_eq!(tool.props()["targetKind"], "text");
+        assert_eq!(tool.props()["command"], "cargo test");
+        let run = find(tool.child_nodes(), "omp.run").unwrap();
+        let command = find(run.child_nodes(), "omp.tool.bash.command").unwrap();
+        assert_eq!(command.props()["text"], "cargo test");
+        // The description sent as content until output comes is not output.
+        assert!(find(run.child_nodes(), "omp.tool.bash.output").is_none());
+        let working = find(region(&v, 1), "omp.working").unwrap();
+        let label = find(working.child_nodes(), "omp.working.label").unwrap();
+        assert_eq!(label.props()["text"], "Run the tests");
     }
 
     #[test]
