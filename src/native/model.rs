@@ -302,6 +302,8 @@ pub struct ToolCall {
     pub target: Option<(String, TargetKind)>,
     /// What the agent says the call does (Claude Code's `description`).
     pub description: Option<String>,
+    /// A label sand reads off the command, for one without a description.
+    pub label: Option<String>,
     pub content: Vec<ToolContent>,
     pub started: Instant,
     pub finished: Option<Instant>,
@@ -596,6 +598,7 @@ impl ToolCall {
             status: ToolStatus::Pending,
             target: None,
             description: None,
+            label: None,
             content: Vec::new(),
             started: now,
             finished: None,
@@ -617,6 +620,10 @@ impl ToolCall {
         if (fields.get("rawInput").is_some() || fields.get("locations").is_some())
             && let Some(target) = target(&fields["rawInput"], &fields["locations"])
         {
+            self.label = match &target {
+                (command, TargetKind::Command) => super::describe::describe(command),
+                _ => None,
+            };
             self.target = Some(target);
         }
         // Claude Code's CLI accepts `command_description` for a command's
@@ -634,17 +641,17 @@ impl ToolCall {
     }
 
     /// A command's description for its head: the agent's, else a title that
-    /// says more than the command itself.
+    /// says more than the command itself, else what sand reads off the command.
     pub fn summary(&self) -> Option<&str> {
         if let Some(description) = &self.description {
             return Some(description);
         }
         let title = self.title.trim().trim_matches('`').trim();
         let command = self.target.as_ref().filter(|(_, kind)| *kind == TargetKind::Command).map(|(c, _)| c.trim());
-        (!title.is_empty()
+        let titled = !title.is_empty()
             && command.is_some_and(|c| !c.starts_with(title))
-            && !matches!(title, "Terminal" | "Bash" | "bash" | "shell"))
-        .then_some(title)
+            && !matches!(title, "Terminal" | "Bash" | "bash" | "shell");
+        if titled { Some(title) } else { self.label.as_deref() }
     }
 
     fn set_status(&mut self, status: ToolStatus, now: Instant) {

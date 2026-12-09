@@ -2156,7 +2156,10 @@ mod tests {
         );
         let run = &bash.child_nodes()[0];
         assert_eq!(run.props()["role"], "omp.run");
-        assert_eq!(run.child_nodes()[0].props()["text"], "ok");
+        // The head reads what the command does, and the command leads its body.
+        assert_eq!(bash.props()["target"], "Run the tests");
+        assert_eq!(run.child_nodes()[0].props()["text"], "cargo test");
+        assert_eq!(run.child_nodes()[1].props()["text"], "ok");
         let foot = find(run.child_nodes(), "omp.run.foot").expect("the run's foot");
         assert_eq!(foot.child_nodes()[0].props()["text"], "Done");
         let edit = &main[2];

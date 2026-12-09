@@ -16,6 +16,7 @@ mod client;
 mod clipboard;
 mod commands;
 mod composer;
+mod describe;
 mod driver;
 mod files;
 mod model;
@@ -680,7 +681,8 @@ mod tests {
         has(r#""variant":"summary""#);
         has(r#""append","lo"]"#);
         has(r#""approved":"once""#);
-        has(r#""target":"rm -rf build""#);
+        has(r#""target":"Delete build""#);
+        has(r#""text":"rm -rf build""#);
         has("Haiku 5.5");
         has(r#""label":"25%""#);
         has("$0.12");

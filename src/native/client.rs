@@ -128,11 +128,20 @@ pub struct Client {
     calls: HashMap<u64, Call>,
     /// sand's own MCP servers, for every session opened.
     pub servers: Value,
+    /// Whether the agent takes a `systemPrompt` to append sand's instructions with.
+    pub system_prompt: bool,
 }
+
+/// What sand adds to the agent's system prompt: tool heads read the
+/// description of a command, which Claude Code's Bash tool leaves optional
+/// (and a session that skips it once tends to skip it throughout).
+pub const INSTRUCTIONS: &str = "Whenever a shell or command tool takes a `description`, always give one: \
+a clear 5-10 word summary of what the command does, in plain words (e.g. \"List files in the current \
+directory\", \"Run the unit tests\"). The interface shows it as the command's title.";
 
 impl Client {
     pub fn new(to: Box<dyn Write + Send>, paths: Option<PathMap>) -> Self {
-        Self { to, paths, next_id: 1, calls: HashMap::new(), servers: json!([]) }
+        Self { to, paths, next_id: 1, calls: HashMap::new(), servers: json!([]), system_prompt: false }
     }
 
     fn send(&mut self, message: &Value) -> io::Result<()> {
@@ -182,8 +191,21 @@ impl Client {
         )
     }
 
+    /// The params of a session to open in `cwd`, with `fields` and sand's instructions.
+    fn session(&self, cwd: &str, fields: Value) -> Value {
+        let mut params = json!({"cwd": cwd, "mcpServers": self.servers});
+        if self.system_prompt {
+            params["systemPrompt"] = json!({"mode": "append", "content": [{"type": "text", "text": INSTRUCTIONS}]});
+        }
+        if let (Some(params), Value::Object(fields)) = (params.as_object_mut(), fields) {
+            params.extend(fields);
+        }
+        params
+    }
+
     pub fn new_session(&mut self, cwd: &str) -> io::Result<()> {
-        self.request(Call::NewSession, json!({"cwd": cwd, "mcpServers": self.servers}))
+        let params = self.session(cwd, json!({}));
+        self.request(Call::NewSession, params)
     }
 
     /// Sends a prompt: its images (as ACP image blocks), then its text.
@@ -236,12 +258,14 @@ impl Client {
     /// `session/resume` (for an agent that cannot load) does not.
     pub fn open_session(&mut self, session: &str, cwd: &str, load: bool) -> io::Result<()> {
         let call = if load { Call::LoadSession } else { Call::ResumeSession };
-        self.request(call, json!({"sessionId": session, "cwd": cwd, "mcpServers": self.servers}))
+        let params = self.session(cwd, json!({"sessionId": session}));
+        self.request(call, params)
     }
 
     /// Copies `session`, its conversation so far, into a new session.
     pub fn fork_session(&mut self, session: &str, cwd: &str) -> io::Result<()> {
-        self.request(Call::ForkSession, json!({"sessionId": session, "cwd": cwd, "mcpServers": self.servers}))
+        let params = self.session(cwd, json!({"sessionId": session}));
+        self.request(Call::ForkSession, params)
     }
 
     pub fn cancel(&mut self, session: &str) -> io::Result<()> {
@@ -317,6 +341,22 @@ mod tests {
         assert_eq!(lines[3]["result"]["outcome"], json!({"outcome": "cancelled"}));
         assert_eq!(client.call(2), Some(Call::NewSession));
         assert_eq!(client.call(2), None);
+    }
+
+    #[test]
+    fn sessions_append_sands_instructions_when_the_agent_takes_a_system_prompt() {
+        let out = Shared::default();
+        let mut client = Client::new(Box::new(out.clone()), None);
+        client.new_session("/w").unwrap();
+        client.system_prompt = true;
+        client.new_session("/w").unwrap();
+        client.open_session("S", "/w", true).unwrap();
+        let text = String::from_utf8(out.0.lock().unwrap().clone()).unwrap();
+        let lines: Vec<Value> = text.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        assert!(lines[0]["params"].get("systemPrompt").is_none());
+        let prompt = json!({"mode": "append", "content": [{"type": "text", "text": INSTRUCTIONS}]});
+        assert_eq!(lines[1]["params"]["systemPrompt"], prompt);
+        assert_eq!((&lines[2]["params"]["systemPrompt"], &lines[2]["params"]["sessionId"]), (&prompt, &json!("S")));
     }
 
     #[test]

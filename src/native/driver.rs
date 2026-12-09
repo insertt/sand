@@ -584,6 +584,10 @@ impl Driver {
                 self.can_embed = caps["promptCapabilities"]["embeddedContext"].as_bool().unwrap_or(false);
                 self.can_resume = !caps["sessionCapabilities"]["resume"].is_null();
                 self.can_fork = !caps["sessionCapabilities"]["fork"].is_null();
+                let system_prompt = !caps["sessionCapabilities"]["systemPrompt"].is_null();
+                if let Some(client) = self.client() {
+                    client.system_prompt = system_prompt;
+                }
                 let cwd = self.agent.as_ref().map(|a| a.cwd.clone()).unwrap_or_default();
                 let sent = self.client().map(|c| c.new_session(&cwd));
                 self.check(sent);
