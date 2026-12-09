@@ -5,17 +5,16 @@
 //! a column of its text and thoughts, tools as blocks between replies, reads
 //! in a row on one line, commands as runs with their foot, the turn's usage
 //! closing its last reply), and in the dock the plan, a working line that
-//! stops the turn, what waits its turn, and a floating composer with the tool
-//! waiting for permission over its editor, a context bar and the status
-//! line's facts: sandbox, branch, API, MCP servers, mode, model and cost. A
+//! stops the turn, what waits its turn, a context bar, and a floating composer
+//! with the tool waiting for permission over its editor and the status line's
+//! facts: sandbox, branch, API, MCP servers, mode, model and cost. A
 //! function of the state alone: the SDK sends only what changed.
 
 use std::time::Duration;
 
 use serde_json::{Value, json};
 use tern_sdk::ui::{
-    self, Bound, ChecklistItem, Extent, IconAction, Node, Phase, Span, Thresholds, ToolButton, ToolPreview, TraceLine,
-    View,
+    self, Bound, ChecklistItem, Extent, IconAction, Node, Phase, Span, ToolButton, ToolPreview, TraceLine, View,
 };
 
 use super::commands::{self, SlashCommand};
@@ -53,7 +52,24 @@ pub const STYLE: &str = r#"
 	background: transparent !important;
 	box-shadow: none !important;
 }
-[data-role='sand.composer.context'] { margin: 0 4px; }
+/* The context bar, as Tern's own chat draws it: over the card, the share
+   used at the left and the window at the right, on a hairline that fills. */
+[data-role='sand.context'] {
+	width: calc(100% - 24px);
+	max-width: 760px;
+	margin: 0 auto -2px !important;
+	padding: 0 46px;
+	box-sizing: border-box;
+	gap: 3px;
+	font: 11.5px/1 var(--sans);
+}
+[data-role='sand.context.head'] { align-items: baseline; }
+[data-role='sand.context.used'] { color: var(--t2); }
+[data-role='sand.context.size'] { color: var(--t3); }
+[data-role='sand.context.track'] { height: 1.5px; border-radius: 1px; overflow: hidden; }
+[data-role='sand.context.fill'] { flex-basis: 0 !important; min-width: 0; height: 100%; border-radius: 1px; background: var(--t2); }
+[data-role='sand.context.fill'][data-tone] { background: var(--tc); }
+[data-role='sand.context.rest'] { flex-basis: 0 !important; min-width: 0; }
 [data-role='sand.composer.bar'] { gap: 10px; min-width: 0; align-items: center !important; font: 12.5px/1.3 var(--sans); }
 /* Every chip on one centre line: a select keeps align-self: flex-start of its own. */
 [data-role='sand.composer.bar'] > * { flex: none; align-self: center !important; margin-top: 0 !important; margin-bottom: 0 !important; }
@@ -1334,8 +1350,50 @@ fn dock(t: &Transcript, composer: &Composer, info: &Info) -> Vec<Node<Msg>> {
     if !t.queue.is_empty() {
         nodes.push(queue(t));
     }
+    nodes.extend(context_bar(t));
     nodes.push(composer_node(t, composer, info));
     nodes
+}
+
+/// The context window in use, over the composer as Tern's own chat shows it:
+/// the share used and the window's size over a hairline that fills, amber
+/// from half the window or 150k tokens and red from 90% or 500k (as omp).
+fn context_bar(t: &Transcript) -> Option<Node<Msg>> {
+    let (used, size) = t.context.filter(|(_, size)| *size > 0)?;
+    let fraction = (used as f64 / size as f64).min(1.0);
+    let share = |tokens: f64| (tokens / size as f64).min(1.0);
+    let tone = if fraction >= share(500_000.0).min(0.9) {
+        Some("error")
+    } else if fraction >= share(150_000.0).min(0.5) {
+        Some("warning")
+    } else {
+        None
+    };
+    let percent = format!("{:.0}%", fraction * 100.0);
+    let head = ui::row()
+        .key("head")
+        .role("sand.context.head")
+        .child(ui::text(percent).key("used").role("sand.context.used"))
+        .child(ui::row().key("gap").grow(1.0))
+        .child(ui::text(compact(size)).key("size").role("sand.context.size"));
+    let mut fill = ui::row().key("fill").role("sand.context.fill").grow(fraction);
+    if let Some(tone) = tone {
+        fill = fill.tone(tone);
+    }
+    let track = ui::row()
+        .key("track")
+        .role("sand.context.track")
+        .child(fill)
+        .child(ui::row().key("rest").role("sand.context.rest").grow(1.0 - fraction));
+    Some(
+        ui::col()
+            .key("context")
+            .role("sand.context")
+            .title(format!("{} of {} tokens of context", compact(used), compact(size)))
+            .child(head)
+            .child(track)
+            .into(),
+    )
 }
 
 /// What happened while the pane was hidden, until the next message or a dismissal.
@@ -1677,7 +1735,7 @@ fn working(t: &Transcript, info: &Info) -> Option<Node<Msg>> {
     Some(row.into())
 }
 
-/// The floating composer: the context bar, the editor, and a bar of the
+/// The floating composer: the editor and a bar of the
 /// session's facts. Its roles are sand's own: Tern folds a composer with omp's
 /// roles to one row whenever the pane is not typed in, and this one stays put
 /// (`STYLE` draws it).
@@ -1728,21 +1786,6 @@ fn composer_node(t: &Transcript, composer: &Composer, info: &Info) -> Node<Msg> 
     let mut col = ui::col().key("composer").role("sand.composer");
     if let Some(node) = t.permission.as_ref().and_then(|p| approval(t, p)) {
         col = col.child(node);
-    }
-    if let Some((used, size)) = t.context.filter(|(_, size)| *size > 0) {
-        let fraction = (used as f64 / size as f64).min(1.0);
-        // As omp: a warning from half the window or 150k tokens, trouble from 90% or 500k.
-        let share = |tokens: f64| (tokens / size as f64).min(1.0);
-        col = col.child(
-            ui::meter()
-                .key("context")
-                .role("sand.composer.context")
-                .title(format!("{} of {} tokens of context", compact(used), compact(size)))
-                .value(fraction)
-                .thresholds(Thresholds { warn: Some(share(150_000.0).min(0.5)), bad: Some(share(500_000.0).min(0.9)) })
-                .label(format!("{:.0}%", fraction * 100.0))
-                .total(compact(size)),
-        );
     }
     if !composer.images.is_empty() {
         col = col.child(attachments("images", &composer.images, true));
@@ -2247,8 +2290,10 @@ mod tests {
         assert_eq!(usage.props()["title"], "This turn: 8.0s · 18,000 tokens · $0.04");
 
         let dock = region(&v, 1);
-        let context = find(dock, "sand.composer.context").expect("a context bar");
-        assert_eq!((context.props()["value"].as_f64(), context.props()["label"].as_str()), (Some(0.4), Some("40%")));
+        let context = find(dock, "sand.context").expect("a context bar over the composer");
+        assert_eq!(find(context.child_nodes(), "sand.context.used").unwrap().props()["text"], "40%");
+        assert_eq!(find(context.child_nodes(), "sand.context.size").unwrap().props()["text"], "200k");
+        assert_eq!(find(context.child_nodes(), "sand.context.fill").unwrap().props()["grow"], 0.4);
         let facts = find(dock, "sand.composer.facts").unwrap();
         assert_eq!(facts.props()["wrap"], true);
         let place = &facts.child_nodes()[0];

@@ -656,8 +656,9 @@ ACP server in the sandbox and becomes its client:
 - a call that needs permission asks in its card: Enter allows, Esc denies;
 - above the composer: the plan, and a working line with what the agent is
   doing and for how long;
-- the composer stays at the bottom of the pane and shows what the status line
-  shows: a context bar (used and window size), the model and its reasoning
+- the composer stays at the bottom of the pane, under a context bar (the share
+  used and the window size, on a hairline that fills), and shows what the
+  status line shows: the model and its reasoning
   effort, the permission mode and the session's cost, and on a line under
   them the sandbox with its git branch, whether the agent's API is reachable,
   and the MCP servers: green when all are connected, a warning or failed mark
