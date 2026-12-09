@@ -586,6 +586,11 @@ impl Driver {
         match (call, result) {
             (Call::Initialize, Ok(result)) => {
                 let caps = &result["agentCapabilities"];
+                let about = &result["agentInfo"];
+                if let Some(version) = about["version"].as_str() {
+                    let name = about["title"].as_str().or(about["name"].as_str()).unwrap_or(&self.info.product);
+                    self.info.agent = Some((name.to_string(), version.to_string()));
+                }
                 self.can_load = caps["loadSession"].as_bool().unwrap_or(false);
                 self.can_image = caps["promptCapabilities"]["image"].as_bool().unwrap_or(false);
                 self.can_embed = caps["promptCapabilities"]["embeddedContext"].as_bool().unwrap_or(false);

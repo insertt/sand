@@ -1440,6 +1440,8 @@ fn native_info(req: &Request, dirs: &Dirs) -> native::Info {
         model,
         effort,
         image: None,
+        agent: None,
+        verbose: crate::log::verbose(),
         prompts: Some(dirs.history_dir(&req.name).join(native::prompts::FILE)),
     }
 }

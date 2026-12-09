@@ -1,6 +1,6 @@
 //! Draws the session in the shape of Tern's chat skin (the roles omp's
 //! transcript and composer carry, which Tern styles itself), after
-//! omp's own TUI: setup as a rail of steps that folds once the agent starts,
+//! omp's own TUI: setup as a rail of steps that folds once the agent starts (`--verbose` only),
 //! then the transcript as omp lays it out (your messages as cards, each reply
 //! a column of its text and thoughts, tools as blocks between replies, reads
 //! in a row on one line, commands as runs with their foot, the turn's usage
@@ -185,6 +185,21 @@ pub const STYLE: &str = r#"
 	max-height: 60vh;
 	overflow-y: auto;
 }
+/* The header, as omp's: the logo beside the name in large type, the versions under it. */
+[data-role='sand.header'] { padding: 28px 0 20px; text-align: center; }
+[data-role='sand.header.lockup'] { gap: 14px !important; }
+[data-role='sand.header.logo'], [data-role='sand.header.logo'] svg {
+	width: 48px !important;
+	height: 48px !important;
+	font-size: 48px !important;
+	color: var(--t1);
+}
+[data-role='sand.header.lockup'] > .sf-col { align-items: flex-start; gap: 0 !important; }
+[data-role='sand.header.wordmark'] { font: 700 36px/1.05 var(--sans); color: var(--t1); letter-spacing: -0.02em; }
+[data-role='sand.header.version'] { font: 12px/1.4 var(--sans); color: var(--t3); }
+[data-role='sand.header'] [data-role='agent.where'] { font: 12.5px/1.4 var(--sans); }
+/* The welcome card in the header (no setup log above it): just under the line of where it runs. */
+[data-role='sand.header'] > [data-role='omp.welcome'] { margin: 14px 0 0 !important; text-align: left; }
 /* The welcome card's Continue and suggested prompts: roomier than a small button. */
 [data-role='agent.starters'] { gap: 10px !important; }
 [data-role='agent.starters'] > * {
@@ -315,6 +330,10 @@ pub struct Info {
     pub effort: Option<String>,
     /// A newer image of the sandbox on its way (`new image 31%`), or ready.
     pub image: Option<crate::update::Status>,
+    /// What the agent calls itself and its version (ACP's `agentInfo`), once it starts.
+    pub agent: Option<(String, String)>,
+    /// `--verbose`: setup's log stays in the transcript.
+    pub verbose: bool,
     /// Where the sandbox's messages sent are kept, for the composer's ↑ (`prompts`).
     pub prompts: Option<std::path::PathBuf>,
 }
@@ -605,12 +624,21 @@ fn groupable_read<'a>(entry: &'a Entry, t: &Transcript) -> Option<&'a ToolCall> 
 /// reply is a column of its own and tools sit between replies rather than in
 /// them, so that Tern spaces and settles each block as its own.
 fn transcript(t: &Transcript, info: &Info) -> Vec<Node<Msg>> {
+    // Setup's log only with `--verbose`, or when it failed; otherwise the working line says how it goes.
+    let log = !t.setup.steps.is_empty() && (info.verbose || t.setup.failed());
+    let welcome = (t.entries.is_empty() && !matches!(t.turn, Turn::Setup)).then(|| welcome(t, info));
+    // Without the log between them, the welcome card sits in the header, clear of
+    // the room Tern leaves between the transcript's blocks.
     let mut nodes = Vec::new();
-    if !t.setup.steps.is_empty() {
-        nodes.push(setup(&t.setup, info));
-    }
-    if t.entries.is_empty() && !matches!(t.turn, Turn::Setup) {
-        nodes.push(welcome(t, info));
+    match welcome {
+        Some(welcome) if !log => nodes.push(header(t, info).child(welcome).into()),
+        welcome => {
+            nodes.push(header(t, info).into());
+            if log {
+                nodes.push(setup(&t.setup, info));
+            }
+            nodes.extend(welcome);
+        }
     }
     let mut blocks: Vec<Block> = Vec::new();
     // A reply is being written: until a tool, a message or a notice comes between.
@@ -787,8 +815,15 @@ fn setup(setup: &Setup, info: &Info) -> Node<Msg> {
     }
 }
 
-/// What greets the person before the first message, as omp's welcome card.
-fn welcome(t: &Transcript, info: &Info) -> Node<Msg> {
+/// What heads the transcript all session, as omp's: the agent's logo and
+/// name, its version and sand's, then where it runs.
+fn header(t: &Transcript, info: &Info) -> ui::Col<Msg> {
+    let mut version = Vec::new();
+    if let Some((name, v)) = &info.agent {
+        version.push(Span::new(format!("{name} v{v}")));
+        version.push(Span::new("  ·  "));
+    }
+    version.push(Span::new(format!("sand v{}", env!("CARGO_PKG_VERSION"))));
     let mut where_ = vec![Span::new(info.model(t)).style("accent")];
     if let Some(effort) = info.effort(t) {
         where_.push(Span::new(format!(" · {effort}")).style("accent"));
@@ -798,6 +833,30 @@ fn welcome(t: &Transcript, info: &Info) -> Node<Msg> {
     if let Some(workspace) = &info.workspace {
         where_.push(Span::new(format!("  ·  {workspace}")).style("muted"));
     }
+    ui::col()
+        .key("header")
+        .role("sand.header")
+        .align("center")
+        .gap("sm")
+        .child(
+            ui::row()
+                .key("lockup")
+                .role("sand.header.lockup")
+                .align("center")
+                .child(ui::icon(format!("app-{}", info.harness).as_str()).key("logo").role("sand.header.logo"))
+                .child(
+                    ui::col()
+                        .key("name")
+                        .child(ui::text(info.product.clone()).key("wordmark").role("sand.header.wordmark"))
+                        .child(ui::text(version).key("version").role("sand.header.version")),
+                ),
+        )
+        .child(ui::text(where_).key("where").role("agent.where"))
+}
+
+/// What greets the person before the first message, under the header: the
+/// mounts, the API and MCP servers, prompts to start with, and the keys.
+fn welcome(t: &Transcript, info: &Info) -> Node<Msg> {
     let mut facts = ui::kv().key("facts");
     for (i, mount) in info.mounts.iter().enumerate() {
         facts = facts.item(if i == 0 { "mounts" } else { "" }, Span::new(mount.clone()).style("path"));
@@ -814,20 +873,6 @@ fn welcome(t: &Transcript, info: &Info) -> Node<Msg> {
     ui::card()
         .key("welcome")
         .role("omp.welcome")
-        .child(
-            ui::row()
-                .key("lockup")
-                .role("omp.welcome.lockup")
-                .align("center")
-                .gap("sm")
-                .child(ui::icon(format!("app-{}", info.harness).as_str()).tone("accent").role("omp.welcome.logo"))
-                .child(ui::text(spans(&[(&info.product, "strong")])).role("omp.welcome.wordmark"))
-                .child(
-                    ui::text(spans(&[(&format!("in sand {}", env!("CARGO_PKG_VERSION")), "muted")]))
-                        .role("omp.welcome.version"),
-                ),
-        )
-        .child(ui::text(where_).key("where").role("agent.where"))
         .child(facts)
         .child(starters(t))
         .child(ui::text(tips).key("tips").role("omp.welcome.tip"))
@@ -2205,12 +2250,19 @@ mod tests {
             model: Some("opus".into()),
             effort: Some("high".into()),
             image: None,
+            agent: Some(("Claude Agent".into(), "0.116.0".into())),
+            verbose: true,
             prompts: None,
         }
     }
 
+    /// A region's nodes; for the transcript, those under the header that always leads it.
     fn region(view: &View<Msg>, index: usize) -> &[Node<Msg>] {
-        view.regions()[index].expect("region").child_nodes()
+        let nodes = view.regions()[index].expect("region").child_nodes();
+        match nodes.first() {
+            Some(n) if index == 0 && n.props()["role"] == "sand.header" => &nodes[1..],
+            _ => nodes,
+        }
     }
 
     fn find<'a>(nodes: &'a [Node<Msg>], role: &str) -> Option<&'a Node<Msg>> {
@@ -2245,6 +2297,33 @@ mod tests {
         assert_eq!(main[0].props()["variant"], "summary");
         assert_eq!(main[0].props()["summary"], "Set up claude-app in 12.0s · 1 steps");
         assert_eq!(main[1].props()["role"], "omp.welcome");
+
+        // Without `--verbose`, there is no log: only the header and the welcome card.
+        let quiet = Info { verbose: false, ..info() };
+        let v = view(&t, &Composer::default(), &quiet);
+        assert!(find(region(&v, 0), "sand.setup").is_none());
+        // The card sits in the header then, with no room between them.
+        let header = &v.regions()[0].unwrap().child_nodes()[0];
+        assert_eq!(header.child_nodes().last().unwrap().props()["role"], "omp.welcome");
+        // Unless setup failed.
+        t.setup.log(Line::Error("`sbx run` failed".into()), now);
+        let v = view(&t, &Composer::default(), &quiet);
+        assert!(find(region(&v, 0), "sand.setup").is_some());
+    }
+
+    #[test]
+    fn the_header_names_the_agent_and_its_version_all_session() {
+        let mut t = Transcript::default();
+        t.turn = Turn::Idle;
+        t.entries.push(Entry::User("hi".into(), vec![]));
+        let v = view(&t, &Composer::default(), &info());
+        let header = &v.regions()[0].unwrap().child_nodes()[0];
+        assert_eq!(header.props()["role"], "sand.header");
+        let wordmark = find(std::slice::from_ref(header), "sand.header.wordmark").unwrap();
+        assert_eq!(wordmark.props()["text"], "Claude Code");
+        let version = format!("{:?}", find(std::slice::from_ref(header), "sand.header.version").unwrap().props());
+        assert!(version.contains("Claude Agent v0.116.0"), "{version}");
+        assert!(version.contains(&format!("sand v{}", env!("CARGO_PKG_VERSION"))), "{version}");
     }
 
     #[test]
@@ -2656,7 +2735,7 @@ mod tests {
             updated: None,
         });
         let v = view(&t, &Composer::default(), &info());
-        let starters = find(region(&v, 0), "agent.starters").unwrap();
+        let starters = find(v.regions()[0].unwrap().child_nodes(), "agent.starters").unwrap();
         let labels: Vec<&str> = starters.child_nodes().iter().map(|b| b.props()["text"].as_str().unwrap()).collect();
         assert_eq!(labels[0], "Continue “Fix the build”");
         assert_eq!(labels.len(), 1 + SUGGESTIONS.len());

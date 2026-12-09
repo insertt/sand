@@ -620,6 +620,8 @@ mod tests {
             harness: "claude".into(),
             product: "Claude Code".into(),
             sandbox: "claude-w".into(),
+            // Setup's log shows only with `--verbose`.
+            verbose: true,
             ..Info::default()
         };
         let sf = driver::open(&mut session, &info).unwrap();
