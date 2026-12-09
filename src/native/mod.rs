@@ -684,7 +684,7 @@ mod tests {
         has(r#""target":"Delete build""#);
         has(r#""text":"rm -rf build""#);
         has("Haiku 5.5");
-        has(r#""label":"25%""#);
+        has(r#""text":"25%","key":"used""#);
         has("$0.12");
     }
 
