@@ -1025,7 +1025,10 @@ fn tool_node(key: String, tool: &ToolCall, permission: Option<&Permission>, t: &
                 // command itself is the body's code.
                 Some(summary) => node.title(verb(&tool.kind)).target(summary.to_string()).target_kind("text"),
                 None => {
-                    node.title(verb(&tool.kind)).target(target.clone()).target_kind(kind).intent(tool.title.clone())
+                    let node = node.title(verb(&tool.kind)).target(target.clone()).target_kind(kind);
+                    // Tern heads with the intent: only when it says more than the target.
+                    let title = tool.title.trim().trim_matches('`').trim();
+                    if title.is_empty() || target.contains(title) { node } else { node.intent(tool.title.clone()) }
                 }
             }
         }
@@ -1105,6 +1108,20 @@ fn tool_node(key: String, tool: &ToolCall, permission: Option<&Permission>, t: &
     node.into()
 }
 
+/// A command's output without the Markdown fence agents wrap it in
+/// (Claude Code's ```` ```console ````), language and all.
+fn unfence(text: &str) -> String {
+    let text = text.trim();
+    let Some(rest) = text.strip_prefix("```") else { return text.to_string() };
+    // The fence's language runs to the end of its line.
+    let body = match rest.split_once('\n') {
+        Some((lang, body)) if !lang.contains(char::is_whitespace) => body,
+        Some(_) => rest,
+        None => rest.trim_start_matches(|c: char| !c.is_whitespace()),
+    };
+    body.trim_end().strip_suffix("```").unwrap_or(body).trim_matches('\n').trim_end().to_string()
+}
+
 /// Whether a command's body draws the command: when the head has a
 /// description in its place, or the command takes more than a line.
 fn shows_command(tool: &ToolCall) -> bool {
@@ -1138,7 +1155,7 @@ fn run(tool: &ToolCall) -> Node<Msg> {
         let child: Node<Msg> = match content {
             // Claude Code sends the description as the content until output comes.
             ToolContent::Text(text) if tool.description.as_deref() == Some(text.trim()) => continue,
-            ToolContent::Text(text) => ui::ansi(text.trim_matches('`').trim().to_string())
+            ToolContent::Text(text) => ui::ansi(unfence(text))
                 .key(i)
                 .role("omp.tool.bash.output")
                 .follow(!tool.status.settled())
@@ -2527,6 +2544,14 @@ mod tests {
         let working = find(region(&v, 1), "omp.working").unwrap();
         let label = find(working.child_nodes(), "omp.working.label").unwrap();
         assert_eq!(label.props()["text"], "Run the tests");
+    }
+
+    #[test]
+    fn command_output_loses_its_fence() {
+        assert_eq!(unfence("```console\nok\n  done\n```"), "ok\n  done");
+        assert_eq!(unfence("```\nok\n```"), "ok");
+        assert_eq!(unfence("plain output"), "plain output");
+        assert_eq!(unfence("```console\n```"), "");
     }
 
     #[test]
