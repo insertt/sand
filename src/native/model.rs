@@ -445,6 +445,9 @@ pub struct Transcript {
     pub auto_approve: bool,
     /// While approving without asking, whether commands open in a Tern pane.
     pub auto_in_pane: bool,
+    /// sand's notifications the person has seen in the status line's bell,
+    /// by `Notice::seen`: they still count, but the bell no longer pulses.
+    pub seen_notices: Vec<String>,
     /// (tool call, host) pairs already offered, so that a tool's output
     /// sent again, or a dismissed host, is not offered twice.
     blocked_seen: HashSet<(String, String)>,
@@ -517,6 +520,7 @@ impl Default for Transcript {
             blocked: Vec::new(),
             auto_approve: false,
             auto_in_pane: false,
+            seen_notices: Vec::new(),
             blocked_seen: HashSet::new(),
             checks: Vec::new(),
             checking: HashMap::new(),

@@ -7,7 +7,8 @@
 //! closing its last reply), and in the dock the plan, a working line that
 //! stops the turn, what waits its turn, a context bar, and a floating composer
 //! with the tool waiting for permission over its editor and the status line's
-//! facts: sandbox, branch, API, MCP servers, mode, model and cost. A
+//! facts: sandbox and branch, then API, limits and MCP servers on a second
+//! line with sand's notifications at its right end, mode, model and cost. A
 //! function of the state alone: the SDK sends only what changed.
 
 use std::time::Duration;
@@ -40,13 +41,17 @@ pub const STYLE: &str = r#"
 	border-radius: 22px;
 	background: var(--card);
 	box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--t1) 12%, transparent), 0 12px 32px -20px rgba(0, 0, 0, 0.45);
+	/* One font for everything on the card: the pickers', the input's and the status line's. */
+	--sand-fs: 12.5px;
 	font-family: var(--sans);
+	font-size: var(--sand-fs);
 }
-/* The input: a size up from the transcript's text, on the card itself. */
+/* The input: in the pickers' font, on the card itself. */
 [data-role='sand.composer'] > .sf-editor {
 	min-height: calc(2 * 20px);
 	padding: 0 !important;
-	font-size: 13.5px !important;
+	font-family: var(--sans) !important;
+	font-size: var(--sand-fs) !important;
 	line-height: 20px !important;
 	--sf-lh: 20px;
 	background: transparent !important;
@@ -70,7 +75,7 @@ pub const STYLE: &str = r#"
 [data-role='sand.context.fill'] { flex-basis: 0 !important; min-width: 0; height: 100%; border-radius: 1px; background: var(--t2); }
 [data-role='sand.context.fill'][data-tone] { background: var(--tc); }
 [data-role='sand.context.rest'] { flex-basis: 0 !important; min-width: 0; }
-[data-role='sand.composer.bar'] { gap: 10px; min-width: 0; align-items: center !important; font: 12.5px/1.3 var(--sans); }
+[data-role='sand.composer.bar'] { gap: 10px; min-width: 0; align-items: center !important; font: var(--sand-fs)/1.3 var(--sans); }
 /* Every chip on one centre line: a select keeps align-self: flex-start of its own. */
 [data-role='sand.composer.bar'] > * { flex: none; align-self: center !important; margin-top: 0 !important; margin-bottom: 0 !important; }
 [data-role='sand.composer.bar'] .sf-select {
@@ -92,7 +97,7 @@ pub const STYLE: &str = r#"
 	border-radius: 999px !important;
 	background: transparent;
 	box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--t1) 13%, transparent) !important;
-	font: 12.5px/1 var(--sans) !important;
+	font: var(--sand-fs)/1 var(--sans) !important;
 	color: var(--t1);
 }
 :is([data-role='sand.composer.model'], [data-role='sand.composer.effort'], [data-role='sand.composer.mode']) .sf-select-btn:hover {
@@ -125,14 +130,30 @@ pub const STYLE: &str = r#"
 	color: var(--tc);
 }
 [data-role='sand.composer.mcp'] .sf-btn-label, [data-role='sand.composer.mcp'] .ico { color: var(--tc); }
+/* sand's notifications: a bell at the status line's right end, in the tone of
+   the most pressing one; one waiting on you pulses until it is seen to. */
+[data-role='sand.notices'] .sf-btn-label, [data-role='sand.notices'] .ico { color: var(--tc, var(--t3)); }
+[data-role='sand.notices'][data-tone='warning'] :is(.sf-menu-trigger, .sf-btn) {
+	border-radius: 999px !important;
+	animation: sand-pulse 1.6s ease-in-out infinite;
+}
+@keyframes sand-pulse {
+	0%, 100% { box-shadow: 0 0 0 1px color-mix(in srgb, var(--tc) 55%, transparent); }
+	50% { box-shadow: 0 0 0 4px color-mix(in srgb, var(--tc) 25%, transparent); }
+}
+/* The status line: where the session runs, then the API, its limits and the MCP servers. */
 [data-role='sand.composer.facts'] {
-	gap: 4px 16px;
+	gap: 4px;
 	padding: 6px 4px 0;
 	border-top: 1px solid color-mix(in srgb, var(--t1) 8%, transparent);
-	font: 12px/1.3 var(--mono);
+	font: var(--sand-fs)/1.3 var(--sans);
 	color: var(--t3);
 }
-[data-role='sand.composer.usage'] { font: 13.5px/1 var(--mono); color: var(--t3); }
+[data-role='sand.composer.facts.line'] { gap: 4px 16px; }
+/* The notifications at the line's right end, however the rest wraps. */
+[data-role='sand.notices'] { margin-left: auto !important; }
+[data-role='sand.composer.facts'] :is(.sf-btn, .sf-btn-label, .sf-menu-trigger, .sf-text) { font: inherit !important; }
+[data-role='sand.composer.usage'] { font: var(--sand-fs)/1 var(--sans); color: var(--t3); }
 /* Send and stop: a round button at the bar's end. */
 :is([data-role='sand.composer.send'], [data-role='sand.composer.stop']) {
 	width: 34px;
@@ -306,6 +327,8 @@ pub enum Msg {
     AutoApprove,
     /// The status's "new image ready": offer the restart on it again.
     OfferImage,
+    /// The bell opened: its notifications that waited on the person are read.
+    SeenNotices(Vec<String>),
 }
 
 /// What the session runs in: what the status line shows besides the agent's own facts.
@@ -2039,8 +2062,9 @@ fn fact(key: &str, icon: &str, text: String, tone: &str, title: String) -> Node<
     ui::row().key(key).gap("xs").align("center").title(title).child(icon).child(text).into()
 }
 
-/// The status line's facts about where the session runs, on a line of their
-/// own under the bar: they wrap rather than give way, however long the chips.
+/// The status line under the bar, on two lines that wrap rather than give
+/// way, however long the chips: where the session runs, its API and MCP
+/// servers, then the subscription's limits and sand's notifications.
 fn facts(t: &Transcript, info: &Info) -> Node<Msg> {
     let mut facts = Vec::new();
     let state = match t.turn {
@@ -2086,6 +2110,8 @@ fn facts(t: &Transcript, info: &Info) -> Node<Msg> {
         let title = info.api_host.clone().unwrap_or_else(|| "The agent's API".to_string());
         facts.push(fact("api", "globe", text, tone, title));
     }
+    facts.push(mcp_menu(&info.mcp));
+    let mut limits_line = Vec::new();
     if let Some(limits) = &t.limits {
         for (key, label, used, title) in [
             ("limit5h", "5h", limits.five_hour, "Share of the 5-hour subscription limit used"),
@@ -2099,29 +2125,117 @@ fn facts(t: &Transcript, info: &Info) -> Node<Msg> {
             } else {
                 "success"
             };
-            facts.push(fact(key, "history", format!("{label} {}%", used.round()), tone, title.to_string()));
+            limits_line.push(fact(key, "history", format!("{label} {}%", used.round()), tone, title.to_string()));
         }
     }
-    facts.push(mcp_menu(&info.mcp));
+    limits_line.push(notices_menu(&notices(t, info)));
+    let line = |key: &str, children: Vec<Node<Msg>>| {
+        ui::row().key(key).role("sand.composer.facts.line").align("center").wrap(true).children(children)
+    };
+    ui::col()
+        .key("facts")
+        .role("sand.composer.facts")
+        .child(line("where", facts))
+        .child(line("limits", limits_line))
+        .into()
+}
+
+/// One of sand's own notifications, in the status line's bell.
+#[derive(Clone, Debug, PartialEq)]
+struct Notice {
+    /// The menu row's id, which `action` sends.
+    id: &'static str,
+    icon: &'static str,
+    text: String,
+    detail: String,
+    /// Waiting on the person: the bell turns amber and pulses until it is
+    /// opened, which marks it seen under this key.
+    pressing: bool,
+    seen: &'static str,
+    /// What clicking it does; `None` for news that asks nothing.
+    msg: Option<Msg>,
+}
+
+/// sand's notifications, the most pressing first; one already seen in the
+/// bell no longer presses.
+fn notices(t: &Transcript, info: &Info) -> Vec<Notice> {
+    let mut notices = Vec::new();
     if let Some(image) = &info.image {
-        facts.push(if image.ready {
-            // Ready: a button that offers the restart again, after "Later" or a card scrolled away.
-            ui::button(image.text.clone())
-                .key("image")
-                .role("sand.image")
-                .icon("download")
-                .tone("accent")
-                .variant("quiet")
-                .size("sm")
-                .title("A newer nightly image of the sandbox is ready (click to restart on it)")
-                .on_click(Msg::OfferImage)
-                .into()
+        notices.push(if image.ready {
+            Notice {
+                id: "image",
+                icon: "download",
+                text: "A newer sandbox image is ready".to_string(),
+                detail: "Click to restart sand on it".to_string(),
+                pressing: true,
+                seen: "image-ready",
+                msg: Some(Msg::OfferImage),
+            }
         } else {
-            let title = "A newer nightly image of the sandbox, downloading in the background".to_string();
-            fact("image", "download", image.text.clone(), "accent", title)
+            Notice {
+                id: "image",
+                icon: "download",
+                text: format!("Downloading a newer sandbox image ({})", image.text),
+                detail: "Keep working: you are asked once it is ready".to_string(),
+                pressing: false,
+                seen: "image-download",
+                msg: None,
+            }
         });
     }
-    ui::row().key("facts").role("sand.composer.facts").align("center").wrap(true).children(facts).into()
+    for notice in &mut notices {
+        notice.pressing &= !t.seen_notices.iter().any(|seen| seen == notice.seen);
+    }
+    notices.sort_by_key(|n| !n.pressing);
+    notices
+}
+
+/// The bell at the status line's right end: how many notifications there
+/// are, each a row of its menu, the ones that do something clickable. It
+/// pulses while one waits on the person unseen; opening it marks them seen.
+fn notices_menu(notices: &[Notice]) -> Node<Msg> {
+    let tone = if notices.iter().any(|n| n.pressing) {
+        "warning"
+    } else if notices.is_empty() {
+        "muted"
+    } else {
+        "accent"
+    };
+    let mut menu = ui::menu()
+        .key("notices")
+        .role("sand.notices")
+        .tone(tone)
+        .icon("bell")
+        .trigger("quiet")
+        .size("sm")
+        .align("end")
+        .title(match notices.len() {
+            0 => "No notifications from sand".to_string(),
+            1 => "1 notification from sand".to_string(),
+            n => format!("{n} notifications from sand"),
+        })
+        .item(ui::MenuEntry::header("Notifications"));
+    if !notices.is_empty() {
+        menu = menu.text(notices.len().to_string());
+    }
+    let unseen: Vec<String> = notices.iter().filter(|n| n.pressing).map(|n| n.seen.to_string()).collect();
+    if !unseen.is_empty() {
+        menu = menu.on_toggle(move |_| Msg::SeenNotices(unseen.clone()));
+    }
+    if notices.is_empty() {
+        menu = menu.item(ui::MenuItem::new("none", "Nothing new").icon("check").disabled(true));
+    }
+    for notice in notices {
+        let mut row = ui::MenuItem::new(notice.id, notice.text.clone()).icon(notice.icon).detail(notice.detail.clone());
+        if notice.msg.is_none() {
+            row = row.disabled(true);
+        }
+        menu = menu.item(row);
+        if let Some(msg) = &notice.msg {
+            menu = menu.on_action(notice.id, msg.clone());
+        }
+    }
+    menu.into()
 }
 
 /// The MCP servers: a plug, then their worst state as a mark after the count,
@@ -2288,7 +2402,7 @@ mod tests {
         let working = find(region(&v, 1), "omp.working").expect("a working line");
         assert_eq!(find(working.child_nodes(), "omp.working.label").unwrap().props()["text"], "Starting the sandbox");
         let facts = find(region(&v, 1), "sand.composer.facts").unwrap();
-        assert_eq!(facts.child_nodes()[0].child_nodes()[1].props()["text"], "setting up");
+        assert_eq!(facts.child_nodes()[0].child_nodes()[0].child_nodes()[1].props()["text"], "setting up");
 
         t.setup.finish(now + Duration::from_secs(12));
         t.turn = Turn::Idle;
@@ -2366,17 +2480,28 @@ mod tests {
         let mut t = Transcript::default();
         let mut info = info();
         let kind = |t: &Transcript, info: &Info| {
+            // Line by line: the API on the first, the limits on the second.
             let tree = facts(t, info);
             tree.child_nodes()
                 .iter()
-                .map(|n| format!("{:?}", n.child_nodes().iter().map(|c| c.props().clone()).collect::<Vec<_>>()))
+                .map(|line| {
+                    let shown = line.child_nodes().iter().map(|n| {
+                        format!("{:?}", n.child_nodes().iter().map(|c| c.props().clone()).collect::<Vec<_>>())
+                    });
+                    shown.collect::<String>() + "\n"
+                })
                 .collect::<String>()
         };
-        assert!(kind(&t, &info).contains("API ✓") && !kind(&t, &info).contains("5h"));
+        let shown = kind(&t, &info);
+        let (first, second) = shown.split_once('\n').unwrap();
+        assert!(first.contains("API ✓") && !shown.contains("5h"));
+        assert!(!second.contains("API"), "the API stays on the first line");
         let meta = json!({"_claude/rateLimit": {"rateLimitType": "five_hour", "utilization": 0.8}});
         t.apply(&json!({"sessionUpdate": "usage_update", "used": 1, "size": 2, "_meta": meta}), Instant::now());
         let shown = kind(&t, &info);
-        assert!(shown.contains("Subscription ✓") && shown.contains("5h 80%") && !shown.contains("7d"));
+        let (first, second) = shown.split_once('\n').unwrap();
+        assert!(first.contains("Subscription ✓") && !first.contains("5h"));
+        assert!(second.contains("5h 80%") && !shown.contains("7d"), "the limits alone on the second line");
         info.vertex = true;
         assert!(kind(&t, &info).contains("API (Vertex) ✓"));
     }
@@ -2488,14 +2613,18 @@ mod tests {
         assert_eq!(find(context.child_nodes(), "sand.context.used").unwrap().props()["text"], "40%");
         assert_eq!(find(context.child_nodes(), "sand.context.size").unwrap().props()["text"], "200k");
         assert_eq!(find(context.child_nodes(), "sand.context.fill").unwrap().props()["grow"], 0.4);
-        let facts = find(dock, "sand.composer.facts").unwrap();
-        assert_eq!(facts.props()["wrap"], true);
+        let lines = find(dock, "sand.composer.facts").unwrap().child_nodes();
+        assert_eq!(lines.len(), 2, "where it runs with its API and MCP servers, then limits and notifications");
+        let (facts, second) = (&lines[0], &lines[1]);
+        assert_eq!((facts.props()["wrap"].clone(), second.props()["wrap"].clone()), (json!(true), json!(true)));
+        assert_eq!(second.child_nodes().len(), 1, "no limits: the bell alone");
         let place = &facts.child_nodes()[0];
         let texts: Vec<&str> =
             place.child_nodes().iter().map(|f| f.child_nodes()[1].props()["text"].as_str().unwrap()).collect();
         assert_eq!(texts, ["claude-app", "main"], "the sandbox and its branch, on one line");
         assert_eq!(place.child_nodes()[1].child_nodes()[1].props()["tone"], "success");
         assert_eq!(facts.child_nodes()[1].child_nodes()[1].props()["text"], "~/src/app");
+        assert_eq!(facts.child_nodes().len(), 4);
         assert_eq!(facts.child_nodes()[2].child_nodes()[1].props()["tone"], "success");
         let mcp = facts.child_nodes()[3].props();
         assert_eq!(facts.child_nodes()[3].kind(), "menu");
@@ -2805,7 +2934,7 @@ mod tests {
     }
 
     #[test]
-    fn a_newer_image_is_offered_in_a_card_and_shown_in_the_status() {
+    fn a_newer_image_is_offered_in_a_card_and_shown_in_the_notifications() {
         let mut t = Transcript::default();
         t.turn = Turn::Working;
         t.confirms = vec![super::super::Confirm::new(
@@ -2823,26 +2952,42 @@ mod tests {
             (answers[0].props()["text"].as_str(), answers[1].props()["text"].as_str()),
             (Some("Download"), Some("Skip this build"))
         );
-        let facts = find(region(&v, 1), "sand.composer.facts").expect("the status facts");
-        assert!(
-            facts.child_nodes().iter().any(|f| f
-                .props()
-                .get("title")
-                .and_then(|t| t.as_str())
-                .is_some_and(|t| t.contains("newer")))
+        // Its download is a notification in the bell, which nothing pulses for yet.
+        let lines = find(region(&v, 1), "sand.composer.facts").expect("the status facts").child_nodes();
+        let bell = lines[1].child_nodes().last().expect("the bell, last on the second line");
+        assert_eq!(
+            (bell.props()["role"].as_str(), bell.props()["tone"].as_str()),
+            (Some("sand.notices"), Some("accent"))
         );
+        assert_eq!(bell.props()["text"], "1");
+        let row = &bell.props()["items"][1];
+        assert!(row["label"].as_str().unwrap().contains("new image 31%"));
+        assert_eq!(row["disabled"], true, "a download under way asks nothing");
     }
 
     #[test]
-    fn a_ready_image_is_a_button_that_offers_the_restart_again() {
+    fn a_ready_image_is_a_notification_that_offers_the_restart_again() {
         let mut info = info();
         info.image = Some(crate::update::Status { text: "new image ready".into(), ready: true });
         let v = view(&Transcript::default(), &Composer::default(), &info);
-        let button = find(region(&v, 1), "sand.image").expect("the image button");
-        assert_eq!(button.props()["text"], "new image ready");
-        info.image = Some(crate::update::Status { text: "new image 31%".into(), ready: false });
+        let bell = find(region(&v, 1), "sand.notices").expect("the bell");
+        assert_eq!(bell.props()["tone"], "warning", "waiting on the person: amber, and it pulses");
+        let row = &bell.props()["items"][1];
+        assert_eq!((row["id"].as_str(), row.get("disabled")), (Some("image"), None));
+        assert!(find(region(&v, 2), "sand.image").is_none(), "nothing at the top right");
+        // Opened once, it is read: still one notification, no longer pulsing.
+        let mut t = Transcript::default();
+        t.seen_notices.push("image-ready".into());
+        let v = view(&t, &Composer::default(), &info);
+        let bell = find(region(&v, 1), "sand.notices").expect("the bell");
+        assert_eq!((bell.props()["tone"].as_str(), bell.props()["text"].as_str()), (Some("accent"), Some("1")));
+        assert!(bell.props()["items"][1].get("disabled").is_none(), "read, it still offers the restart");
+        // With nothing to tell, the bell stays, muted, and says so.
+        info.image = None;
         let v = view(&Transcript::default(), &Composer::default(), &info);
-        assert!(find(region(&v, 1), "sand.image").is_none(), "a download under way is no button");
+        let bell = find(region(&v, 1), "sand.notices").expect("the bell");
+        assert_eq!((bell.props()["tone"].as_str(), bell.props().get("text")), (Some("muted"), None));
+        assert_eq!(bell.props()["items"][1]["disabled"], true);
     }
 
     #[test]

@@ -602,9 +602,10 @@ nightly_updates = "auto"   # download it in the background without asking
 nightly_updates = "off"    # do not look
 ```
 
-The download runs while you keep working; in a native Tern session the status
-row shows its progress. Once the image is loaded, a card asks whether to
-restart sand on it. **Restart now** stops the agent and runs sand again with
+The download runs while you keep working; in a native Tern session the bell
+at the right end of the status line lists its progress, and once the image is
+ready it turns amber and pulses (click the notification to be asked again).
+Once the image is loaded, a card asks whether to restart sand on it. **Restart now** stops the agent and runs sand again with
 the same arguments, which recreates the sandbox from the new image. The mounts,
 MCP servers and conversation history are kept; anything you installed in the
 sandbox by hand is lost. **Later** leaves the session alone, and the next
@@ -659,9 +660,12 @@ ACP server in the sandbox and becomes its client:
 - the composer stays at the bottom of the pane, under a context bar (the share
   used and the window size, on a hairline that fills), and shows what the
   status line shows: the model and its reasoning
-  effort, the permission mode and the session's cost, and on a line under
-  them the sandbox with its git branch, whether the agent's API is reachable,
-  and the MCP servers: green when all are connected, a warning or failed mark
+  effort, the permission mode and the session's cost, all in one font with
+  the editor; on a line under them the sandbox with its git branch, whether
+  the agent's API is reachable and the MCP servers, and on a second line the
+  subscription's limits and, at its right end, a bell with sand's
+  notifications (one waiting on you pulses until you open the bell). The MCP
+  servers show green when all are connected, a warning or failed mark
   when one needs attention or failed, and each server's state in a dropdown. The
   model, effort and mode chips are pickers of the choices the agent offers
   (Shift+Tab also steps through the modes, and a mode other than the default

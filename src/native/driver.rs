@@ -1235,6 +1235,13 @@ impl Driver {
             }
             Msg::DismissNotes => self.t.notes.clear(),
             Msg::OfferImage => crate::update::offer_again(),
+            Msg::SeenNotices(seen) => {
+                for key in seen {
+                    if !self.t.seen_notices.contains(&key) {
+                        self.t.seen_notices.push(key);
+                    }
+                }
+            }
             Msg::Network(id, option) => {
                 if let Some(answers) = &self.approvals {
                     let _ = answers.send(Answered::Approval(id.clone(), option));
@@ -1722,6 +1729,14 @@ mod tests {
         d.msg(Msg::Network("a1".into(), "once".into()));
         assert_eq!(answered.recv().unwrap(), Answered::Approval("a1".into(), "once".into()));
         assert!(d.t.network.is_empty());
+    }
+
+    #[test]
+    fn opening_the_bell_marks_its_notifications_seen_once() {
+        let mut d = idle();
+        d.msg(Msg::SeenNotices(vec!["image-ready".into()]));
+        d.msg(Msg::SeenNotices(vec!["image-ready".into()]));
+        assert_eq!(d.t.seen_notices, ["image-ready"]);
     }
 
     #[test]
