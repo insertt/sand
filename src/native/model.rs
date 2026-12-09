@@ -689,10 +689,8 @@ const HOST_TOOLS: [&str; 5] = ["host_run", "host_capture", "host_stop", "tern_ls
 /// The host tool `name` calls, from Claude Code's `mcp__<server>__<tool>`
 /// or the ACP adapter's `<server>: <tool>` title, for a server of sand's.
 fn host_tool(name: &str) -> Option<&'static str> {
-    let (server, tool) = name
-        .strip_prefix("mcp__")
-        .and_then(|rest| rest.split_once("__"))
-        .or_else(|| name.split_once(": "))?;
+    let (server, tool) =
+        name.strip_prefix("mcp__").and_then(|rest| rest.split_once("__")).or_else(|| name.split_once(": "))?;
     if server != "sand" && !server.starts_with("sand-") && !server.starts_with("sand_") {
         return None;
     }

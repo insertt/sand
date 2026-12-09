@@ -1323,9 +1323,11 @@ fn tool_node(key: String, tool: &ToolCall, permission: Option<&Permission>, t: &
     for (i, content) in tool.content.iter().enumerate() {
         let child: Node<Msg> = match content {
             // A host tool's reply is output, drawn as a command's is.
-            ToolContent::Text(text) if tool.host.is_some() => {
-                ui::ansi(host_output(&unfence(text)).1.to_string()).key(i).role("omp.tool.bash.output").preview(10).into()
-            }
+            ToolContent::Text(text) if tool.host.is_some() => ui::ansi(host_output(&unfence(text)).1.to_string())
+                .key(i)
+                .role("omp.tool.bash.output")
+                .preview(10)
+                .into(),
             ToolContent::Text(text) => ui::md(text.clone()).key(i).into(),
             ToolContent::Diff { path, old, new } => {
                 ui::diff().key(i).path(path.clone()).prop("hunks", hunks(old.as_deref(), new)).into()
@@ -2590,7 +2592,8 @@ mod tests {
         let (mut t, now) = (Transcript::default(), Instant::now());
         t.turn = Turn::Idle;
         t.prompt(&super::super::model::Prompt::text("test it on the host"), now);
-        let ran = "Ran `cargo test` in /w on the user's computer (id \"run-1\"), exited with status 101.\nerror: 1 failed";
+        let ran =
+            "Ran `cargo test` in /w on the user's computer (id \"run-1\"), exited with status 101.\nerror: 1 failed";
         t.apply(
             &json!({"sessionUpdate": "tool_call", "toolCallId": "t1", "name": "mcp__sand__host_run",
                 "title": "sand: host_run", "kind": "other", "status": "completed",
@@ -2609,7 +2612,11 @@ mod tests {
         let run_tool = &main[1];
         // The head names the tool and reads its reason; the command and output are the body's.
         assert_eq!(
-            (run_tool.props()["title"].as_str(), run_tool.props()["target"].as_str(), run_tool.props()["frame"].as_str()),
+            (
+                run_tool.props()["title"].as_str(),
+                run_tool.props()["target"].as_str(),
+                run_tool.props()["frame"].as_str()
+            ),
             (Some("Host run"), Some("Run the tests on the host."), Some("inline"))
         );
         assert_eq!(run_tool.props()["command"], "cargo test");
@@ -2798,7 +2805,8 @@ mod tests {
         let v = view(&t, &Composer::default(), &info());
         assert!(find(region(&v, 2), "sand.auto").is_none(), "nothing at the top right");
         let bar = find(region(&v, 1), "sand.composer.bar").unwrap();
-        let roles: Vec<_> = bar.child_nodes().iter().map(|n| n.props().get("role").and_then(|r| r.as_str()).unwrap_or("")).collect();
+        let roles: Vec<_> =
+            bar.child_nodes().iter().map(|n| n.props().get("role").and_then(|r| r.as_str()).unwrap_or("")).collect();
         let at = roles.iter().position(|r| *r == "sand.composer.mode").unwrap();
         assert_eq!(roles[at + 1], "sand.auto");
         let toggle = bar.child_nodes()[at + 1].props();
@@ -2943,7 +2951,8 @@ mod tests {
         assert_eq!(props["current"], json!(["fedcba654321"]));
         // One directory: no column for it.
         assert_eq!(props["columns"].as_array().unwrap().len(), 1);
-        let actions: Vec<&str> = props["actions"].as_array().unwrap().iter().map(|a| a["id"].as_str().unwrap()).collect();
+        let actions: Vec<&str> =
+            props["actions"].as_array().unwrap().iter().map(|a| a["id"].as_str().unwrap()).collect();
         assert_eq!(actions, ["close", "resume"]);
 
         t.picker.as_mut().unwrap().query = "nothing".into();
