@@ -22,7 +22,7 @@ use super::commands::{self, Builtin};
 use super::composer::Composer;
 use super::files;
 use super::model::{
-    Approval, Entry, Image, Mode, Prompt, Question, SessionEntry, SessionPicker, Setting, Transcript, Turn,
+    Approval, Entry, Image, Mode, ModelMenu, Prompt, Question, SessionEntry, SessionPicker, Setting, Transcript, Turn,
 };
 use super::prompts;
 use super::view::{Completion, EDITOR, Info, Msg, STYLE, completions, view};
@@ -253,7 +253,12 @@ impl Driver {
                             return Ok(());
                         }
                     } else {
+                        let open = self.t.model_menu.is_some();
                         self.key(&key);
+                        // The model menu closed from the keys: the composer has them back.
+                        if open && self.t.model_menu.is_none() {
+                            session.focus(sf, Some(EDITOR))?;
+                        }
                     }
                 }
                 Some(Input::Msg(Msg::Focus, _)) => {
@@ -262,8 +267,10 @@ impl Driver {
                 }
                 Some(Input::Msg(msg, _)) => {
                     self.msg(msg);
-                    // A click on a button never leaves the composer without the keys.
-                    session.focus(sf, Some(EDITOR))?;
+                    // A click on a button never leaves the composer without the keys,
+                    // but the model menu takes them while open, for its search.
+                    let field = if self.t.model_menu.is_some() { None } else { Some(EDITOR) };
+                    session.focus(sf, field)?;
                 }
                 Some(Input::Event(event)) => {
                     if !self.event(&event, session.surface_id(sf)) {
@@ -650,15 +657,16 @@ impl Driver {
                     return;
                 };
                 picker.loading = false;
+                picker.listed_at = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .ok()
+                    .and_then(|d| i64::try_from(d.as_secs()).ok());
                 match result {
                     Ok(result) => {
                         picker.sessions = result["sessions"]
                             .as_array()
                             .map(|all| all.iter().filter_map(SessionEntry::parse).collect())
                             .unwrap_or_default();
-                        if picker.sessions.is_empty() {
-                            picker.error = Some("No sessions yet in this project".to_string());
-                        }
                     }
                     Err(err) => {
                         let product = &self.info.product;
@@ -849,7 +857,8 @@ impl Driver {
     fn builtin(&mut self, command: Builtin) {
         match command {
             Builtin::Sessions | Builtin::Resume(None) => {
-                self.t.picker = Some(SessionPicker { loading: true, ..SessionPicker::default() });
+                let current = self.session.clone();
+                self.t.picker = Some(SessionPicker { loading: true, current, ..SessionPicker::default() });
                 let cwd = self.cwd();
                 let sent = self.client().map(|c| c.list_sessions(&cwd));
                 self.check(sent);
@@ -1115,18 +1124,83 @@ impl Driver {
         }
     }
 
+    /// The session picker's keys: its search, the highlight, Enter and Esc.
     fn picker_key(&mut self, key: &Key) {
         let Some(picker) = self.t.picker.as_mut() else { return };
-        let count = picker.sessions.len();
         if key.is("escape") || key.is("ctrl+c") {
             self.t.picker = None;
+        } else if key.is("up") || key.is("ctrl+p") {
+            picker.step(-1);
+        } else if key.is("down") || key.is("ctrl+n") {
+            picker.step(1);
+        } else if key.is("enter") {
+            if let Some(session) = picker.chosen().cloned() {
+                self.resume(session);
+            }
+        } else if key.is("backspace") {
+            picker.query.pop();
+            picker.selected = 0;
+        } else if key.is("ctrl+u") || key.is("ctrl+backspace") || key.is("alt+backspace") {
+            picker.query.clear();
+            picker.selected = 0;
+        } else if let Some(text) = key.typed().or(key.is("space").then_some(" ")) {
+            picker.query.push_str(text);
+            picker.selected = 0;
+        }
+    }
+
+    /// The session the picker's item `item` names: its id, or a node id ending in it.
+    fn picked(&self, item: &str) -> Option<(usize, SessionEntry)> {
+        let picker = self.t.picker.as_ref()?;
+        picker.matches().iter().enumerate().find_map(|(row, (i, _))| {
+            let session = &picker.sessions[*i];
+            let id = session.id.as_str();
+            (item == id || item.strip_suffix(id).is_some_and(|rest| rest.ends_with('.')))
+                .then(|| (row, session.clone()))
+        })
+    }
+
+    /// The model picker's menu opened, highlighting the current model, or closed.
+    fn open_model_menu(&mut self, open: bool) {
+        if !open {
+            self.t.model_menu = None;
+            return;
+        }
+        if self.t.model_menu.is_some() {
+            return;
+        }
+        let (choices, current) = self.t.choices(Setting::Model);
+        let active = choices.iter().position(|(value, _)| Some(value) == current.as_ref()).unwrap_or(0);
+        self.t.model_menu = Some(ModelMenu { query: String::new(), active });
+    }
+
+    /// The keys while the model menu is open: typing searches, the arrows
+    /// move the highlight, Enter picks it and Escape closes.
+    fn model_menu_key(&mut self, key: &Key) {
+        let matches = self.t.model_matches();
+        let count = matches.len();
+        let Some(menu) = self.t.model_menu.as_mut() else { return };
+        if key.is("escape") || key.is("ctrl+c") {
+            self.t.model_menu = None;
         } else if key.is("up") && count > 0 {
-            picker.selected = (picker.selected + count - 1) % count;
+            menu.active = (menu.active + count - 1) % count;
         } else if key.is("down") && count > 0 {
-            picker.selected = (picker.selected + 1) % count;
-        } else if key.is("enter") && count > 0 {
-            let session = picker.sessions[picker.selected.min(count - 1)].clone();
-            self.resume(session);
+            menu.active = (menu.active + 1) % count;
+        } else if key.is("enter") || key.is("tab") {
+            let picked = matches.into_iter().nth(menu.active.min(count.saturating_sub(1))).map(|(value, _)| value);
+            self.t.model_menu = None;
+            if let Some(value) = picked {
+                self.pick(Setting::Model, &value);
+            }
+        } else if key.is("backspace") {
+            menu.query.pop();
+            menu.active = 0;
+        } else if key.is("ctrl+u") || key.is("ctrl+backspace") || key.is("alt+backspace") {
+            menu.query.clear();
+            menu.active = 0;
+        } else if let Some(text) = key.typed().or(key.is("space").then_some(" ")) {
+            menu.query.push_str(text);
+            menu.active = 0;
         }
     }
 
@@ -1198,16 +1272,29 @@ impl Driver {
                 self.t.folds.insert(key, collapsed);
             }
             Msg::Choose(choice) => self.choose(Some(choice)),
-            Msg::Pick(setting, value) => self.pick(setting, &value),
+            Msg::Pick(setting, value) => {
+                if setting == Setting::Model {
+                    self.t.model_menu = None;
+                }
+                self.pick(setting, &value);
+            }
+            Msg::ModelMenu(open) => self.open_model_menu(open),
             Msg::Complete(index) => self.accept(index, true),
-            Msg::Session(index) => {
-                if let Some(session) = self.t.picker.as_ref().and_then(|p| p.sessions.get(index)).cloned() {
+            Msg::Session(item) => {
+                if let Some((_, session)) = self.picked(&item) {
                     self.resume(session);
                 }
             }
-            Msg::HoverSession(index) => {
-                if let Some(picker) = self.t.picker.as_mut() {
-                    picker.selected = index;
+            Msg::HoverSession(item) => {
+                if let Some((row, _)) = self.picked(&item)
+                    && let Some(picker) = self.t.picker.as_mut()
+                {
+                    picker.selected = row;
+                }
+            }
+            Msg::ResumeChosen => {
+                if let Some(session) = self.t.picker.as_ref().and_then(SessionPicker::chosen).cloned() {
+                    self.resume(session);
                 }
             }
             Msg::ClosePicker => self.t.picker = None,
@@ -1333,6 +1420,9 @@ impl Driver {
         }
         if self.t.picker.is_some() {
             return self.picker_key(key);
+        }
+        if self.t.model_menu.is_some() {
+            return self.model_menu_key(key);
         }
         let completions = self.completions();
         if !completions.is_empty() {
@@ -1505,6 +1595,40 @@ mod tests {
 
     fn ctrl(name: &str) -> Key {
         Key { ctrl: true, ..Key::named(name) }
+    }
+
+    #[test]
+    fn the_model_menu_searches_from_the_keys_and_leaves_the_draft_alone() {
+        let mut d = idle();
+        d.t.set_options(&serde_json::json!([
+            {"id": "model", "category": "model", "currentValue": "opus",
+             "options": [{"value": "sonnet", "name": "Sonnet 5.5"}, {"value": "opus", "name": "Opus 5.5"},
+                         {"value": "haiku", "name": "Haiku 5.5"}]}]));
+        // Opening highlights the current model.
+        d.msg(Msg::ModelMenu(true));
+        assert_eq!(d.t.model_menu.as_ref().map(|m| m.active), Some(1));
+        for ch in ["H", "a"] {
+            d.key(&Key { text: Some(ch.into()), ..Key::named(ch.to_lowercase()) });
+        }
+        assert_eq!(d.t.model_menu.as_ref().map(|m| m.query.as_str()), Some("Ha"));
+        assert_eq!(d.t.model_matches(), vec![("haiku".to_string(), "Haiku 5.5".to_string())]);
+        assert!(d.composer.is_empty());
+        d.key(&Key::named("backspace"));
+        d.key(&Key::named("backspace"));
+        assert_eq!(d.t.model_matches().len(), 3);
+        // Words match anywhere, in any order.
+        for ch in ["5", " ", "s", "o"] {
+            d.key(&Key { text: Some(ch.into()), ..Key::named(if ch == " " { "space" } else { ch }) });
+        }
+        assert_eq!(d.t.model_matches(), vec![("sonnet".to_string(), "Sonnet 5.5".to_string())]);
+        d.key(&Key::named("escape"));
+        assert!(d.t.model_menu.is_none());
+        // Enter picks and closes; the keys are the composer's again.
+        d.msg(Msg::ModelMenu(true));
+        d.key(&Key::named("enter"));
+        assert!(d.t.model_menu.is_none());
+        d.key(&Key { text: Some("x".into()), ..Key::named("x") });
+        assert!(d.t.model_menu.is_none());
     }
 
     #[test]

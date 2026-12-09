@@ -104,24 +104,24 @@ pub const STYLE: &str = r#"
 	background: color-mix(in srgb, var(--t1) 6%, transparent);
 }
 [data-role='sand.composer.bar'] .sf-select-label { display: none; }
-/* The effort pill holds Tern's ring and a borderless picker. */
-.sf-row[data-role='sand.composer.effort'] {
-	height: 28px !important;
-	min-height: 0 !important;
-	box-sizing: border-box;
-	align-items: center !important;
-	padding: 0 4px 0 10px !important;
-	gap: 2px !important;
-}
-.sf-row[data-role='sand.composer.effort'] .sf-select { height: 26px; }
-.sf-row[data-role='sand.composer.effort'] .sf-select-btn {
-	height: 26px !important;
-	padding: 0 8px 0 6px !important;
+/* The effort: Tern's ring over the start of its picker's pill, which stays
+   one button; with nothing to pick, the row itself is the pill. */
+.sf-row[data-role='sand.composer.effort'] { position: relative; }
+[data-role='sand.composer.effort'] .sf-effort { width: 16px; height: 16px; flex: none; }
+.sf-row[data-role='sand.composer.effort']:has(.sf-select) {
+	padding: 0 !important;
 	box-shadow: none !important;
 	background: transparent !important;
-	font: 12.5px/1 var(--sans) !important;
 }
-[data-role='sand.composer.effort'] .sf-effort { width: 16px; height: 16px; }
+.sf-row[data-role='sand.composer.effort']:has(.sf-select) .sf-effort {
+	position: absolute;
+	left: 10px;
+	top: 50%;
+	transform: translateY(-50%);
+	pointer-events: none;
+	z-index: 1;
+}
+.sf-row[data-role='sand.composer.effort']:has(.sf-select) .sf-select-btn { padding-left: 33px !important; }
 /* A mode other than the default: a pill tinted in its tone. */
 [data-role='sand.composer.mode'][data-tone] .sf-select-btn,
 [data-role='sand.composer.mode'][data-tone].sf-row {
@@ -287,11 +287,16 @@ pub enum Msg {
     Choose(usize),
     /// A choice picked in the model or effort chip.
     Pick(Setting, String),
+    /// The model picker's menu opened (`true`) or closed.
+    ModelMenu(bool),
     /// A click on a completion of the draft.
     Complete(usize),
-    /// A session picked in the session picker, or highlighted there.
-    Session(usize),
-    HoverSession(usize),
+    /// A session picked in the session picker, or highlighted there (the
+    /// picker's item: the session's id).
+    Session(String),
+    HoverSession(String),
+    /// The session picker's Resume: the highlighted session.
+    ResumeChosen,
     ClosePicker,
     /// Native editing: UTF-16 `[from, to)` of the draft replaced with `text`.
     Edit {
@@ -540,43 +545,94 @@ fn preview(image: &Image) -> Node<Msg> {
         .into()
 }
 
-/// The sessions `/sessions` and `/resume` offer, newest first as the agent lists them.
+/// The sessions `/sessions` and `/resume` offer, newest first as the agent
+/// lists them, in Tern's picker sheet: sand owns the search, which the keys
+/// type into, and the highlight.
 fn session_picker(picker: &SessionPicker, info: &Info) -> Node<Msg> {
-    let empty = match (&picker.error, picker.loading) {
-        (Some(error), _) => error.clone(),
-        (None, true) => format!("Asking {} for its sessions…", info.product),
-        (None, false) => "No sessions".to_string(),
-    };
-    let items = picker.sessions.iter().enumerate().map(|(i, session)| {
-        let mut detail = Vec::new();
-        detail.extend(session.updated.as_deref().map(|u| u.replace('T', " ").chars().take(16).collect::<String>()));
-        detail.extend(session.cwd.clone());
-        ui::item(session.label())
-            .key(format!("s{i}"))
-            .icon("history")
-            .detail(detail.join(" · "))
-            .value(session.id.chars().take(8).collect::<String>())
+    let matches = picker.matches();
+    // A directory column only when the sessions are not all in one.
+    let cwds: std::collections::BTreeSet<_> = picker.sessions.iter().filter_map(|s| s.cwd.as_deref()).collect();
+    let items = picker.sessions.iter().map(|session| {
+        let mut facts = std::collections::BTreeMap::new();
+        if let Some(age) = picker.age(session) {
+            facts.insert("updated".to_string(), json!(age));
+        }
+        if let Some(cwd) = session.cwd.as_deref().filter(|_| cwds.len() > 1) {
+            facts.insert("cwd".to_string(), json!(cwd.rsplit('/').find(|p| !p.is_empty()).unwrap_or(cwd)));
+        }
+        ui::PickerItem { facts, ..ui::PickerItem::new(session.id.clone(), session.label()) }
     });
-    let selected = picker.selected.min(picker.sessions.len().saturating_sub(1));
-    let list = ui::list()
-        .key("list")
-        .selected(format!("layer.sessions.list.s{selected}"))
-        .empty(empty)
-        .max_lines(12)
-        .children(items)
-        .on_select(|item| Msg::HoverSession(item_index(item)))
-        .on_activate(|item| Msg::Session(item_index(item)));
-    let hint = ui::text(spans(&[("↑↓ choose · Enter resumes · Esc closes", "muted")])).key("hint");
-    ui::overlay()
+    let mut columns = vec![ui::PickerColumn {
+        id: "updated".into(),
+        head: Some("Updated".into()),
+        format: Some(ui::ColumnFormat::Dim),
+        priority: Some(2.0),
+        min: None,
+    }];
+    if cwds.len() > 1 {
+        columns.push(ui::PickerColumn {
+            id: "cwd".into(),
+            head: Some("Directory".into()),
+            format: Some(ui::ColumnFormat::Dim),
+            priority: Some(1.0),
+            min: None,
+        });
+    }
+    let hits: std::collections::BTreeMap<_, _> = matches
+        .iter()
+        .filter(|(_, hits)| !hits.is_empty())
+        .map(|(i, hits)| (picker.sessions[*i].id.clone(), hits.clone()))
+        .collect();
+    let order: Vec<_> = matches.iter().map(|(i, _)| ui::OrderEntry::Item(picker.sessions[*i].id.clone())).collect();
+    let action = |id: &str, label: &str, key: &str, primary: bool| ui::PickerAction {
+        id: id.into(),
+        label: Some(label.into()),
+        keys: vec![key.into()],
+        primary: primary.then_some(true),
+        end: Some(true),
+        disabled: (primary && matches.is_empty()).then(|| json!(true)),
+        ..ui::PickerAction::default()
+    };
+    let project = info.workspace.as_deref().and_then(|w| w.rsplit('/').find(|p| !p.is_empty()));
+    let (state, empty) = match (&picker.error, picker.loading) {
+        (Some(_), _) => (ui::PickerState::Error, String::new()),
+        (None, true) => (ui::PickerState::Loading, String::new()),
+        (None, false) if !picker.query.trim().is_empty() => {
+            (ui::PickerState::Ready, format!("No sessions match “{}”", picker.query.trim()))
+        }
+        (None, false) => (ui::PickerState::Ready, "No sessions yet in this project".to_string()),
+    };
+    let mut sheet = ui::picker()
         .key("sessions")
         .role("sand.sessions")
-        .anchor(ui::Anchor::Center)
-        .size("md")
-        .head(format!("Resume a {} session", info.product))
-        .end(ui::button("Close").key("close").variant("quiet").size("sm").keys(["esc"]).on_click(Msg::ClosePicker))
-        .child(list)
-        .foot(hint)
-        .into()
+        .size(ui::PickerSize::Lg)
+        .layout(ui::PickerLayout::Rows)
+        .preview(ui::PickerPreview::None)
+        .icon("history")
+        .query(picker.query.clone())
+        .cursor(picker.query.encode_utf16().count())
+        .placeholder(project.map_or("Search sessions…".to_string(), |p| format!("Search sessions in {p}…")))
+        .noun("sessions")
+        .state(state)
+        .empty(empty)
+        .total(picker.sessions.len() as u64)
+        .items(items.collect::<Vec<_>>())
+        .order(order)
+        .hits(hits)
+        .current(picker.current.iter().cloned().collect::<Vec<_>>())
+        .columns(columns)
+        .actions(vec![action("close", "Close", "esc", false), action("resume", "Resume", "enter", true)])
+        .on_select(|item| Msg::HoverSession(item.to_string()))
+        .on_activate(|item| Msg::Session(item.to_string()))
+        .on_action("close", Msg::ClosePicker)
+        .on_action("resume", Msg::ResumeChosen);
+    if let Some(chosen) = picker.chosen() {
+        sheet = sheet.selected(chosen.id.clone());
+    }
+    if let Some(error) = &picker.error {
+        sheet = sheet.message(error.clone());
+    }
+    sheet.into()
 }
 
 fn spans(parts: &[(&str, &str)]) -> Vec<Span> {
@@ -1988,8 +2044,10 @@ fn approval(t: &Transcript, permission: &Permission) -> Option<Node<Msg>> {
     Some(node.child(actions).into())
 }
 
-/// The model or effort: a picker of the agent's choices once it offers
-/// them, else what the host's settings name.
+/// The model, effort or mode: a picker of the agent's choices once it
+/// offers them, else what the host's settings name. The model and effort
+/// draw alike: a pill led by their icon, highlighted under the pointer; the
+/// effort's icon is Tern's effort ring, filled as far as the level goes.
 fn chip(t: &Transcript, key: &str, role: &str, icon: &str, text: &str, label: &str, setting: Setting) -> Node<Msg> {
     let (choices, current) = t.choices(setting);
     // A mode that drops the agent's permission prompts reads as a warning.
@@ -1997,35 +2055,48 @@ fn chip(t: &Transcript, key: &str, role: &str, icon: &str, text: &str, label: &s
         (Setting::Mode, Some(mode)) if mode != "default" => "warning",
         _ => "accent",
     };
-    // The effort leads with Tern's effort ring, as its own chat draws it.
+    // The model leads with its icon; the effort with Tern's ring, below.
     let effort = setting == Setting::Effort;
-    let (inner_key, inner_role) = if effort { ("v", None) } else { (key, Some(role)) };
+    let icon = (setting == Setting::Model).then_some(icon);
+    let (outer_key, outer_role) = (key, role);
+    let (key, role) = if effort { ("v", "sand.composer.effort.pick") } else { (key, role) };
     let inner: Node<Msg> = if choices.len() > 1 {
-        let options: Vec<ui::SelectOption> = choices
+        // The model's menu searches: Tern draws the search line, sand filters.
+        let search = setting == Setting::Model;
+        let total = choices.len();
+        let shown = if search { t.model_matches() } else { choices };
+        let active = t.model_menu.as_ref().filter(|_| search).and_then(|m| shown.get(m.active)).map(|(v, _)| v.clone());
+        let options: Vec<ui::SelectOption> = shown
             .into_iter()
-            .map(|(value, name)| ui::SelectOption {
-                icon: (!effort && setting != Setting::Mode).then(|| icon.into()),
-                ..ui::SelectOption::new(value, name)
-            })
+            .map(|(value, name)| ui::SelectOption { icon: icon.map(Into::into), ..ui::SelectOption::new(value, name) })
             .collect();
         let hint = if setting == Setting::Mode { " · Shift+Tab cycles" } else { "" };
         let mut select = ui::select()
-            .key(inner_key)
+            .key(key)
+            .role(role)
             .variant("quiet")
             .options(options)
             .value(current.unwrap_or_default())
             .title(format!("{label} · click to change{hint}"))
             .on_change(move |change| Msg::Pick(setting, change.value.as_str().unwrap_or_default().to_string()));
-        if let Some(role) = inner_role {
-            select = select.role(role);
+        if search {
+            let menu = t.model_menu.as_ref();
+            select = select
+                .search(true)
+                .placeholder("Search models")
+                .total(total as u64)
+                .empty("No models match")
+                .open(menu.is_some())
+                .query(menu.map(|m| m.query.clone()).unwrap_or_default())
+                .on_toggle(|collapsed| Msg::ModelMenu(!collapsed));
+            if let Some(active) = active {
+                select = select.active(active);
+            }
         }
         if tone == "warning" { select.tone(tone).into() } else { select.into() }
     } else {
-        let mut row = ui::row().key(inner_key).gap("xs").align("center").title(label.to_string());
-        if let Some(role) = inner_role {
-            row = row.role(role);
-        }
-        if !effort && setting != Setting::Mode {
+        let mut row = ui::row().key(key).role(role).gap("xs").align("center").title(label.to_string());
+        if let Some(icon) = icon {
             row = row.child(ui::icon(icon).tone(tone).key("i"));
         }
         let row = row.child(ui::text(text.to_string()).key("t"));
@@ -2034,12 +2105,20 @@ fn chip(t: &Transcript, key: &str, role: &str, icon: &str, text: &str, label: &s
     if !effort {
         return inner;
     }
+    // A select's options take only named icons, so the ring is a node of its
+    // own: laid over the start of the picker's pill (see STYLE), which stays
+    // one button, hovered and clicked whole as the model's is.
+    let level = match text.to_lowercase().replace(['-', ' ', '_'], "").as_str() {
+        "extrahigh" | "veryhigh" => "xhigh".to_string(),
+        "none" => "off".to_string(),
+        level => level.to_string(),
+    };
     ui::row()
-        .key(key)
-        .role(role)
+        .key(outer_key)
+        .role(outer_role)
         .gap("sm")
         .align("center")
-        .child(ui::effort(text.to_lowercase().replace(['-', ' '], "").as_str()).key("ring"))
+        .child(ui::effort(level.as_str()).key("ring"))
         .child(inner)
         .into()
 }
@@ -2303,7 +2382,7 @@ fn bar(t: &Transcript, info: &Info) -> Node<Msg> {
     } else {
         row = row.child(chip(t, "model", "sand.composer.model", "sparkle", info.model(t), "Model", Setting::Model));
         if let Some(effort) = info.effort(t) {
-            row = row.child(chip(t, "effort", "sand.composer.effort", "brain", effort, "Effort", Setting::Effort));
+            row = row.child(chip(t, "effort", "sand.composer.effort", "", effort, "Effort", Setting::Effort));
         }
     }
     if let Some(mode) = t.mode_name() {
@@ -2659,7 +2738,7 @@ mod tests {
             (chip.child_nodes()[1].props()["text"].as_str().unwrap().to_string(), chip.child_nodes().len())
         };
         assert_eq!(text("sand.composer.model", &v), ("opus".into(), 2));
-        // The effort: Tern's ring, then its level.
+        // The effort: Tern's ring, filled to its level, then the level.
         let effort = find(region(&v, 1), "sand.composer.effort").unwrap();
         assert_eq!(
             (effort.child_nodes()[0].kind(), effort.child_nodes()[0].props()["level"].as_str()),
@@ -2678,9 +2757,24 @@ mod tests {
         let model = picker("sand.composer.model");
         assert_eq!((model["value"].as_str(), model["variant"].as_str()), (Some("sonnet"), Some("quiet")));
         assert_eq!(model["options"][1], json!({"value": "opus", "label": "Opus 5.5", "icon": "sparkle"}));
+        // The model's menu is a combobox; open, it shows what its search matches.
+        assert_eq!((model["search"].as_bool(), model["total"].as_u64()), (Some(true), Some(2)));
+        assert!(model.get("open").is_none_or(|o| o == false));
+        t.model_menu = Some(super::super::model::ModelMenu { query: "op".into(), active: 0 });
+        let v = view(&t, &Composer::default(), &info());
+        let model = find(region(&v, 1), "sand.composer.model").unwrap().props().clone();
+        assert_eq!((model["open"].as_bool(), model["query"].as_str()), (Some(true), Some("op")));
+        assert_eq!((model["options"].as_array().map(Vec::len), model["active"].as_str()), (Some(1), Some("opus")));
+        t.model_menu = None;
+        let v = view(&t, &Composer::default(), &info());
+        let picker = |role: &str| find(region(&v, 1), role).unwrap().props().clone();
+        // The effort is a picker as the model is, behind Tern's ring; it does not search.
         let effort = find(region(&v, 1), "sand.composer.effort").unwrap();
         assert_eq!(effort.child_nodes()[0].props()["level"], "low");
-        assert_eq!(effort.child_nodes()[1].props()["options"].as_array().map(Vec::len), Some(2));
+        let pick = picker("sand.composer.effort.pick");
+        assert_eq!((pick["value"].as_str(), pick["variant"].as_str()), (Some("low"), Some("quiet")));
+        assert_eq!(pick["options"][1], json!({"value": "max", "label": "max"}));
+        assert!(pick.get("search").is_none());
         let composer = find(region(&v, 1), "sand.composer").unwrap();
         assert!(composer.child_nodes()[0].props().get("readonly").is_none());
 
@@ -2815,22 +2909,53 @@ mod tests {
         composer.dismissed = true;
         assert!(region(&view(&t, &composer, &info()), 2).is_empty());
 
+        let entry = |id: &str, title: &str, cwd: &str, updated: &str| super::super::model::SessionEntry {
+            id: id.into(),
+            title: Some(title.into()),
+            cwd: Some(cwd.into()),
+            updated: Some(updated.into()),
+        };
         t.picker = Some(SessionPicker {
-            sessions: vec![super::super::model::SessionEntry {
-                id: "abcdef123456".into(),
-                title: Some("Fix the build".into()),
-                cwd: Some("/w".into()),
-                updated: Some("2026-11-02T10:00:00Z".into()),
-            }],
+            sessions: vec![
+                entry("abcdef123456", "Fix the build", "/w", "2026-11-02T11:04:00Z"),
+                entry("fedcba654321", "Write the docs", "/w", "2026-11-02T00:00:00Z"),
+            ],
+            current: Some("fedcba654321".into()),
+            listed_at: Some(1_793_620_800), // 2026-11-02T12:00:00Z
+            query: "build".into(),
             ..SessionPicker::default()
         });
         let v = view(&t, &Composer::default(), &info());
         let picker = &region(&v, 2)[0];
-        assert_eq!(picker.props()["role"], "sand.sessions");
-        let item = &picker.child_nodes().iter().find(|n| n.kind() == "list").unwrap().child_nodes()[0];
-        assert_eq!(item.props()["detail"], "2026-11-02 10:00 · /w");
-        assert_eq!(item.props()["value"], "abcdef12");
-        assert_eq!(item_index("layer.sessions.list.s12"), 12);
+        assert_eq!(picker.kind(), "picker");
+        let props = picker.props();
+        assert_eq!(props["role"], "sand.sessions");
+        assert_eq!(props["query"], "build");
+        assert_eq!(props["cursor"], 5);
+        assert_eq!(props["total"], 2);
+        assert_eq!(props["items"][0]["label"], "Fix the build");
+        assert_eq!(props["items"][0]["facts"], json!({"updated": "56m"}));
+        assert_eq!(props["items"][1]["facts"], json!({"updated": "12h"}));
+        // The search narrows the order, marks the match and keeps a row highlighted.
+        assert_eq!(props["order"], json!(["abcdef123456"]));
+        assert_eq!(props["hits"], json!({"abcdef123456": [[8, 13]]}));
+        assert_eq!(props["selected"], "abcdef123456");
+        assert_eq!(props["current"], json!(["fedcba654321"]));
+        // One directory: no column for it.
+        assert_eq!(props["columns"].as_array().unwrap().len(), 1);
+        let actions: Vec<&str> = props["actions"].as_array().unwrap().iter().map(|a| a["id"].as_str().unwrap()).collect();
+        assert_eq!(actions, ["close", "resume"]);
+
+        t.picker.as_mut().unwrap().query = "nothing".into();
+        let v = view(&t, &Composer::default(), &info());
+        let props = region(&v, 2)[0].props().clone();
+        assert_eq!(props["order"], json!([]));
+        assert_eq!(props["empty"], "No sessions match “nothing”");
+        assert_eq!(props["actions"][1]["disabled"], true, "nothing to resume");
+
+        t.picker = Some(SessionPicker { loading: true, ..SessionPicker::default() });
+        let v = view(&t, &Composer::default(), &info());
+        assert_eq!(region(&v, 2)[0].props()["state"], "loading");
     }
 
     #[test]

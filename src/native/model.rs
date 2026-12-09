@@ -99,9 +99,136 @@ impl SessionEntry {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SessionPicker {
     pub sessions: Vec<SessionEntry>,
+    /// The search typed into it.
+    pub query: String,
+    /// The highlighted session, by index into [`SessionPicker::matches`].
     pub selected: usize,
     pub loading: bool,
     pub error: Option<String>,
+    /// The session open now, marked current.
+    pub current: Option<String>,
+    /// When the agent listed them (Unix seconds): their ages count from it.
+    pub listed_at: Option<i64>,
+}
+
+impl SessionPicker {
+    /// The sessions the search matches, in the agent's order, as indexes into
+    /// `sessions` with the label's matched ranges (UTF-16): every word of the
+    /// query found in the label, the directory or the id, ignoring case.
+    pub fn matches(&self) -> Vec<(usize, Vec<[usize; 2]>)> {
+        let words: Vec<&str> = self.query.split_whitespace().collect();
+        self.sessions
+            .iter()
+            .enumerate()
+            .filter_map(|(i, session)| {
+                let label = session.label();
+                let mut hits = Vec::new();
+                for word in &words {
+                    match find_ignoring_case(&label, word) {
+                        Some(hit) => hits.push(hit),
+                        None => {
+                            let elsewhere = [session.cwd.as_deref(), Some(&session.id)]
+                                .into_iter()
+                                .flatten()
+                                .any(|hay| find_ignoring_case(hay, word).is_some());
+                            if !elsewhere {
+                                return None;
+                            }
+                        }
+                    }
+                }
+                hits.sort_unstable();
+                Some((i, hits))
+            })
+            .collect()
+    }
+
+    /// The highlighted session, if any matches.
+    pub fn chosen(&self) -> Option<&SessionEntry> {
+        let matches = self.matches();
+        let (i, _) = matches.get(self.selected.min(matches.len().checked_sub(1)?))?;
+        self.sessions.get(*i)
+    }
+
+    /// Moves the highlight `by` rows through the matches, wrapping around.
+    pub fn step(&mut self, by: isize) {
+        let count = self.matches().len() as isize;
+        if count > 0 {
+            self.selected = (self.selected.min(count as usize - 1) as isize + by).rem_euclid(count) as usize;
+        }
+    }
+
+    /// How long before the listing `session` last changed: `now`, `5m`,
+    /// `3h`, `2d`, or its date once a month old.
+    pub fn age(&self, session: &SessionEntry) -> Option<String> {
+        let updated = session.updated.as_deref()?;
+        let Some(then) = unix_seconds(updated) else {
+            return Some(updated.chars().take(10).collect());
+        };
+        let secs = self.listed_at.map_or(0, |now| (now - then).max(0));
+        Some(match secs {
+            ..60 => "now".to_string(),
+            60..3600 => format!("{}m", secs / 60),
+            3600..86_400 => format!("{}h", secs / 3600),
+            86_400..2_592_000 => format!("{}d", secs / 86_400),
+            _ => updated.chars().take(10).collect(),
+        })
+    }
+}
+
+/// Where `needle` first sits in `hay`, ignoring case, as a UTF-16 range.
+fn find_ignoring_case(hay: &str, needle: &str) -> Option<[usize; 2]> {
+    let fold = |c: char| c.to_lowercase().collect::<String>();
+    let hay: Vec<char> = hay.chars().collect();
+    let needle: Vec<String> = needle.chars().map(fold).collect();
+    if needle.is_empty() || needle.len() > hay.len() {
+        return None;
+    }
+    let start =
+        (0..=hay.len() - needle.len()).find(|&at| needle.iter().enumerate().all(|(k, n)| fold(hay[at + k]) == *n))?;
+    let units = |chars: &[char]| chars.iter().map(|c| c.len_utf16()).sum::<usize>();
+    let from = units(&hay[..start]);
+    Some([from, from + units(&hay[start..start + needle.len()])])
+}
+
+/// An ISO 8601 time (`2026-11-02T10:00:00Z`, `…​.123+02:00`) in Unix seconds.
+fn unix_seconds(iso: &str) -> Option<i64> {
+    let num = |s: &str| s.parse::<i64>().ok();
+    let (date, time) = iso.split_once(['T', ' '])?;
+    let mut ymd = date.splitn(3, '-').map(num);
+    let (y, m, d) = (ymd.next()??, ymd.next()??, ymd.next()??);
+    let (clock, offset) = match time.find(['Z', 'z', '+', '-']) {
+        Some(at) => (&time[..at], &time[at..]),
+        None => (time, ""),
+    };
+    let mut hms = clock.split(':');
+    let h = num(hms.next()?)?;
+    let min = num(hms.next()?)?;
+    let s = hms.next().map_or(Some(0), |s| num(s.split('.').next()?))?;
+    let offset = match offset.as_bytes().first() {
+        Some(sign @ (b'+' | b'-')) => {
+            let (oh, om) = offset[1..].split_once(':').unwrap_or((&offset[1..3.min(offset.len())], "0"));
+            let secs = num(oh)? * 3600 + num(om)? * 60;
+            if *sign == b'+' { secs } else { -secs }
+        }
+        _ => 0,
+    };
+    // Days since 1970-01-01 in the proleptic Gregorian calendar.
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(days * 86_400 + h * 3600 + min * 60 + s - offset)
+}
+
+/// The model picker while its menu is open: the search typed into it and
+/// the highlighted match, by index into [`Transcript::model_matches`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ModelMenu {
+    pub query: String,
+    pub active: usize,
 }
 
 /// How much of a Claude subscription's windows is spent, in percent. Known once
@@ -472,6 +599,8 @@ pub struct Transcript {
     /// A directory above the workspace an `@../` mention reaches, and what is in it.
     pub above: Option<(String, Vec<String>)>,
     pub picker: Option<SessionPicker>,
+    /// The model picker's menu, while open.
+    pub model_menu: Option<ModelMenu>,
     /// A pasted or sent image shown full size over the session.
     pub preview: Option<Image>,
     /// A session being resumed: the working line says so until the agent answers.
@@ -525,6 +654,7 @@ impl Default for Transcript {
             checks: Vec::new(),
             checking: HashMap::new(),
             picker: None,
+            model_menu: None,
             preview: None,
             resuming: None,
             exit_armed: None,
@@ -1090,6 +1220,20 @@ impl Transcript {
         }
     }
 
+    /// The models the open picker's search matches, as (value, name): every
+    /// word of the query found in the name or the value, ignoring case.
+    pub fn model_matches(&self) -> Vec<(String, String)> {
+        let (choices, _) = self.choices(Setting::Model);
+        let query = self.model_menu.as_ref().map(|m| m.query.to_lowercase()).unwrap_or_default();
+        choices
+            .into_iter()
+            .filter(|(value, name)| {
+                let hay = format!("{} {}", name.to_lowercase(), value.to_lowercase());
+                query.split_whitespace().all(|word| hay.contains(word))
+            })
+            .collect()
+    }
+
     /// The name of the current mode, as the agent calls it.
     pub fn mode_name(&self) -> Option<&str> {
         if let Some(option) = self.option(Setting::Mode) {
@@ -1168,6 +1312,64 @@ mod tests {
 
     fn chunk(kind: &str, text: &str) -> Value {
         json!({"sessionUpdate": kind, "content": {"type": "text", "text": text}})
+    }
+
+    fn session(id: &str, title: Option<&str>, cwd: &str, updated: &str) -> SessionEntry {
+        SessionEntry {
+            id: id.into(),
+            title: title.map(str::to_string),
+            cwd: Some(cwd.into()),
+            updated: Some(updated.into()),
+        }
+    }
+
+    #[test]
+    fn the_session_picker_searches_label_directory_and_id() {
+        let mut p = SessionPicker {
+            sessions: vec![
+                session("aaa111", Some("Fix the build"), "/w", "2026-11-02T10:00:00Z"),
+                session("bbb222", Some("Write the Docs"), "/w/docs", "2026-11-02T09:00:00Z"),
+                session("ccc333", None, "/w", "2026-11-01T09:00:00Z"),
+            ],
+            ..SessionPicker::default()
+        };
+        assert_eq!(p.matches().len(), 3);
+        p.query = "docs write".into();
+        // Both words are marked in the label, in order, whatever their case.
+        assert_eq!(p.matches(), [(1, vec![[0, 5], [10, 14]])]);
+        p.query = "w/docs".into();
+        assert_eq!(p.matches(), [(1, vec![])], "the directory matches, unmarked");
+        p.query = "CCC".into();
+        assert_eq!(p.matches(), [(2, vec![[8, 11]])], "an untitled session is labeled by its id");
+        p.query = "nothing".into();
+        assert!(p.matches().is_empty());
+        assert_eq!(p.chosen(), None);
+
+        p.query.clear();
+        p.selected = 0;
+        p.step(-1);
+        assert_eq!(p.chosen().unwrap().id, "ccc333", "up from the top wraps to the bottom");
+        p.step(1);
+        assert_eq!(p.chosen().unwrap().id, "aaa111");
+        // Narrowing the search past the highlight keeps one highlighted.
+        p.selected = 2;
+        p.query = "the".into();
+        assert_eq!(p.chosen().unwrap().id, "bbb222");
+    }
+
+    #[test]
+    fn the_session_picker_says_how_old_each_session_is() {
+        let p = SessionPicker { listed_at: unix_seconds("2026-11-02T12:00:00Z"), ..SessionPicker::default() };
+        let age = |updated: &str| p.age(&session("s", None, "/w", updated)).unwrap();
+        assert_eq!(age("2026-11-02T11:59:30Z"), "now");
+        assert_eq!(age("2026-11-02T11:04:00.123Z"), "56m");
+        assert_eq!(age("2026-11-02T14:00:00+02:00"), "now", "offsets count");
+        assert_eq!(age("2026-11-02T00:00:00Z"), "12h");
+        assert_eq!(age("2026-10-30T12:00:00Z"), "3d");
+        assert_eq!(age("2026-09-01T12:00:00Z"), "2026-09-01");
+        assert_eq!(age("yesterday"), "yesterday");
+        assert_eq!(unix_seconds("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(unix_seconds("2000-03-01T00:00:00Z"), Some(951_868_800));
     }
 
     #[test]
