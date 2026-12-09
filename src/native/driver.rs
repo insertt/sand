@@ -12,6 +12,7 @@ use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use super::clipboard::Clip;
 use anyhow::Result;
 use serde_json::Value;
 use tern_sdk::{Event, Input, Key, Session, Surface, SurfaceOptions, Waker};
@@ -976,25 +977,26 @@ impl Driver {
         }
     }
 
-    /// Reads the clipboard for an image, off this thread: a paste with no
-    /// text is how Tern hands over a pasted image.
-    fn paste_image(&mut self) {
-        if self.composer.images.len() >= MAX_IMAGES {
-            self.t.error(format!("{MAX_IMAGES} images is as many as one message takes"), None);
-            return;
-        }
+    /// Reads the clipboard, off this thread, for an image or else text: a
+    /// paste with no text is how Tern hands over a pasted image, and Ctrl+V
+    /// comes as a key.
+    fn paste_clipboard(&mut self) {
         let (tx, waker) = (self.commands.clone(), self.waker.clone());
         thread::spawn(move || {
-            let _ = tx.send(Command::Pasted(super::clipboard::image()));
+            let _ = tx.send(Command::Pasted(super::clipboard::read()));
             if let Some(waker) = &waker {
                 waker.wake();
             }
         });
     }
 
-    fn pasted(&mut self, image: std::result::Result<(Vec<u8>, &'static str), String>) {
-        match image {
-            Ok((data, mime)) if self.composer.images.len() < MAX_IMAGES => {
+    fn pasted(&mut self, clip: std::result::Result<Clip, String>) {
+        match clip {
+            Ok(Clip::Text(text)) => self.composer.paste(&text),
+            Ok(Clip::Image(..)) if self.composer.images.len() >= MAX_IMAGES => {
+                self.t.error(format!("{MAX_IMAGES} images is as many as one message takes"), None);
+            }
+            Ok(Clip::Image(data, mime)) => {
                 let dims = super::clipboard::png_size(&data);
                 let name = format!("Image {}", self.pasted_count + 1);
                 self.pasted_count += 1;
@@ -1006,7 +1008,6 @@ impl Driver {
                     blob: None,
                 });
             }
-            Ok(_) => {}
             Err(why) => self.t.entries.push(Entry::Notice(format!("Nothing pasted: {why}"))),
         }
     }
@@ -1375,7 +1376,7 @@ impl Driver {
         } else if key.is("enter") {
             self.submit();
         } else if (key.name == "paste" && key.text.as_deref().is_none_or(str::is_empty)) || key.is("ctrl+v") {
-            self.paste_image();
+            self.paste_clipboard();
         } else {
             self.composer.key(key);
         }
@@ -1815,11 +1816,15 @@ mod tests {
         let mut d = working();
         d.can_image = true;
         let png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\x02\x80\0\0\x01\xe0".to_vec();
-        d.command(Command::Pasted(Ok((png, "image/png"))));
+        d.command(Command::Pasted(Ok(Clip::Image(png, "image/png"))));
         assert_eq!(d.composer.images.len(), 1);
         assert_eq!((d.composer.images[0].name.as_str(), d.composer.images[0].dims), ("Image 1", Some((640, 480))));
-        d.command(Command::Pasted(Err("there is no image on the clipboard".into())));
-        assert!(matches!(d.t.entries.last(), Some(Entry::Notice(t)) if t.contains("no image")));
+        d.command(Command::Pasted(Err("the clipboard is empty".into())));
+        assert!(matches!(d.t.entries.last(), Some(Entry::Notice(t)) if t.contains("empty")));
+        // Text on the clipboard pastes as text, beside the image.
+        d.command(Command::Pasted(Ok(Clip::Text("hi\r\n".into()))));
+        assert_eq!((d.composer.draft.as_str(), d.composer.images.len()), ("hi\n", 1));
+        d.composer.set("");
         // An image alone sends.
         d.key(&Key::named("enter"));
         assert!(d.composer.images.is_empty());
@@ -1827,7 +1832,7 @@ mod tests {
 
         // An agent that takes no images keeps them in the composer.
         let mut d = working();
-        d.command(Command::Pasted(Ok((b"\xff\xd8\xff\xe0".to_vec(), "image/jpeg"))));
+        d.command(Command::Pasted(Ok(Clip::Image(b"\xff\xd8\xff\xe0".to_vec(), "image/jpeg"))));
         d.composer.insert("look");
         d.key(&Key::named("enter"));
         assert_eq!((d.composer.images.len(), d.composer.draft.as_str()), (1, "look"));
@@ -1836,7 +1841,7 @@ mod tests {
 
         // A preview opens over the session, takes the keys, and Esc closes it.
         let mut d = working();
-        d.command(Command::Pasted(Ok((b"png!".to_vec(), "image/png"))));
+        d.command(Command::Pasted(Ok(Clip::Image(b"png!".to_vec(), "image/png"))));
         d.msg(Msg::PreviewImage(Box::new(d.composer.images[0].clone())));
         assert!(d.t.preview.is_some());
         d.composer.insert("look");

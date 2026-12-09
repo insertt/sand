@@ -74,8 +74,8 @@ pub enum Command {
     Approvals(Sender<crate::network::Answered>),
     /// How an answer given on the surface, or a mount the agent asked for, turned out.
     Told(crate::network::Asked, crate::network::Outcome),
-    /// What a paste found on the clipboard: an image and its type, or why not.
-    Pasted(std::result::Result<(Vec<u8>, &'static str), String>),
+    /// What a paste found on the clipboard: an image or text, or why nothing.
+    Pasted(std::result::Result<clipboard::Clip, String>),
     /// The workspace's files, listed for `@` mentions.
     Files(Vec<String>),
     /// What the sandbox has in a directory above the workspace (`../`),
