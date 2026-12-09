@@ -304,6 +304,9 @@ pub struct ToolCall {
     pub description: Option<String>,
     /// A label sand reads off the command, for one without a description.
     pub label: Option<String>,
+    /// One of sand's own host tools (`host_run`, `host_capture`, …), by its
+    /// MCP tool name: the head names it, and `host_run` draws as a command.
+    pub host: Option<&'static str>,
     pub content: Vec<ToolContent>,
     pub started: Instant,
     pub finished: Option<Instant>,
@@ -546,6 +549,23 @@ fn block_text(block: &Value) -> Option<String> {
     }
 }
 
+/// sand's own host tools: the tools of its MCP servers that act on the
+/// person's computer.
+const HOST_TOOLS: [&str; 5] = ["host_run", "host_capture", "host_stop", "tern_ls", "request_mount"];
+
+/// The host tool `name` calls, from Claude Code's `mcp__<server>__<tool>`
+/// or the ACP adapter's `<server>: <tool>` title, for a server of sand's.
+fn host_tool(name: &str) -> Option<&'static str> {
+    let (server, tool) = name
+        .strip_prefix("mcp__")
+        .and_then(|rest| rest.split_once("__"))
+        .or_else(|| name.split_once(": "))?;
+    if server != "sand" && !server.starts_with("sand-") && !server.starts_with("sand_") {
+        return None;
+    }
+    HOST_TOOLS.into_iter().find(|t| *t == tool.trim())
+}
+
 /// What a tool acts on, from its input or the locations it reports.
 fn target(raw_input: &Value, locations: &Value) -> Option<(String, TargetKind)> {
     let command = match &raw_input["command"] {
@@ -602,6 +622,7 @@ impl ToolCall {
             target: None,
             description: None,
             label: None,
+            host: None,
             content: Vec::new(),
             started: now,
             finished: None,
@@ -616,6 +637,13 @@ impl ToolCall {
         }
         if let Some(kind) = fields["kind"].as_str() {
             self.kind = kind.to_string();
+        }
+        if let Some(host) = fields["name"].as_str().and_then(host_tool).or_else(|| host_tool(&self.title)) {
+            self.host = Some(host);
+        }
+        // A command run on the host is a command: it draws as Bash does.
+        if self.host == Some("host_run") {
+            self.kind = "execute".to_string();
         }
         if let Some(status) = fields["status"].as_str().and_then(ToolStatus::parse) {
             self.set_status(status, now);
@@ -1168,6 +1196,15 @@ mod tests {
             now,
         );
         assert_eq!(t.tool("t1").unwrap().summary(), Some("List files"));
+    }
+
+    #[test]
+    fn sands_host_tools_are_known_by_name() {
+        assert_eq!(host_tool("mcp__sand__host_run"), Some("host_run"));
+        assert_eq!(host_tool("sand-acp: tern_ls"), Some("tern_ls"));
+        assert_eq!(host_tool("mcp__other__host_run"), None);
+        assert_eq!(host_tool("sand: something_else"), None);
+        assert_eq!(host_tool("Bash"), None);
     }
 
     #[test]

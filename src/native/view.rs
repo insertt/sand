@@ -1010,6 +1010,37 @@ fn verb(kind: &str) -> &'static str {
     }
 }
 
+/// A tool's name on its head: sand's host tools by their own name, the
+/// rest by their kind.
+fn tool_verb(tool: &ToolCall) -> &'static str {
+    match tool.host {
+        Some("host_run") => "Host run",
+        Some("host_capture") => "Host capture",
+        Some("host_stop") => "Host stop",
+        Some("tern_ls") => "Tern ls",
+        Some("request_mount") => "Request mount",
+        _ => verb(&tool.kind),
+    }
+}
+
+/// A host tool's output without the sentence sand tells the agent first
+/// (``Ran `make` in ~/app on the user's computer (id "run-1"), exited with
+/// status 2.``, or host_capture's `[run-1: exited with status 0]`), and the
+/// exit status that sentence gives. Any other reply, and one that is only
+/// that sentence, stays whole.
+fn host_output(text: &str) -> (Option<i64>, &str) {
+    let text = text.trim_matches('\n');
+    let (head, body) = text.split_once('\n').unwrap_or((text, ""));
+    if !(head.starts_with("Ran `") || head.starts_with("Started `") || head.starts_with('[')) {
+        return (None, text);
+    }
+    let exit = head
+        .split_once("exited with status ")
+        .and_then(|(_, rest)| rest.split(|c: char| !c.is_ascii_digit() && c != '-').next()?.parse().ok());
+    let body = body.trim_matches('\n');
+    (exit, if body.is_empty() { text } else { body })
+}
+
 /// `+added −removed` over a tool's diffs, without a side that is zero, as omp
 /// writes it; `None` without diffs.
 fn diff_stat(content: &[ToolContent]) -> Option<String> {
@@ -1063,7 +1094,12 @@ fn tool_node(key: String, tool: &ToolCall, permission: Option<&Permission>, t: &
     let mut node = ui::tool(name).key(key.clone()).role(format!("omp.tool.{name}"));
     // ACP titles often repeat the target, so the head reads verb and target,
     // and the agent's title is the tooltip.
+    let host_reason = tool.host.filter(|_| !execute).and(tool.description.as_ref());
     node = match &tool.target {
+        // A host tool reads `Host capture  why`, as a described command does.
+        _ if let Some(reason) = host_reason => {
+            node.title(tool_verb(tool)).target(reason.clone()).target_kind("text").intent(reason.clone())
+        }
         Some((target, kind)) => {
             let kind = match kind {
                 TargetKind::Command => "command",
@@ -1080,19 +1116,19 @@ fn tool_node(key: String, tool: &ToolCall, permission: Option<&Permission>, t: &
                 // command itself is the body's code.
                 // Tern's folded work line reads the intent, else the command.
                 Some(summary) => node
-                    .title(verb(&tool.kind))
+                    .title(tool_verb(tool))
                     .target(summary.to_string())
                     .target_kind("text")
                     .intent(summary.to_string()),
                 None => {
-                    let node = node.title(verb(&tool.kind)).target(target.clone()).target_kind(kind);
+                    let node = node.title(tool_verb(tool)).target(target.clone()).target_kind(kind);
                     // Tern heads with the intent: only when it says more than the target.
                     let title = tool.title.trim().trim_matches('`').trim();
                     if title.is_empty() || target.contains(title) { node } else { node.intent(tool.title.clone()) }
                 }
             }
         }
-        None if tool.title.is_empty() => node.title(verb(&tool.kind)),
+        None if tool.title.is_empty() || tool.host.is_some() => node.title(tool_verb(tool)),
         None => node.title(tool.title.clone()),
     };
     // What the agent says another call does (an MCP tool's `reason`, a
@@ -1103,7 +1139,7 @@ fn tool_node(key: String, tool: &ToolCall, permission: Option<&Permission>, t: &
     let failed = tool.status == ToolStatus::Failed;
     // Waiting for permission, it rings as asking; the approval itself is above the composer.
     let status = if permission.is_some() { "ask" } else { tool_status(tool.status) };
-    node = node.status(status).frame(if inline_tool(&tool.kind) { "inline" } else { "card" });
+    node = node.status(status).frame(if inline_tool(&tool.kind) || tool.host.is_some() { "inline" } else { "card" });
     // Tern counts on from the first `age` it gets (an unchanged one sends
     // nothing); a call that has not started yet has no clock.
     node = match tool.finished {
@@ -1141,6 +1177,8 @@ fn tool_node(key: String, tool: &ToolCall, permission: Option<&Permission>, t: &
             // A read's contents are the agent's business: the head says what it read.
             "read" => node.prop("preview", "none"),
             "search" => node.preview(ToolPreview::Lines(12)),
+            // A host tool's output clamps itself, as a command's does.
+            _ if tool.host.is_some() => node.prop("preview", "children"),
             _ => node.preview(ToolPreview::Lines(10)),
         };
         if stat.is_none() && !execute {
@@ -1162,6 +1200,10 @@ fn tool_node(key: String, tool: &ToolCall, permission: Option<&Permission>, t: &
     }
     for (i, content) in tool.content.iter().enumerate() {
         let child: Node<Msg> = match content {
+            // A host tool's reply is output, drawn as a command's is.
+            ToolContent::Text(text) if tool.host.is_some() => {
+                ui::ansi(host_output(&unfence(text)).1.to_string()).key(i).role("omp.tool.bash.output").preview(10).into()
+            }
             ToolContent::Text(text) => ui::md(text.clone()).key(i).into(),
             ToolContent::Diff { path, old, new } => {
                 ui::diff().key(i).path(path.clone()).prop("hunks", hunks(old.as_deref(), new)).into()
@@ -1215,10 +1257,23 @@ fn run(tool: &ToolCall) -> Node<Msg> {
                 .prop("preview", json!({"lines": 6})),
         );
     }
+    let mut exit = None;
     for (i, content) in tool.content.iter().enumerate() {
         let child: Node<Msg> = match content {
             // Claude Code sends the description as the content until output comes.
             ToolContent::Text(text) if tool.description.as_deref() == Some(text.trim()) => continue,
+            // A command run on the host: its output, without what sand tells the agent.
+            ToolContent::Text(text) if tool.host.is_some() => {
+                let text = unfence(text);
+                let (status, output) = host_output(&text);
+                exit = exit.or(status);
+                ui::ansi(output.to_string())
+                    .key(i)
+                    .role("omp.tool.bash.output")
+                    .follow(!tool.status.settled())
+                    .preview(10)
+                    .into()
+            }
             ToolContent::Text(text) => ui::ansi(unfence(text))
                 .key(i)
                 .role("omp.tool.bash.output")
@@ -1231,11 +1286,13 @@ fn run(tool: &ToolCall) -> Node<Msg> {
         };
         col = col.child(child);
     }
-    let (state, tone) = match tool.status {
-        ToolStatus::Pending | ToolStatus::Running => ("Running", "pending"),
-        ToolStatus::Done => ("Done", "success"),
-        ToolStatus::Failed => ("Failed", "error"),
-        ToolStatus::Cancelled => ("Cancelled", "muted"),
+    let (state, tone) = match (tool.status, exit) {
+        (ToolStatus::Pending | ToolStatus::Running, _) => ("Running".to_string(), "pending"),
+        // The host's command failed, though the tool that ran it did not.
+        (ToolStatus::Done, Some(code)) if code != 0 => (format!("Exit {code}"), "error"),
+        (ToolStatus::Done, _) => ("Done".to_string(), "success"),
+        (ToolStatus::Failed, _) => ("Failed".to_string(), "error"),
+        (ToolStatus::Cancelled, _) => ("Cancelled".to_string(), "muted"),
     };
     let clock = match tool.finished {
         None => ui::elapsed().age(0i64),
@@ -1704,7 +1761,7 @@ fn working(t: &Transcript, info: &Info) -> Option<Node<Msg>> {
                     Some(_) if tool.kind == "execute" && tool.summary().is_some() => {
                         tool.summary().unwrap_or_default().to_string()
                     }
-                    Some((target, _)) => format!("{} {target}", verb(&tool.kind)),
+                    Some((target, _)) => format!("{} {target}", tool_verb(tool)),
                     None => tool.title.clone(),
                 },
                 (None, Some(Entry::Agent(_))) => "Writing…".to_string(),
@@ -1813,8 +1870,8 @@ fn approval(t: &Transcript, permission: &Permission) -> Option<Node<Msg>> {
         _ => None,
     })?;
     let title = match &tool.target {
-        Some((target, _)) => format!("{} {target}", verb(&tool.kind)),
-        None if tool.title.is_empty() => verb(&tool.kind).to_string(),
+        Some((target, _)) => format!("{} {target}", tool_verb(tool)),
+        None if tool.title.is_empty() => tool_verb(tool).to_string(),
         None => tool.title.clone(),
     };
     let mut node = ui::col().key("approval").role("sand.approval").gap("md").child(
@@ -2243,6 +2300,51 @@ mod tests {
         assert!(shown.contains("Subscription ✓") && shown.contains("5h 80%") && !shown.contains("7d"));
         info.vertex = true;
         assert!(kind(&t, &info).contains("API (Vertex) ✓"));
+    }
+
+    #[test]
+    fn host_tools_draw_as_commands_named_for_the_tool() {
+        let (mut t, now) = (Transcript::default(), Instant::now());
+        t.turn = Turn::Idle;
+        t.prompt(&super::super::model::Prompt::text("test it on the host"), now);
+        let ran = "Ran `cargo test` in /w on the user's computer (id \"run-1\"), exited with status 101.\nerror: 1 failed";
+        t.apply(
+            &json!({"sessionUpdate": "tool_call", "toolCallId": "t1", "name": "mcp__sand__host_run",
+                "title": "sand: host_run", "kind": "other", "status": "completed",
+                "rawInput": {"command": "cargo test", "reason": "Run the tests on the host."},
+                "content": [{"type": "content", "content": {"type": "text", "text": ran}}]}),
+            now,
+        );
+        t.apply(
+            &json!({"sessionUpdate": "tool_call", "toolCallId": "t2", "title": "sand-acp: host_capture", "kind": "other",
+                "status": "completed", "rawInput": {"id": "run-1", "reason": "Read the test log."},
+                "content": [{"type": "content", "content": {"type": "text", "text": "[run-1: exited with status 0]\nok"}}]}),
+            now,
+        );
+        let v = view(&t, &Composer::default(), &info());
+        let main = region(&v, 0);
+        let run_tool = &main[1];
+        // The head names the tool and reads its reason; the command and output are the body's.
+        assert_eq!(
+            (run_tool.props()["title"].as_str(), run_tool.props()["target"].as_str(), run_tool.props()["frame"].as_str()),
+            (Some("Host run"), Some("Run the tests on the host."), Some("inline"))
+        );
+        assert_eq!(run_tool.props()["command"], "cargo test");
+        let run = &run_tool.child_nodes()[0];
+        assert_eq!(run.child_nodes()[0].props()["text"], "cargo test");
+        assert_eq!(run.child_nodes()[1].props()["text"], "error: 1 failed", "without what sand tells the agent");
+        let foot = find(run.child_nodes(), "omp.run.foot").expect("the run's foot");
+        assert_eq!(
+            (foot.child_nodes()[0].props()["text"].as_str(), foot.child_nodes()[0].props()["tone"].as_str()),
+            (Some("Exit 101"), Some("error"))
+        );
+        let capture = &main[2];
+        assert_eq!(
+            (capture.props()["title"].as_str(), capture.props()["target"].as_str(), capture.props()["frame"].as_str()),
+            (Some("Host capture"), Some("Read the test log."), Some("inline"))
+        );
+        let output = &capture.child_nodes()[0];
+        assert_eq!((output.kind(), output.props()["text"].as_str()), ("ansi", Some("ok")));
     }
 
     #[test]
