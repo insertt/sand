@@ -59,9 +59,19 @@ pub enum Incoming {
     Closed,
 }
 
+/// Appends `line` to the file `SAND_ACP_LOG` names, to see what the agent sends.
+fn log(line: &str) {
+    use std::io::Write;
+    let Some(path) = std::env::var_os("SAND_ACP_LOG") else { return };
+    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(file, "{line}");
+    }
+}
+
 /// Classifies one line of the agent's output; `None` for anything that is
 /// not a JSON-RPC message (agents may log on stdout).
 pub fn parse(line: &str) -> Option<Incoming> {
+    log(line);
     let message: Value = serde_json::from_str(line).ok()?;
     let method = message["method"].as_str();
     let id = message.get("id").filter(|id| !id.is_null());

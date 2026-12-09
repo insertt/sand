@@ -619,7 +619,13 @@ impl ToolCall {
         {
             self.target = Some(target);
         }
-        if let Some(description) = fields["rawInput"]["description"].as_str().map(str::trim).filter(|d| !d.is_empty()) {
+        // Claude Code's CLI accepts `command_description` for a command's
+        // `description` (since 2.1.295), and the input keeps the key the model used.
+        let input = &fields["rawInput"];
+        if let Some(description) = ["description", "command_description"]
+            .iter()
+            .find_map(|key| input[*key].as_str().map(str::trim).filter(|d| !d.is_empty()))
+        {
             self.description = Some(description.to_string());
         }
         if fields.get("content").is_some_and(|c| !c.is_null()) {
@@ -636,7 +642,7 @@ impl ToolCall {
         let title = self.title.trim().trim_matches('`').trim();
         let command = self.target.as_ref().filter(|(_, kind)| *kind == TargetKind::Command).map(|(c, _)| c.trim());
         (!title.is_empty()
-            && !command.is_some_and(|c| c.starts_with(title))
+            && command.is_some_and(|c| !c.starts_with(title))
             && !matches!(title, "Terminal" | "Bash" | "bash" | "shell"))
         .then_some(title)
     }
@@ -1135,6 +1141,22 @@ mod tests {
         assert_eq!(thought.text, "Let me think");
         assert_eq!(thought.took, Some(Duration::from_secs(2)));
         assert_eq!(t.entries[2], Entry::Agent("Hello, world".into()));
+    }
+
+    #[test]
+    fn a_command_takes_its_description_under_either_key() {
+        let (mut t, now) = (Transcript::default(), Instant::now());
+        t.apply(
+            &json!({"sessionUpdate": "tool_call", "toolCallId": "t1", "title": "ls", "kind": "execute", "rawInput": {}}),
+            now,
+        );
+        assert_eq!(t.tool("t1").unwrap().summary(), None);
+        t.apply(
+            &json!({"sessionUpdate": "tool_call_update", "toolCallId": "t1",
+                "rawInput": {"command": "ls", "command_description": "List files"}}),
+            now,
+        );
+        assert_eq!(t.tool("t1").unwrap().summary(), Some("List files"));
     }
 
     #[test]
