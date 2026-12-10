@@ -6,11 +6,11 @@
 //!
 //! Inside the sandbox the agent cannot write to the host terminal on its own
 //! terms, and Tern sees only sand running in the pane. So the `sand` mod
-//! reports what Claude Code does (`session.state`) through the bridge, and the
-//! session that leads the sandbox puts it in `status/<session>.json` in sand's
-//! own directory for the sandbox, which the sandbox cannot reach; each session
-//! watches its own file, since several can share a sandbox. sand's own
-//! questions, its cards in the pane, report `blocked` while they wait.
+//! reports what Claude Code does (`session.state`) through the bridge, naming
+//! the session it runs in, and `sandd` hands the report to that session alone
+//! (`daemon::client::Link::on_agent_status`), since several can share a
+//! sandbox. sand's own questions, its cards in the pane, report `blocked`
+//! while they wait.
 //!
 //! The pane carries one record, the root one: an open card wins over what the
 //! agent does. Only a session in a Tern pane reports (`SAND_PROGRAM_STATUS=0`
@@ -18,11 +18,7 @@
 
 use std::fs;
 use std::io::Write;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
-use std::thread;
-use std::time::Duration;
+use std::sync::{Mutex, PoisonError};
 
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
@@ -33,9 +29,6 @@ pub const SESSION_ENV: &str = "SAND_SESSION";
 
 /// `0` when the session does not report what the agent does (it is not in Tern).
 pub const REPORT_ENV: &str = "SAND_REPORT_STATUS";
-
-/// How often a session looks at its status file.
-const WATCH_EVERY: Duration = Duration::from_millis(300);
 
 /// A message is one line; Tern shows a short one.
 const MAX_MSG: usize = 200;
@@ -113,8 +106,6 @@ struct Pane {
     last: Option<String>,
     seq: u64,
     tty: Option<fs::File>,
-    file: Option<PathBuf>,
-    watching: Option<Arc<AtomicBool>>,
 }
 
 static PANE: Mutex<Pane> = Mutex::new(Pane {
@@ -126,8 +117,6 @@ static PANE: Mutex<Pane> = Mutex::new(Pane {
     last: None,
     seq: 0,
     tty: None,
-    file: None,
-    watching: None,
 });
 
 fn pane() -> std::sync::MutexGuard<'static, Pane> {
@@ -144,55 +133,36 @@ pub fn session_id() -> String {
     std::process::id().to_string()
 }
 
-/// Where the leader puts the reports for session `id` of the sandbox in `sandbox_dir`.
-pub fn status_file(sandbox_dir: &Path, id: &str) -> PathBuf {
-    sandbox_dir.join("status").join(format!("{id}.json"))
-}
-
 /// A session id as the mod gives it: sand's process id, nothing that could name another file.
 pub fn valid_session(id: &str) -> bool {
     !id.is_empty() && id.len() <= 10 && id.bytes().all(|b| b.is_ascii_digit())
 }
 
-/// Starts reporting for this session of `harness`, with the agent's reports
-/// read from `file`. Does nothing outside Tern.
-pub fn begin(harness: &str, file: PathBuf) {
+/// Starts reporting for this session of `harness`; the agent's reports come
+/// to `apply`. Does nothing outside Tern.
+pub fn begin(harness: &str) {
     if !wanted() || !cfg!(unix) {
         return;
     }
     let Ok(tty) = fs::OpenOptions::new().write(true).open("/dev/tty") else { return };
-    let _ = fs::remove_file(&file);
-    let stop = Arc::new(AtomicBool::new(false));
-    {
-        let mut pane = pane();
-        *pane = Pane {
-            app: Some(app_name(harness)),
-            product: crate::tern::product_name(harness).to_string(),
-            tty: Some(tty),
-            file: Some(file.clone()),
-            watching: Some(Arc::clone(&stop)),
-            ..Pane::default()
-        };
+    *pane() = Pane {
+        app: Some(app_name(harness)),
+        product: crate::tern::product_name(harness).to_string(),
+        tty: Some(tty),
+        ..Pane::default()
+    };
+}
+
+/// Takes a report the daemon passed on (the mod's request, as sand read it).
+pub fn report(request: &serde_json::Value) {
+    if let Ok(report) = serde_json::from_value::<Report>(request.clone()) {
+        apply(&report);
     }
-    let _ = thread::Builder::new().name("sand-status".into()).spawn(move || {
-        while !stop.load(Ordering::Relaxed) {
-            if let Some(report) = fs::read_to_string(&file).ok().and_then(|t| serde_json::from_str::<Report>(&t).ok()) {
-                apply(&report);
-            }
-            thread::sleep(WATCH_EVERY);
-        }
-    });
 }
 
 /// Ends reporting: the pane's record is cleared, so that the shell after sand carries none.
 pub fn end() {
     let mut pane = pane();
-    if let Some(stop) = pane.watching.take() {
-        stop.store(true, Ordering::Relaxed);
-    }
-    if let Some(file) = pane.file.take() {
-        let _ = fs::remove_file(file);
-    }
     if pane.last.is_some()
         && let Some(tty) = pane.tty.as_mut()
     {

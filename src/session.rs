@@ -21,6 +21,8 @@ use crate::args;
 use crate::attention;
 use crate::cli::{ConflictChoice, MountArgs, RunArgs, WorktreeCommand};
 use crate::config::{Attach, Config, StatuslineKind};
+use crate::daemon::client::{Link, Primary};
+use crate::daemon::proto::SessionInfo;
 use crate::harness::{self, AgentMod, Profile};
 use crate::image;
 use crate::lock;
@@ -32,8 +34,7 @@ use crate::network::{self, Bridge};
 use crate::panes;
 use crate::paths::{Dirs, POLICY_DIR_NAME, REQUESTS_DIR_NAME, RUNTIME_DIR_NAME, container_path};
 use crate::registry;
-use crate::relay;
-use crate::runtime::{self, ApiState, Refresher};
+use crate::runtime::{self, ApiState};
 use crate::sbx::{KeepAlive, Sbx, shell_quote};
 use crate::state::{self, InternalMount, Kind, SandboxState};
 use crate::sync;
@@ -1326,9 +1327,9 @@ pub fn run(args: RunArgs, dirs: &Dirs, config: &Config) -> Result<i32> {
     let code = if shell {
         attach_shell(&sbx, profile, &state, workdir, keep_alive).map(|s| s.code().unwrap_or(1))
     } else if native::active() {
-        attach_native(&sbx, dirs, config, profile, &state, workdir, keep_alive)
+        attach_native(&sbx, dirs, config, profile, &state, workdir, keep_alive, &description)
     } else {
-        attach(&sbx, dirs, Some(config), &args, profile, &state, workdir, Some(keep_alive))
+        attach(&sbx, dirs, Some(config), &args, profile, &state, workdir, Some(keep_alive), &description)
             .map(|s| s.code().unwrap_or(1))
     };
     if let Some(wt) = worktree {
@@ -1483,20 +1484,22 @@ fn updater_watch(
     Some(watch)
 }
 
-/// What the session that leads the sandbox runs for all of its sessions.
-struct Helpers {
-    refresher: Option<Refresher>,
-    bridge: Option<Bridge>,
-    updater: Option<update::Updater>,
-}
-
-impl Helpers {
-    /// Stops them and says what the network prompts allowed meanwhile.
-    fn finish(self) -> network::Summary {
-        drop(self.updater);
-        drop(self.refresher);
-        self.bridge.map(Bridge::finish).unwrap_or_default()
-    }
+/// Links this session with `sandd`, which hands it its agent's requests
+/// (when it answers them: `bridge`), tells it whether it is the sandbox's
+/// primary, and keeps the status line's MCP servers (`statusline_mcp`) fresh.
+fn link(dirs: &Dirs, state: &SandboxState, description: &str, bridge: bool, statusline_mcp: Vec<String>) -> Link {
+    Link::start(
+        dirs,
+        SessionInfo {
+            sandbox: state.name.clone(),
+            session: attention::session_id(),
+            started: state::now(),
+            description: description.to_string(),
+            pane: panes::own_pane(),
+            bridge,
+            statusline_mcp,
+        },
+    )
 }
 
 /// Runs the chat on the native surface that showed setup: sand starts the
@@ -1510,8 +1513,25 @@ fn attach_native(
     state: &SandboxState,
     workdir: Option<&Path>,
     keep_alive: KeepAlive,
+    description: &str,
 ) -> Result<i32> {
     log::step(format!("Starting {}", crate::tern::product_name(&profile.name)));
+    // Mounts and hosts the agent asks for, and sbx's network approvals, show in the pane;
+    // without it sand asks about the approvals on the host, unless network prompts are off.
+    let hooks = native::bridge_hooks();
+    let (prompts, bridged) = (profile.network_prompts, profile.bridged(true));
+    let answers = hooks.is_some() || bridged || prompts;
+    let link = link(dirs, state, description, answers, Vec::new());
+    let credentials = usage_credentials(profile, dirs, config);
+    if let (Some(credentials), Some(send)) = (&credentials, native::updates()) {
+        link.watch_limits(credentials.config_dir().to_string_lossy().into_owned(), move |limits| {
+            send(native::Update::Limits(native::Limits {
+                five_hour: limits.five_hour,
+                seven_day: limits.seven_day,
+                stale: limits.stale.is_some(),
+            }));
+        });
+    }
     let workspace = workdir.map(Path::to_path_buf).or_else(|| state.mounts.primary.as_ref().map(|m| m.path.clone()));
     let spec = native::ChatSpec {
         sbx: sbx.clone(),
@@ -1538,38 +1558,32 @@ fn attach_native(
                 state.map(|s| s.mounts.all().map(|m| m.path.clone()).collect()).unwrap_or_default()
             })
         },
-        usage: usage_credentials(profile, dirs, config),
+        usage_poke: credentials.is_some().then(|| {
+            let handle = link.handle();
+            Box::new(move || handle.poke_limits()) as Box<dyn Fn() + Send>
+        }),
     };
-    let helpers = {
+    // While this session is the sandbox's primary, it looks for newer images.
+    let updater = {
         let watch = updater_watch(sbx, dirs, config, profile, state);
-        let (sbx, dirs2, name) = (sbx.clone(), dirs.clone(), state.name.clone());
-        let (prompts, bridged) = (profile.network_prompts, profile.bridged(true));
-        lock::Leadership::start(dirs, &state.name, move || {
-            // Mounts and hosts the agent asks for, and sbx's network approvals, show in the pane;
-            // without it sand asks about the approvals on the host, unless network prompts are off.
-            let hooks = native::bridge_hooks();
-            let bridge =
-                (hooks.is_some() || bridged || prompts).then(|| Bridge::start_with(sbx, dirs2, name, hooks, prompts));
-            let updater = watch.zip(native::update_ui()).and_then(|(watch, ui)| update::start(watch, ui));
-            Helpers { refresher: None, bridge, updater }
+        Primary::start(&link, move || {
+            watch.clone().zip(native::update_ui()).and_then(|(watch, ui)| update::start(watch, ui))
         })
     };
+    // The requests of this session's agent, which the daemon hands it, asked about in this pane.
+    let bridge = answers
+        .then(|| Bridge::start_with(sbx.clone(), dirs.clone(), state.name.clone(), link.handle(), hooks, prompts));
     // Host actions as the person left them in this sandbox's last session: the toggle beside the mode shows it.
     network::remember_auto_approve(dirs, &state.name);
-    // Questions for this session's agent, from whichever session answers the sandbox's requests.
-    let relay = native::confirm_hook().map(|confirm| {
-        relay::Relay::start(&dirs.sandbox_dir(&state.name), &attention::session_id(), panes::own_pane(), confirm)
-    });
     IN_SESSION.store(true, Ordering::SeqCst);
     let code = native::chat(spec).unwrap_or_else(|| Err(anyhow::anyhow!("the native session is gone")));
     IN_SESSION.store(false, Ordering::SeqCst);
-    if let Some(relay) = relay {
-        relay.finish();
-    }
     // This session's Allow all ends with it.
     panes::AutoToggle::end();
     network::end_auto_approve();
-    let summary = helpers.finish(Helpers::finish).unwrap_or_default();
+    drop(updater.finish());
+    let summary = bridge.map(Bridge::finish).unwrap_or_default();
+    drop(link);
     drop(keep_alive);
     let code = code?;
     log_summary(&summary);
@@ -1658,6 +1672,7 @@ fn attach(
     state: &SandboxState,
     workdir: Option<&Path>,
     keep_alive: Option<KeepAlive>,
+    description: &str,
 ) -> Result<ExitStatus> {
     let launch = if args.acp {
         if profile.acp_command.is_empty() {
@@ -1711,41 +1726,39 @@ fn attach(
 
     // A restart onto a newer image ends the agent's UI from here.
     let end = Arc::new(AtomicBool::new(false));
-    let helpers = {
+    // The mod running in the agent's UI; over ACP the UI is the editor's.
+    let ui_mod = profile.shipped_mod().filter(|_| !args.acp);
+    let (prompts, bridged) = (profile.network_prompts, profile.bridged(args.acp));
+    // Claude Code's mod asks sand's questions that are not about access in the agent's UI, outside Tern,
+    // and offers sbx's network approvals there; for any other agent sand asks about those itself,
+    // unless network prompts are off. The bridge also answers what the mod or the MCP server files.
+    let claude_ui = ui_mod == Some(AgentMod::Claude);
+    let ask_pending = prompts && !claude_ui;
+    let answers = bridged || ask_pending;
+    // The status line in the agent's UI shows the MCP servers, which the daemon keeps fresh.
+    let statusline_mcp = if args.acp { Vec::new() } else { state.mcp.clone() };
+    let link = link(dirs, state, description, answers, statusline_mcp);
+    let inline = claude_ui.then(|| network::Inline::new(link.handle()));
+    // The requests of this session's agent, which the daemon hands it, asked about here.
+    let bridge = answers.then(|| {
+        Bridge::start(sbx.clone(), dirs.clone(), state.name.clone(), link.handle(), inline.clone(), ask_pending)
+    });
+    // While this session is the sandbox's primary, it looks for newer images.
+    let updater = {
         let watch = config.filter(|_| !args.acp).and_then(|config| updater_watch(sbx, dirs, config, profile, state));
-        let (sbx, dirs2, name, mcp) = (sbx.clone(), dirs.clone(), state.name.clone(), state.mcp.clone());
-        // The mod running in the agent's UI; over ACP the UI is the editor's.
-        let ui_mod = profile.shipped_mod().filter(|_| !args.acp);
-        let (prompts, bridged) = (profile.network_prompts, profile.bridged(args.acp));
-        let (acp, end) = (args.acp, Arc::clone(&end));
-        lock::Leadership::start(dirs, &state.name, move || {
-            let refresher = (!acp).then(|| Refresher::start(sbx.clone(), dirs2.runtime_dir(&name), mcp)).flatten();
-            // Claude Code's mod asks sand's questions that are not about access in the agent's UI, outside Tern,
-            // and offers sbx's network approvals there; for any other agent sand asks about those itself,
-            // unless network prompts are off. The bridge also answers what the mod or the MCP server files.
-            let claude_ui = ui_mod == Some(AgentMod::Claude);
-            let inline = claude_ui.then(|| network::Inline::new(dirs2.policy_dir(&name)));
-            let ask_pending = prompts && !claude_ui;
-            let bridge = (bridged || ask_pending).then(|| Bridge::start(sbx, dirs2, name, inline.clone(), ask_pending));
-            let updater = watch.and_then(|watch| update::start(watch, update::terminal_ui(end, inline)));
-            Helpers { refresher, bridge, updater }
+        let (end, inline) = (Arc::clone(&end), inline.clone());
+        Primary::start(&link, move || {
+            watch.clone().and_then(|watch| update::start(watch, update::terminal_ui(end.clone(), inline.clone())))
         })
     };
-    // Questions for this session's agent, from whichever session answers the sandbox's requests.
-    let relay = (profile.shipped_mod().is_some() && !args.acp).then(|| {
-        let confirm: network::Confirm = Box::new(network::confirm);
-        relay::Relay::start(&dirs.sandbox_dir(&state.name), &attention::session_id(), panes::own_pane(), confirm)
-    });
     // Host actions as the person left them in this sandbox's last session, with
     // the toggle that turns that off again, where sand asks about them in Tern.
-    if relay.is_some() && network::remember_auto_approve(dirs, &state.name) {
+    if ui_mod.is_some() && network::remember_auto_approve(dirs, &state.name) {
         panes::AutoToggle::show();
     }
     if !args.acp {
-        attention::begin(
-            &profile.name,
-            attention::status_file(&dirs.sandbox_dir(&state.name), &attention::session_id()),
-        );
+        attention::begin(&profile.name);
+        link.on_agent_status(|report| attention::report(&report));
     }
     IN_SESSION.store(true, Ordering::SeqCst);
     let status = match acp::PathMap::new(&state.mounts).filter(|_| args.acp) {
@@ -1756,14 +1769,13 @@ fn attach(
         None => sbx.attach_until(launch, &end),
     };
     IN_SESSION.store(false, Ordering::SeqCst);
-    if let Some(relay) = relay {
-        relay.finish();
-    }
     // This session's Allow all ends with it.
     panes::AutoToggle::end();
     network::end_auto_approve();
     attention::end();
-    let summary = helpers.finish(Helpers::finish).unwrap_or_default();
+    drop(updater.finish());
+    let summary = bridge.map(Bridge::finish).unwrap_or_default();
+    drop(link);
     drop(keep_alive);
     let status = status?;
     log_summary(&summary);
@@ -1787,7 +1799,7 @@ fn attach_prepared(
     let _session = lock::attach(dirs, &state.name, description)?;
     drop(setup);
     let sbx = Sbx::prepared(false);
-    let status = attach(&sbx, dirs, None, args, profile, state, None, None)?;
+    let status = attach(&sbx, dirs, None, args, profile, state, None, None, description)?;
     Ok(status.code().unwrap_or(1))
 }
 

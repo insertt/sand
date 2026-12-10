@@ -25,6 +25,8 @@ Examples:
   sand codex --install-acp zed               register `sand codex --acp` in Zed
   sand claude --install-acp tern             register `sand claude --acp` in Tern
   sand --open-config                         edit sand's config file
+  sand daemon status                         the host daemon and the sessions attached to it
+  sand daemon restart                        switch the daemon to this sand, e.g. after an upgrade
   sand claude -- --continue                  pass arguments to the agent";
 
 #[derive(Debug, Parser)]
@@ -67,6 +69,34 @@ pub enum Command {
     Worktree {
         #[command(subcommand)]
         action: WorktreeCommand,
+    },
+    /// Look at, start, stop or restart sandd, the host daemon sessions share
+    Daemon {
+        #[command(subcommand)]
+        action: DaemonCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum DaemonCommand {
+    /// Whether sandd runs, its version, and the sessions attached to it
+    Status {
+        /// Print it as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Start sandd if it does not run (sessions start it themselves when they need it)
+    Start,
+    /// Stop sandd; attached sessions start it again when they next need it
+    Stop,
+    /// Stop sandd and start this sand's, e.g. after an upgrade; sessions carry on
+    Restart,
+    /// Run sandd in this process (what sessions start, detached)
+    #[command(hide = true)]
+    Run {
+        /// Wait for the daemon running now to end first (an upgrade hands over)
+        #[arg(long)]
+        takeover: bool,
     },
 }
 

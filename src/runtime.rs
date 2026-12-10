@@ -4,10 +4,6 @@
 
 use std::fs;
 use std::path::Path;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::thread::{self, JoinHandle};
-use std::time::Duration;
 
 use anyhow::{Context, Result};
 use console::style;
@@ -15,7 +11,7 @@ use serde::Serialize;
 
 use crate::args;
 use crate::harness::Profile;
-use crate::mcp::{self, McpState, McpStatus};
+use crate::mcp::{McpState, McpStatus};
 use crate::mounts::MountSet;
 use crate::paths::RUNTIME_DIR_NAME;
 use crate::sbx::{Sbx, shell_quote};
@@ -91,42 +87,6 @@ pub fn write_mcp_status(runtime: &Path, statuses: &[McpStatus]) -> Result<()> {
     fs::write(&tmp, text)?;
     fs::rename(&tmp, runtime.join("mcp-status"))?;
     Ok(())
-}
-
-/// Keeps `mcp-status` fresh while a session runs.
-pub struct Refresher {
-    stop: Arc<AtomicBool>,
-    handle: Option<JoinHandle<()>>,
-}
-
-impl Refresher {
-    pub fn start(sbx: Sbx, runtime: std::path::PathBuf, servers: Vec<String>) -> Option<Self> {
-        if servers.is_empty() {
-            return None;
-        }
-        let stop = Arc::new(AtomicBool::new(false));
-        let flag = stop.clone();
-        let handle = thread::spawn(move || {
-            let mut ticks = 0u32;
-            while !flag.load(Ordering::Relaxed) {
-                thread::sleep(Duration::from_millis(250));
-                ticks += 1;
-                if ticks.is_multiple_of(120) {
-                    let _ = write_mcp_status(&runtime, &mcp::status(&sbx, &servers));
-                }
-            }
-        });
-        Some(Self { stop, handle: Some(handle) })
-    }
-}
-
-impl Drop for Refresher {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
-        }
-    }
 }
 
 fn mark(ok: bool) -> console::StyledObject<&'static str> {

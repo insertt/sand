@@ -161,6 +161,17 @@ pub fn sanitize_name(raw: &str) -> String {
     }
 }
 
+/// A 64-bit FNV-1a hash of `text` in hex: stable across runs and platforms.
+#[cfg_attr(windows, allow(dead_code))]
+pub fn long_hash(text: &str) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in text.bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
 fn short_hash(text: &str) -> String {
     // FNV-1a: stable across runs and platforms, unlike the std hasher.
     let mut hash: u32 = 0x811c_9dc5;

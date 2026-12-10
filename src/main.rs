@@ -4,6 +4,7 @@ mod acp;
 mod attention;
 mod cli;
 mod config;
+mod daemon;
 mod editor;
 mod harness;
 mod image;
@@ -17,7 +18,6 @@ mod panes;
 mod paths;
 mod policy;
 mod registry;
-mod relay;
 mod runtime;
 mod sbx;
 mod session;
@@ -44,6 +44,10 @@ use sbx::Sbx;
 
 fn dispatch(cli: Cli) -> Result<i32> {
     let dirs = Dirs::discover()?;
+    // The daemon reads no config: a broken one must not keep sessions from it.
+    if let Some(Command::Daemon { action }) = cli.command {
+        return daemon::command(action, &dirs);
+    }
     // Before the config is loaded, so that a broken one can still be fixed.
     if cli.command.is_none() && cli.run.open_config {
         config::open_in_editor(&dirs)?;
@@ -64,6 +68,7 @@ fn dispatch(cli: Cli) -> Result<i32> {
         Some(Command::Mount(args)) => session::change_mounts(args, true, &dirs, &config),
         Some(Command::Umount(args)) => session::change_mounts(args, false, &dirs, &config),
         Some(Command::Worktree { action }) => session::worktrees(action, &dirs, &config),
+        Some(Command::Daemon { .. }) => unreachable!("handled above"),
         Some(Command::Template { action }) => {
             // `template ls` reads sand's own records and needs no sbx.
             let sbx = || Sbx::connect(true);
