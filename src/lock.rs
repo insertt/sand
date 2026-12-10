@@ -7,26 +7,20 @@
 //!   session is attached.
 //! - **session**: one per attached session, held for as long as it runs;
 //!   listing them says who is attached.
-//! - **leader**: held by the one attached session that answers the sandbox's
-//!   network prompts and looks for newer images; another takes over when it ends.
 //!
-//! All are OS file locks, released automatically if sand crashes or is killed.
+//! All are OS file locks, released automatically if sand crashes or is killed:
+//! what removes a sandbox must be safe even while `sandd` is restarting, so
+//! these stay with the kernel rather than with the daemon. Which session is a
+//! sandbox's primary, and everything sessions hand each other, is `sandd`'s.
 
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
-use std::thread::{self, JoinHandle};
-use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 
 use crate::log;
 use crate::paths::Dirs;
 use crate::state;
-
-/// How often a session that does not lead tries to take over.
-const TAKE_OVER_EVERY: Duration = Duration::from_secs(2);
 
 fn open(path: &Path) -> Result<File> {
     if let Some(dir) = path.parent() {
@@ -118,6 +112,17 @@ pub fn sessions(dirs: &Dirs, sandbox: &str) -> Vec<String> {
     out.into_iter().map(|(_, holder)| holder).collect()
 }
 
+/// The process ids of the sessions attached to `sandbox`.
+pub fn session_pids(dirs: &Dirs, sandbox: &str) -> Vec<String> {
+    let Ok(entries) = fs::read_dir(sessions_dir(dirs, sandbox)) else { return Vec::new() };
+    entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|e| e == "lock") && is_held(p))
+        .filter_map(|p| p.file_stem().map(|s| s.to_string_lossy().into_owned()))
+        .collect()
+}
+
 /// Fails unless no session is attached to `sandbox`: `what` would pull it out
 /// from under them. Called under the setup lock, so that none attaches meanwhile.
 pub fn ensure_alone(dirs: &Dirs, sandbox: &str, what: &str) -> Result<()> {
@@ -135,82 +140,6 @@ pub fn ensure_alone(dirs: &Dirs, sandbox: &str, what: &str) -> Result<()> {
     }
 }
 
-/// Held by the session that runs the sandbox's helpers.
-pub struct Leader {
-    _file: File,
-}
-
-/// Takes the lead of `sandbox`, unless another session has it.
-pub fn try_lead(dirs: &Dirs, sandbox: &str) -> Option<Leader> {
-    let file = open(&dirs.locks_dir().join(format!("{sandbox}.leader"))).ok()?;
-    file.try_lock().ok()?;
-    Some(Leader { _file: file })
-}
-
-/// What a session runs while it leads: started at once when it gets the lead,
-/// or later, once the session that leads ends.
-pub struct Leadership<T: Send + 'static> {
-    stop: Arc<AtomicBool>,
-    held: Arc<Mutex<Option<(T, Leader)>>>,
-    thread: Option<JoinHandle<()>>,
-}
-
-impl<T: Send + 'static> Leadership<T> {
-    /// Calls `begin` as soon as this session leads `sandbox`.
-    pub fn start(dirs: &Dirs, sandbox: &str, begin: impl FnOnce() -> T + Send + 'static) -> Self {
-        let stop = Arc::new(AtomicBool::new(false));
-        let held = Arc::new(Mutex::new(None));
-        if let Some(leader) = try_lead(dirs, sandbox) {
-            *held.lock().unwrap_or_else(PoisonError::into_inner) = Some((begin(), leader));
-            return Self { stop, held, thread: None };
-        }
-        log::info(
-            "another session of this sandbox answers its network prompts; this one takes over when that one ends",
-        );
-        let (dirs, sandbox) = (dirs.clone(), sandbox.to_string());
-        let (flag, slot) = (Arc::clone(&stop), Arc::clone(&held));
-        let thread = thread::spawn(move || {
-            loop {
-                let mut waited = Duration::ZERO;
-                while waited < TAKE_OVER_EVERY {
-                    if flag.load(Ordering::Relaxed) {
-                        return;
-                    }
-                    thread::sleep(Duration::from_millis(250));
-                    waited += Duration::from_millis(250);
-                }
-                if let Some(leader) = try_lead(&dirs, &sandbox) {
-                    let mut slot = slot.lock().unwrap_or_else(PoisonError::into_inner);
-                    if !flag.load(Ordering::Relaxed) {
-                        *slot = Some((begin(), leader));
-                    }
-                    return;
-                }
-            }
-        });
-        Self { stop, held, thread: Some(thread) }
-    }
-
-    /// Stops trying to take over and hands what was started to `end`, if
-    /// anything was; the lead is let go once `end` returns.
-    pub fn finish<R>(mut self, end: impl FnOnce(T) -> R) -> Option<R> {
-        self.stop.store(true, Ordering::Relaxed);
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
-        let (helpers, leader) = self.held.lock().unwrap_or_else(PoisonError::into_inner).take()?;
-        let out = end(helpers);
-        drop(leader);
-        Some(out)
-    }
-}
-
-impl<T: Send + 'static> Drop for Leadership<T> {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-    }
-}
-
 /// Held by a session that set `sandbox` up and handed it to Tern's chat, for
 /// as long as the chat is open. Its own keep-alive keeps the sandbox running
 /// meanwhile, so the `--acp` session Tern starts can skip the setup.
@@ -218,10 +147,12 @@ pub struct Handoff {
     _file: File,
 }
 
+/// Shared: two sessions may each hand the sandbox over to a chat of its own
+/// at once, and neither waits for the other's chat to end.
 pub fn hand_over(dirs: &Dirs, sandbox: &str) -> Result<Handoff> {
     let path = dirs.locks_dir().join(format!("{sandbox}.handoff"));
     let file = open(&path)?;
-    file.lock().with_context(|| format!("locking {}", path.display()))?;
+    file.lock_shared().with_context(|| format!("locking {}", path.display()))?;
     Ok(Handoff { _file: file })
 }
 
@@ -261,6 +192,8 @@ fn read_holder(info: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::thread;
+    use std::time::Duration;
 
     fn dirs(tmp: &Path) -> Dirs {
         Dirs { home: tmp.into(), data: tmp.join("data"), config_file: tmp.join("c.toml") }
@@ -290,6 +223,8 @@ mod tests {
         assert!(err.contains("2 sessions attached") && err.contains("the other one"), "{err}");
         // A different sandbox is unaffected.
         ensure_alone(&dirs, "codex-proj", "recreate it").unwrap();
+        assert_eq!(session_pids(&dirs, "claude-proj").len(), 2);
+        assert!(session_pids(&dirs, "claude-proj").contains(&"1".to_string()));
         drop(first);
         let err = ensure_alone(&dirs, "claude-proj", "recreate it").unwrap_err().to_string();
         assert!(err.contains("has a session attached (the other one)"), "{err}");
@@ -327,28 +262,16 @@ mod tests {
     }
 
     #[test]
-    fn the_lead_passes_on_when_the_leader_ends() {
-        let tmp = tempfile::tempdir().unwrap();
-        let dirs = dirs(tmp.path());
-        let first = Leadership::start(&dirs, "s", || "first");
-        let second = Leadership::start(&dirs, "s", || "second");
-        assert_eq!(first.finish(|h| h), Some("first"));
-        thread::sleep(TAKE_OVER_EVERY + Duration::from_millis(600));
-        assert_eq!(second.finish(|h| h), Some("second"));
-        // Nobody leads now, and one that never got the lead has nothing to finish.
-        let third = Leadership::start(&dirs, "s", || 3);
-        let fourth = Leadership::start(&dirs, "s", || 4);
-        assert_eq!(fourth.finish(|h| h), None);
-        assert_eq!(third.finish(|h| h), Some(3));
-    }
-
-    #[test]
     fn handoff_is_seen_only_while_held() {
         let tmp = tempfile::tempdir().unwrap();
         let dirs = dirs(tmp.path());
         assert!(!handed_over(&dirs, "claude-proj"));
         let handoff = hand_over(&dirs, "claude-proj").unwrap();
         assert!(handed_over(&dirs, "claude-proj") && !handed_over(&dirs, "codex-proj"));
+        // A second session hands over beside the first, without waiting for its chat to end.
+        let second = hand_over(&dirs, "claude-proj").unwrap();
+        drop(second);
+        assert!(handed_over(&dirs, "claude-proj"), "the first still holds it");
         let err = ensure_alone(&dirs, "claude-proj", "recreate it").unwrap_err().to_string();
         assert!(err.contains("Tern's chat"), "{err}");
         drop(handoff);

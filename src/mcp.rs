@@ -39,6 +39,14 @@ pub struct McpStatus {
     pub state: McpState,
 }
 
+/// Whether `name` can be an MCP server's: letters, numbers, dots, hyphens and underscores.
+pub fn valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && !name.starts_with('.')
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+}
+
 /// Normalizes `--mcp a,b --mcp c` into a de-duplicated list, keeping order.
 pub fn normalize(names: &[String]) -> Result<Vec<String>> {
     let mut out: Vec<String> = Vec::new();

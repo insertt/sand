@@ -120,8 +120,8 @@ pub struct ChatSpec {
     pub workspace: Option<PathBuf>,
     /// The host directories the sandbox mounts now, for `@` mentions above the workspace.
     pub mounts: Mounts,
-    /// The Claude login on the host to ask for the subscription limits with.
-    pub usage: Option<crate::usage::Credentials>,
+    /// Tells sandd, which asks for the subscription limits, that a turn ended.
+    pub usage_poke: Option<Box<dyn Fn() + Send>>,
 }
 
 /// Reads the host directories a sandbox mounts, as they are at the time.

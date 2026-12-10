@@ -915,6 +915,94 @@ fn sessions_share_a_sandbox_but_never_lose_it_to_a_recreate() {
     assert_eq!(starting(&env.take_log(), "rm"), vec!["rm --force codex-proj"]);
 }
 
+#[test]
+fn each_sessions_agent_is_asked_about_in_its_own_session() {
+    let env = Env::new();
+    let third = env.root.join("work/third");
+    fs::create_dir_all(&third).unwrap();
+    // Each session asks with a dialog of its own, which records what it was asked.
+    let session = |name: &str| {
+        let asked = env.root.join(format!("asked-{name}"));
+        let confirm = env.root.join(format!("confirm-{name}"));
+        fs::write(&confirm, format!("#!/bin/sh\nprintf '%s\\n---\\n' \"$1\" >> '{}'\n", asked.display())).unwrap();
+        fs::set_permissions(&confirm, fs::Permissions::from_mode(0o755)).unwrap();
+        let gate = env.root.join(format!("gate-{name}"));
+        let child = env
+            .command(&["claude"])
+            .env("FAKE_SBX_RUN_WAIT", &gate)
+            .env("SAND_CONFIRM", &confirm)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let started = PathBuf::from(format!("{}.started", gate.display()));
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !started.exists() {
+            assert!(Instant::now() < deadline, "session {name} never started");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let _ = fs::remove_file(&started);
+        (child, gate, asked)
+    };
+    let (first, first_gate, first_asked) = session("first");
+    let (second, second_gate, second_asked) = session("second");
+
+    // The name each session gave its agent, in the order they started.
+    let log = fs::read_to_string(env.fake.join("log")).unwrap();
+    let ids: Vec<String> = log
+        .lines()
+        .filter(|l| l.starts_with("run --name claude-proj"))
+        .filter_map(|l| l.split_whitespace().find_map(|w| w.strip_prefix("SAND_SESSION=")).map(String::from))
+        .collect();
+    assert_eq!(ids.len(), 2, "{log}");
+
+    let inbox = env.sandbox_dir("claude-proj").join("requests");
+    let results = env.sandbox_dir("claude-proj").join("policy/results");
+    let ask = |id: &str, path: &Path, session: &str| {
+        let request = serde_json::json!({"kind": "mount", "path": env.p(path), "mode": "ro", "session": session});
+        fs::write(inbox.join(format!("{id}.json")), request.to_string()).unwrap();
+    };
+    ask("m1", &env.other, &ids[0]);
+    ask("m2", &third, &ids[1]);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !(results.join("m1.json").exists() && results.join("m2.json").exists()) {
+        assert!(Instant::now() < deadline, "the requests were not answered");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let first_questions = fs::read_to_string(&first_asked).unwrap();
+    let second_questions = fs::read_to_string(&second_asked).unwrap();
+    assert!(
+        first_questions.contains(&env.p(&env.other)) && !first_questions.contains(&env.p(&third)),
+        "{first_questions}"
+    );
+    assert!(
+        second_questions.contains(&env.p(&third)) && !second_questions.contains(&env.p(&env.other)),
+        "{second_questions}"
+    );
+
+    // The daemon knows both, and the first is the sandbox's primary.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let status: serde_json::Value =
+            serde_json::from_slice(&env.ok(&["daemon", "status", "--json"]).stdout).unwrap();
+        let sessions = status["sessions"].as_array().unwrap();
+        assert_eq!(sessions.len(), 2, "{status}");
+        let primary: Vec<&str> =
+            sessions.iter().filter(|s| s["primary"] == true).map(|s| s["session"].as_str().unwrap()).collect();
+        if primary == [ids[0].as_str()] {
+            break;
+        }
+        assert!(Instant::now() < deadline, "{status}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    for (child, gate) in [(first, first_gate), (second, second_gate)] {
+        fs::write(&gate, "").unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "{}", stderr(&out));
+    }
+}
+
 fn git(dir: &Path, args: &[&str]) -> String {
     let out = Command::new("git").arg("-C").arg(dir).args(args).output().unwrap();
     assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));

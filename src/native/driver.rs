@@ -62,10 +62,6 @@ const LOG_TAIL: usize = 12;
 const BRANCH_EVERY: Duration = Duration::from_secs(5);
 const PROBE_EVERY: Duration = Duration::from_secs(30);
 
-/// How often the subscription limits are asked for, and how soon again after a turn.
-const USAGE_EVERY: Duration = Duration::from_secs(180);
-const USAGE_AFTER_TURN: Duration = Duration::from_secs(30);
-
 /// How old the workspace's file list may get while an `@` mention is typed.
 const FILES_EVERY: Duration = Duration::from_secs(10);
 
@@ -117,8 +113,8 @@ pub struct Driver {
     commands: Sender<Command>,
     waker: Option<Waker>,
     stop_probes: Arc<AtomicBool>,
-    /// Set when a turn ends, for the limits to be asked for again.
-    usage_poke: Arc<AtomicBool>,
+    /// Tells sandd a turn ended, for the limits to be asked for again.
+    usage_poke: Option<Box<dyn Fn() + Send>>,
     /// Where the answers to the person's questions go, oldest first.
     confirm_replies: Vec<Sender<ConfirmAnswer>>,
     /// Where answers to sbx's network approvals, and to blocked hosts, go.
@@ -176,7 +172,7 @@ impl Driver {
             commands,
             waker,
             stop_probes: Arc::new(AtomicBool::new(false)),
-            usage_poke: Arc::new(AtomicBool::new(false)),
+            usage_poke: None,
             confirm_replies: Vec::new(),
             approvals: None,
             agent_notes: Vec::new(),
@@ -403,8 +399,12 @@ impl Driver {
                     .filter(|a| !self.t.network.iter().any(|n| n.id == a.id))
                     .map(|a| a.host.clone())
                     .collect();
-                for host in new {
-                    self.t.note(format!("The sandbox asks for network access to {host}"), "warning");
+                // The approvals are the sandbox's, shown in every session of it; only one whose
+                // agent is at work can be the one blocked, and raises a notification.
+                if self.t.turn == Turn::Working {
+                    for host in new {
+                        self.t.note(format!("The sandbox asks for network access to {host}"), "warning");
+                    }
                 }
                 self.t.network = pending;
             }
@@ -415,15 +415,14 @@ impl Driver {
     fn start(&mut self, spec: ChatSpec, now: Instant) {
         self.t.setup.finish(now);
         self.t.turn = Turn::Starting;
-        let ChatSpec { sbx, launch, log, paths, cwd, profile, sandbox, mcp, servers, workspace, mounts, usage } = spec;
+        let ChatSpec { sbx, launch, log, paths, cwd, profile, sandbox, mcp, servers, workspace, mounts, usage_poke } =
+            spec;
         self.workspace = workspace.clone();
         self.mounts = mounts();
         self.above_from = Some((sbx.clone(), sandbox.clone(), cwd.clone(), mounts));
         self.list_files();
         self.probe(sbx.clone(), profile, sandbox, mcp, workspace);
-        if let Some(credentials) = usage {
-            self.watch_usage(credentials);
-        }
+        self.usage_poke = usage_poke;
         let spawned = (|| -> Result<Child> {
             if let Some(parent) = log.parent() {
                 fs::create_dir_all(parent)?;
@@ -464,38 +463,6 @@ impl Driver {
         self.agent = Some(Agent { client, rx, child, log, cwd, open: true });
         let sent = self.client().map(Client::initialize);
         self.check(sent);
-    }
-
-    /// Asks Anthropic, from the host, how much of the subscription's limits is
-    /// spent: every few minutes, and again soon after a turn ends. Failures
-    /// leave the limits as they were; the token stays in [`crate::usage`].
-    fn watch_usage(&self, credentials: crate::usage::Credentials) {
-        let (tx, waker, stop) = (self.commands.clone(), self.waker.clone(), Arc::clone(&self.stop_probes));
-        let poke = Arc::clone(&self.usage_poke);
-        thread::spawn(move || {
-            let mut asked: Option<Instant> = None;
-            loop {
-                let due = asked.is_none_or(|at| {
-                    at.elapsed() >= USAGE_EVERY || poke.load(Ordering::Relaxed) && at.elapsed() >= USAGE_AFTER_TURN
-                });
-                if due {
-                    asked = Some(Instant::now());
-                    poke.store(false, Ordering::Relaxed);
-                    if let Some(Ok(limits)) = crate::usage::fetch(&credentials) {
-                        if tx.send(Command::Update(Update::Limits(limits))).is_err() {
-                            return;
-                        }
-                        if let Some(waker) = &waker {
-                            waker.wake();
-                        }
-                    }
-                }
-                if stop.load(Ordering::Relaxed) {
-                    return;
-                }
-                thread::sleep(Duration::from_millis(500));
-            }
-        });
     }
 
     /// Looks at the branch, the API and the MCP servers again now and then.
@@ -680,7 +647,9 @@ impl Driver {
             (Call::Prompt, Ok(result)) => {
                 let stop = result["stopReason"].as_str();
                 self.t.turn_ended(stop, &result["usage"], now);
-                self.usage_poke.store(true, Ordering::Relaxed);
+                if let Some(poke) = &self.usage_poke {
+                    poke();
+                }
                 if let Some(prompt) = self.forced.take() {
                     // The stop was for this message: it goes now, and the queue runs on after it.
                     self.t.queue_paused = false;
@@ -1846,6 +1815,8 @@ mod tests {
             host: "api.github.com".into(),
             options: vec![crate::network::Choice { id: "once".into(), label: "Allow once".into() }],
         };
+        // This session's agent is at work: it may be the one blocked.
+        d.t.turn = Turn::Working;
         d.command(Command::Update(Update::Pending(vec![approval.clone()])));
         d.command(Command::Update(Update::Pending(vec![approval])));
         let asked: Vec<&str> = d.t.notes.iter().map(|n| n.text.as_str()).collect();
@@ -1853,6 +1824,16 @@ mod tests {
         d.msg(Msg::Network("a1".into(), "once".into()));
         assert_eq!(answered.recv().unwrap(), Answered::Approval("a1".into(), "once".into()));
         assert!(d.t.network.is_empty());
+    }
+
+    #[test]
+    fn an_idle_session_lists_the_sandboxs_approvals_without_a_notification() {
+        let mut d = idle();
+        d.t.hidden = true;
+        let approval = crate::network::Approval { id: "a1".into(), host: "pypi.org".into(), options: vec![] };
+        d.command(Command::Update(Update::Pending(vec![approval])));
+        assert_eq!(d.t.network.len(), 1, "listed, to answer here if the person wants");
+        assert!(d.t.notes.is_empty(), "another session's agent is the one blocked");
     }
 
     #[test]

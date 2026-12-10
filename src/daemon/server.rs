@@ -1,0 +1,1298 @@
+//! `sandd`: one process per data directory that coordinates every sand
+//! session on the host.
+//!
+//! What a sandbox's sessions share happens here, once:
+//!
+//! - the agent's requests (`~/.sand-requests`) are read here and nowhere else,
+//!   and each goes to the session whose agent filed it (the request names it),
+//!   else to the sandbox's primary session; their outcomes are written here;
+//! - what the agent does (`status` requests) goes straight to its session;
+//! - sbx's pending network approvals are polled once per sandbox and sent to
+//!   every session of it, and listed for the mod in `pending.json`;
+//! - a question for the agent's own UI (`question.json`) names the session
+//!   that asks, and its answer goes back to that session alone;
+//! - the subscription limits are asked of Anthropic once for all sessions,
+//!   cached, and backed off when the endpoint says so;
+//! - the oldest session of a sandbox is its primary (it watches for newer
+//!   images, and asks about approvals no UI shows); when it ends the next is.
+//!
+//! The daemon keeps nothing that matters only in memory: sessions say who
+//! they are again whenever they reconnect, send outcomes until they are
+//! written, and the agent's requests wait in their files. So it can end at
+//! any time — idle, upgraded, crashed, `sand daemon restart` — and the next
+//! one (started by the next session that needs it) carries on.
+
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::io::{BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime};
+
+use anyhow::Result;
+use serde_json::{Value, json};
+
+use super::proto::{
+    self, Attached, DaemonStatus, Limits, MIN_PROTOCOL, PROTOCOL, Role, SessionInfo, ToClient, ToDaemon,
+};
+use super::transport::{Endpoint, Identity, Listener, Stream};
+use super::{LATEST_FILE, Latest, VERSION};
+use crate::network;
+use crate::paths::Dirs;
+use crate::sbx::Sbx;
+
+/// How long the daemon stays without sessions before it ends.
+const IDLE: Duration = Duration::from_secs(300);
+/// How long a new daemon waits for the sessions of the last one to come back
+/// before it picks each sandbox's primary: the oldest stays primary.
+const GRACE: Duration = Duration::from_secs(1);
+/// How long a client has to say hello.
+const HELLO_WITHIN: Duration = Duration::from_secs(5);
+/// A client that does not take a message in this long is gone.
+const WRITE_WITHIN: Duration = Duration::from_secs(5);
+/// How often a sandbox's requests are looked for.
+const INTAKE_EVERY: Duration = Duration::from_millis(150);
+/// How often sbx's pending approvals are listed.
+const PENDING_EVERY: Duration = Duration::from_secs(3);
+/// How often the MCP servers' status is refreshed for the status line.
+const MCP_EVERY: Duration = Duration::from_secs(30);
+/// How long a request routed to a session waits for it to come back after it
+/// went away (a daemon restart, a hiccup) before it is answered as failed.
+const ORPHANED_AFTER: Duration = Duration::from_secs(15);
+/// How long a sandbox's service lingers after its last session, for outcomes still due.
+const LINGER: Duration = Duration::from_secs(15);
+/// How often the daemon looks at its executable (replaced: upgraded) and its data directory.
+const LOOK_EVERY: Duration = Duration::from_secs(3);
+
+/// Subscription limits: how often they are asked for, how soon again after a
+/// turn, and how long they may be before they show as out of date.
+const USAGE_EVERY: Duration = Duration::from_secs(180);
+const USAGE_AFTER_TURN: Duration = Duration::from_secs(30);
+const USAGE_STALE: Duration = Duration::from_secs(15 * 60);
+const BACKOFF_MIN: Duration = Duration::from_secs(60);
+const BACKOFF_MAX: Duration = Duration::from_secs(15 * 60);
+
+/// The log is cut over to `sandd.log.1` beyond this.
+const LOG_MAX: u64 = 1 << 20;
+
+static LOG: Mutex<Option<(PathBuf, fs::File)>> = Mutex::new(None);
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn now() -> u64 {
+    crate::state::now()
+}
+
+/// Writes a line to the daemon's log (`run/sandd.log`).
+pub fn note(text: impl AsRef<str>) {
+    let mut log = lock(&LOG);
+    let Some((path, file)) = log.as_mut() else { return };
+    let _ = writeln!(file, "{} [{}] {}", now(), std::process::id(), text.as_ref());
+    if file.metadata().is_ok_and(|m| m.len() > LOG_MAX) {
+        let old = path.with_extension("log.1");
+        let _ = fs::rename(&*path, &old);
+        if let Ok(fresh) = open_log(path) {
+            *file = fresh;
+        }
+    }
+}
+
+fn open_log(path: &Path) -> std::io::Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(path)
+}
+
+/// The log file of the daemon of `endpoint`.
+pub fn log_file(endpoint: &Endpoint) -> PathBuf {
+    endpoint.dir.join("sandd.log")
+}
+
+/// What identifies the executable on disk: replaced, it is another.
+#[derive(Clone, Debug, PartialEq)]
+struct Stamp {
+    len: u64,
+    modified: Option<SystemTime>,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+fn stamp(path: &Path) -> Option<Stamp> {
+    let meta = fs::metadata(path).ok()?;
+    Some(Stamp {
+        len: meta.len(),
+        modified: meta.modified().ok(),
+        #[cfg(unix)]
+        ino: std::os::unix::fs::MetadataExt::ino(&meta),
+    })
+}
+
+/// A connected client.
+struct Conn {
+    id: u64,
+    writer: Mutex<Stream>,
+    pid: u32,
+    version: String,
+    session: Option<SessionInfo>,
+    /// Whether it has been told it is primary.
+    primary: AtomicBool,
+    /// The Claude login it wants the limits of.
+    usage: Mutex<Option<String>>,
+}
+
+impl Conn {
+    /// Sends `message`; a client that cannot take it is cut off.
+    fn send(&self, message: &ToClient) -> bool {
+        let mut writer = lock(&self.writer);
+        let sent = proto::write(&mut *writer, message).is_ok();
+        if !sent {
+            let _ = writer.shutdown(std::net::Shutdown::Both);
+        }
+        sent
+    }
+
+    fn sandbox(&self) -> Option<&str> {
+        self.session.as_ref().map(|s| s.sandbox.as_str())
+    }
+
+    fn session_id(&self) -> Option<&str> {
+        self.session.as_ref().map(|s| s.session.as_str())
+    }
+
+    fn bridge(&self) -> bool {
+        self.session.as_ref().is_some_and(|s| s.bridge)
+    }
+}
+
+/// A request routed to a session, until its outcome is written.
+struct Inflight {
+    session: String,
+    /// Since when that session has been gone.
+    orphaned: Option<Instant>,
+}
+
+/// A question shown in the agent's UI, for one session's agent.
+#[derive(Clone)]
+struct Question {
+    id: String,
+    session: String,
+    question: String,
+    yes: String,
+    no: String,
+}
+
+/// What the daemon knows about one sandbox while sessions of it run.
+#[derive(Default)]
+struct Sandbox {
+    inflight: HashMap<String, Inflight>,
+    questions: Vec<Question>,
+    /// sbx's pending approvals, as last sent (`None` before the first list).
+    pending: Option<Value>,
+    /// The service thread runs.
+    serving: bool,
+    /// Since when it has had no session.
+    empty_since: Option<Instant>,
+}
+
+#[derive(Default)]
+struct Usage {
+    /// The login directory, and its limits as last read.
+    cached: HashMap<String, Limits>,
+    asked: HashMap<String, Instant>,
+    /// Not asked again before.
+    backoff_until: HashMap<String, (Instant, Duration)>,
+    /// Why they are out of date, when the last ask did not get them.
+    trouble: HashMap<String, String>,
+    poked: bool,
+}
+
+pub struct Daemon {
+    dirs: Dirs,
+    endpoint: Endpoint,
+    sbx: Sbx,
+    listener: Listener,
+    started: u64,
+    born: Instant,
+    /// How long it waits for the last daemon's sessions before picking primaries.
+    grace: Duration,
+    exe: Option<(PathBuf, Option<Stamp>)>,
+    /// The data directory it serves: one made again at the same path is another's.
+    data: Option<Identity>,
+    next_id: AtomicU64,
+    conns: Mutex<HashMap<u64, Arc<Conn>>>,
+    sandboxes: Mutex<HashMap<String, Sandbox>>,
+    usage: Mutex<Usage>,
+    /// Set once the daemon is to end, with why.
+    ending: Mutex<Option<String>>,
+    outdated: AtomicBool,
+    idle_since: Mutex<Option<Instant>>,
+    idle: Duration,
+}
+
+/// Runs the daemon of `dirs` in this process until it ends. With `takeover`
+/// it waits for a daemon still running to end first (an upgrade hands over).
+pub fn run(dirs: &Dirs, takeover: bool) -> Result<i32> {
+    let endpoint = Endpoint::of(dirs);
+    endpoint.prepare()?;
+    let lock_path = dirs.locks_dir().join("sandd.lock");
+    let deadline = Instant::now() + Duration::from_secs(if takeover { 20 } else { 0 });
+    let held = loop {
+        if let Some(held) = crate::lock::try_hold(&lock_path)? {
+            break held;
+        }
+        if Instant::now() >= deadline {
+            // Another daemon runs: nothing to do.
+            return Ok(0);
+        }
+        thread::sleep(Duration::from_millis(50));
+    };
+    let log = log_file(&endpoint);
+    *lock(&LOG) = open_log(&log).ok().map(|file| (log.clone(), file));
+    // What the code it shares with sessions logs goes to the daemon's log too.
+    crate::log::set_sink(Some(Box::new(|line| note(format!("{line:?}")))));
+
+    // A newer sand handed its executable over: that one serves.
+    if let Some(latest) = super::latest(dirs)
+        && proto::newer(&latest.version, VERSION) == Some(true)
+        && Path::new(&latest.exe).is_file()
+    {
+        note(format!("sand {} is newer; handing over to {}", latest.version, latest.exe));
+        drop(held);
+        super::spawn_exe(Path::new(&latest.exe), dirs, true)?;
+        return Ok(0);
+    }
+
+    let idle = std::env::var("SAND_DAEMON_IDLE_SECS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .map(Duration::from_secs)
+        .unwrap_or(IDLE);
+    // Taking over, the last daemon's sessions are on their way back: the oldest stays primary.
+    let grace = if takeover { GRACE } else { Duration::ZERO };
+    let daemon = Daemon::start(dirs, Sbx::prepared(false).quiet(), idle, grace)?;
+    daemon.main_loop();
+    drop(held);
+    Ok(0)
+}
+
+impl Daemon {
+    /// Listens, and serves clients from now on; `main_loop` keeps it going.
+    fn start(dirs: &Dirs, sbx: Sbx, idle: Duration, grace: Duration) -> Result<Arc<Self>> {
+        let endpoint = Endpoint::of(dirs);
+        let listener = Listener::bind(&endpoint)?;
+        let exe = std::env::current_exe().ok().map(|path| {
+            let stamp = stamp(&path);
+            (path, stamp)
+        });
+        let daemon = Arc::new(Daemon {
+            dirs: dirs.clone(),
+            sbx,
+            started: now(),
+            born: Instant::now(),
+            grace,
+            exe,
+            data: Identity::of(&dirs.data),
+            next_id: AtomicU64::new(1),
+            conns: Mutex::new(HashMap::new()),
+            sandboxes: Mutex::new(HashMap::new()),
+            usage: Mutex::new(Usage::default()),
+            ending: Mutex::new(None),
+            outdated: AtomicBool::new(false),
+            idle_since: Mutex::new(Some(Instant::now())),
+            idle,
+            endpoint,
+            listener,
+        });
+        daemon.load_usage();
+        note(format!("sandd {VERSION} (protocol {PROTOCOL}) listening at {}", daemon.endpoint.describe()));
+        {
+            let daemon = Arc::clone(&daemon);
+            thread::Builder::new().name("sandd-accept".into()).spawn(move || daemon.accept())?;
+        }
+        {
+            let daemon = Arc::clone(&daemon);
+            thread::Builder::new().name("sandd-usage".into()).spawn(move || daemon.watch_usage())?;
+        }
+        Ok(daemon)
+    }
+
+    /// Runs until the daemon is to end, then ends it.
+    fn main_loop(&self) {
+        let mut looked = Instant::now();
+        loop {
+            thread::sleep(Duration::from_millis(100));
+            if let Some(reason) = lock(&self.ending).clone() {
+                self.end(&reason);
+                return;
+            }
+            self.check_idle();
+            self.assign_primaries();
+            if looked.elapsed() >= LOOK_EVERY {
+                looked = Instant::now();
+                self.look_around();
+            }
+        }
+    }
+
+    fn stop(&self, reason: &str) {
+        let mut ending = lock(&self.ending);
+        if ending.is_none() {
+            *ending = Some(reason.to_string());
+        }
+    }
+
+    /// Tells every client the daemon ends, and removes what says it runs.
+    fn end(&self, reason: &str) {
+        note(format!("ending: {reason}"));
+        let conns: Vec<Arc<Conn>> = lock(&self.conns).values().cloned().collect();
+        for conn in conns {
+            conn.send(&ToClient::Restarting { reason: reason.to_string() });
+            let _ = lock(&conn.writer).shutdown(std::net::Shutdown::Both);
+        }
+        let _ = self.listener.set_nonblocking(true);
+        self.listener.unlink(&self.endpoint);
+        // Not into a data directory made again since: it is another daemon's.
+        if Identity::of(&self.dirs.data) == self.data {
+            self.save_usage();
+        }
+    }
+
+    fn check_idle(&self) {
+        let sessions = lock(&self.conns).values().any(|c| c.session.is_some());
+        let mut idle = lock(&self.idle_since);
+        match (*idle, sessions) {
+            (_, true) => *idle = None,
+            (None, false) => *idle = Some(Instant::now()),
+            (Some(since), false) if since.elapsed() >= self.idle => self.stop("idle"),
+            _ => {}
+        }
+    }
+
+    /// Ends when the data directory is gone, or hands over when the
+    /// executable was replaced (an upgrade): the new one serves from now on.
+    fn look_around(&self) {
+        if !self.dirs.data.is_dir() || Identity::of(&self.dirs.data) != self.data {
+            self.stop("the data directory is gone");
+            return;
+        }
+        let Some((path, was)) = &self.exe else { return };
+        let is = stamp(path);
+        if is == *was || self.outdated.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        if is.is_some() {
+            note(format!("{} was replaced; handing over to it", path.display()));
+            if let Err(err) = super::spawn_exe(path, &self.dirs, true) {
+                note(format!("could not start the new daemon: {err:#}"));
+            }
+        }
+        self.stop("sand was upgraded");
+    }
+
+    fn accept(self: Arc<Self>) {
+        loop {
+            match self.listener.accept() {
+                Ok(stream) => {
+                    if lock(&self.ending).is_some() {
+                        return;
+                    }
+                    let daemon = Arc::clone(&self);
+                    let _ = thread::Builder::new().name("sandd-conn".into()).spawn(move || daemon.serve(stream));
+                }
+                Err(_) if lock(&self.ending).is_some() => return,
+                Err(err) => {
+                    note(format!("accept failed: {err}"));
+                    thread::sleep(Duration::from_millis(200));
+                }
+            }
+        }
+    }
+
+    /// Talks to one client until it goes.
+    fn serve(self: Arc<Self>, stream: Stream) {
+        let Ok(read_half) = stream.try_clone() else { return };
+        let _ = stream.set_write_timeout(Some(WRITE_WITHIN));
+        let _ = read_half.set_read_timeout(Some(HELLO_WITHIN));
+        let mut reader = BufReader::new(read_half);
+        let Ok(Some(ToDaemon::Hello { protocol, version, pid, role, session, token, exe })) = proto::read(&mut reader)
+        else {
+            return;
+        };
+        let refuse = |stream: &Stream, reason: String| {
+            let mut stream = stream;
+            let _ = proto::write(&mut stream, &ToClient::Refused { reason, protocol: PROTOCOL });
+        };
+        if !self.listener.admits(token.as_deref()) {
+            note(format!("refused pid {pid}: wrong secret"));
+            refuse(&stream, "not admitted".into());
+            return;
+        }
+        // A newer sand: this daemon steps aside for it, and its sessions come back to the new one.
+        if protocol > PROTOCOL || proto::newer(&version, VERSION) == Some(true) {
+            note(format!("sand {version} (protocol {protocol}, pid {pid}) is newer; handing over"));
+            if let Some(exe) = exe.filter(|e| Path::new(e).is_absolute()) {
+                record_latest(&self.dirs, &Latest { version: version.clone(), exe });
+            }
+            let mut stream = &stream;
+            let _ = proto::write(&mut stream, &ToClient::Restarting { reason: format!("sand {version} takes over") });
+            self.stop(&format!("a newer sand ({version}) connected"));
+            return;
+        }
+        if protocol < MIN_PROTOCOL {
+            refuse(&stream, format!("sandd {VERSION} no longer speaks protocol {protocol}; restart this session"));
+            return;
+        }
+        let session = match (role, session) {
+            (Role::Session, Some(info)) => match valid(info) {
+                Some(info) => Some(info),
+                None => {
+                    refuse(&stream, "that session is not valid".into());
+                    return;
+                }
+            },
+            (Role::Session, None) => {
+                refuse(&stream, "a session says who it is".into());
+                return;
+            }
+            (Role::Control, _) => None,
+        };
+        let _ = reader.get_ref().set_read_timeout(None);
+        let conn = Arc::new(Conn {
+            id: self.next_id.fetch_add(1, Ordering::Relaxed),
+            writer: Mutex::new(stream),
+            pid,
+            version,
+            session,
+            primary: AtomicBool::new(false),
+            usage: Mutex::new(None),
+        });
+        self.join(&conn);
+        while let Ok(Some(message)) = proto::read::<ToDaemon>(&mut reader) {
+            if !self.handle(&conn, message) {
+                break;
+            }
+        }
+        self.leave(&conn);
+    }
+
+    fn join(self: &Arc<Self>, conn: &Arc<Conn>) {
+        lock(&self.conns).insert(conn.id, Arc::clone(conn));
+        let Some(info) = &conn.session else {
+            conn.send(&ToClient::Welcome {
+                protocol: PROTOCOL,
+                version: VERSION.to_string(),
+                pid: std::process::id(),
+                primary: false,
+            });
+            return;
+        };
+        note(format!(
+            "session {} of '{}' (pid {}, sand {}) attached",
+            info.session, info.sandbox, conn.pid, conn.version
+        ));
+        let pending = {
+            let mut sandboxes = lock(&self.sandboxes);
+            let sandbox = sandboxes.entry(info.sandbox.clone()).or_default();
+            sandbox.empty_since = None;
+            // Back: what it was answering is its again.
+            for inflight in sandbox.inflight.values_mut().filter(|i| i.session == info.session) {
+                inflight.orphaned = None;
+            }
+            sandbox.pending.clone()
+        };
+        conn.send(&ToClient::Welcome {
+            protocol: PROTOCOL,
+            version: VERSION.to_string(),
+            pid: std::process::id(),
+            primary: false,
+        });
+        if let Some(approvals) = pending {
+            conn.send(&ToClient::Pending { approvals });
+        }
+        self.serve_sandbox(&info.sandbox);
+        self.assign_primaries();
+    }
+
+    fn leave(&self, conn: &Arc<Conn>) {
+        lock(&self.conns).remove(&conn.id);
+        let Some(info) = &conn.session else { return };
+        note(format!("session {} of '{}' detached", info.session, info.sandbox));
+        let still_here = self.session_conn(&info.sandbox, &info.session).is_some();
+        let mut rewrite = false;
+        {
+            let mut sandboxes = lock(&self.sandboxes);
+            if let Some(sandbox) = sandboxes.get_mut(&info.sandbox) {
+                if !still_here {
+                    for inflight in sandbox.inflight.values_mut().filter(|i| i.session == info.session) {
+                        inflight.orphaned = Some(Instant::now());
+                    }
+                    let before = sandbox.questions.len();
+                    sandbox.questions.retain(|q| q.session != info.session);
+                    rewrite = sandbox.questions.len() != before;
+                }
+                if self.sessions_of(&info.sandbox).is_empty() {
+                    sandbox.empty_since = Some(Instant::now());
+                }
+            }
+        }
+        if rewrite {
+            self.write_question(&info.sandbox);
+        }
+        self.assign_primaries();
+    }
+
+    /// Answers one message; false to end the connection.
+    fn handle(&self, conn: &Arc<Conn>, message: ToDaemon) -> bool {
+        match message {
+            ToDaemon::Hello { .. } => return false,
+            ToDaemon::Ping => {
+                conn.send(&ToClient::Pong);
+            }
+            ToDaemon::Status => {
+                conn.send(&ToClient::Status { status: self.status() });
+            }
+            ToDaemon::Stop { reason } => {
+                note(format!("asked to stop by pid {}: {reason}", conn.pid));
+                self.stop(&reason);
+                return false;
+            }
+            ToDaemon::Outcome { id, outcome } => self.outcome(conn, &id, &outcome),
+            ToDaemon::Question { id, question, yes, no } => {
+                let (Some(sandbox), Some(session)) = (conn.sandbox(), conn.session_id()) else { return true };
+                if !network::valid_request_id(&id) {
+                    return true;
+                }
+                {
+                    let mut sandboxes = lock(&self.sandboxes);
+                    let entry = sandboxes.entry(sandbox.to_string()).or_default();
+                    entry.questions.retain(|q| q.id != id);
+                    entry.questions.push(Question { id, session: session.to_string(), question, yes, no });
+                }
+                self.write_question(sandbox);
+            }
+            ToDaemon::Unquestion { id } => {
+                let Some(sandbox) = conn.sandbox() else { return true };
+                {
+                    let mut sandboxes = lock(&self.sandboxes);
+                    if let Some(entry) = sandboxes.get_mut(sandbox) {
+                        entry.questions.retain(|q| !(q.id == id && Some(q.session.as_str()) == conn.session_id()));
+                    }
+                }
+                self.write_question(sandbox);
+            }
+            ToDaemon::Usage { config_dir } => {
+                let limits = self.limits_of(&config_dir);
+                *lock(&conn.usage) = Some(config_dir);
+                if let Some(limits) = limits {
+                    conn.send(&ToClient::Limits { limits });
+                }
+            }
+            ToDaemon::UsagePoke => lock(&self.usage).poked = true,
+        }
+        true
+    }
+
+    fn status(&self) -> DaemonStatus {
+        let conns: Vec<Arc<Conn>> = lock(&self.conns).values().cloned().collect();
+        let mut sessions: Vec<Attached> = conns
+            .iter()
+            .filter_map(|c| {
+                let info = c.session.as_ref()?;
+                Some(Attached {
+                    sandbox: info.sandbox.clone(),
+                    session: info.session.clone(),
+                    pid: c.pid,
+                    description: info.description.clone(),
+                    primary: c.primary.load(Ordering::Relaxed),
+                    version: c.version.clone(),
+                })
+            })
+            .collect();
+        sessions.sort_by(|a, b| (&a.sandbox, a.pid).cmp(&(&b.sandbox, b.pid)));
+        DaemonStatus {
+            pid: std::process::id(),
+            version: VERSION.to_string(),
+            protocol: PROTOCOL,
+            started: self.started,
+            endpoint: self.endpoint.describe(),
+            sessions,
+            outdated: self.outdated.load(Ordering::Relaxed),
+        }
+    }
+
+    /// The sessions of `sandbox`, oldest first.
+    fn sessions_of(&self, sandbox: &str) -> Vec<Arc<Conn>> {
+        let mut found: Vec<Arc<Conn>> =
+            lock(&self.conns).values().filter(|c| c.sandbox() == Some(sandbox)).cloned().collect();
+        found.sort_by_key(|c| (c.session.as_ref().map_or(0, |s| s.started), c.pid, c.id));
+        found
+    }
+
+    fn session_conn(&self, sandbox: &str, session: &str) -> Option<Arc<Conn>> {
+        self.sessions_of(sandbox).into_iter().find(|c| c.session_id() == Some(session))
+    }
+
+    /// Makes the oldest session of each sandbox (one that answers requests,
+    /// if any does) its primary, telling those whose part changed. A new
+    /// daemon first waits a moment for the last one's sessions to come back.
+    fn assign_primaries(&self) {
+        if self.born.elapsed() < self.grace {
+            return;
+        }
+        let sandboxes: HashSet<String> =
+            lock(&self.conns).values().filter_map(|c| c.sandbox().map(str::to_string)).collect();
+        for sandbox in sandboxes {
+            let sessions = self.sessions_of(&sandbox);
+            let primary = sessions.iter().find(|c| c.bridge()).or(sessions.first()).map(|c| c.id);
+            for conn in &sessions {
+                let is = Some(conn.id) == primary;
+                if conn.primary.swap(is, Ordering::Relaxed) != is {
+                    conn.send(&ToClient::Primary { primary: is });
+                }
+            }
+        }
+    }
+
+    /// The session that answers requests naming no session (or one not here).
+    fn primary_of(&self, sandbox: &str) -> Option<Arc<Conn>> {
+        let sessions = self.sessions_of(sandbox);
+        sessions
+            .iter()
+            .find(|c| c.bridge() && c.primary.load(Ordering::Relaxed))
+            .or_else(|| sessions.iter().find(|c| c.bridge()))
+            .cloned()
+    }
+
+    /// Starts the thread that serves `sandbox`'s requests, unless it runs.
+    fn serve_sandbox(self: &Arc<Self>, sandbox: &str) {
+        {
+            let mut sandboxes = lock(&self.sandboxes);
+            let entry = sandboxes.entry(sandbox.to_string()).or_default();
+            if entry.serving {
+                return;
+            }
+            entry.serving = true;
+        }
+        let service = Service { daemon: Arc::clone(self), sandbox: sandbox.to_string() };
+        let _ = thread::Builder::new().name(format!("sandd-{sandbox}")).spawn(move || service.run());
+    }
+
+    /// Writes the outcome of request `id`, which `conn` answered, where the agent reads it.
+    fn outcome(&self, conn: &Arc<Conn>, id: &str, outcome: &Value) {
+        let (Some(sandbox), Some(session)) = (conn.sandbox(), conn.session_id()) else { return };
+        if !network::valid_request_id(id) || !outcome.is_object() {
+            return;
+        }
+        let results = self.dirs.policy_dir(sandbox).join("results");
+        let file = results.join(format!("{id}.json"));
+        let mine = {
+            let mut sandboxes = lock(&self.sandboxes);
+            let entry = sandboxes.entry(sandbox.to_string()).or_default();
+            match entry.inflight.get(id) {
+                Some(inflight) if inflight.session == session => {
+                    entry.inflight.remove(id);
+                    true
+                }
+                Some(_) => false,
+                // Routed by the daemon before this one: written unless it already is.
+                None => !file.exists(),
+            }
+        };
+        if mine {
+            let _ = fs::create_dir_all(&results);
+            if let Err(err) = network::write_json(&file, outcome) {
+                note(format!("could not write {}: {err}", file.display()));
+                return;
+            }
+        }
+        conn.send(&ToClient::Written { id: id.to_string() });
+    }
+
+    /// Puts the latest question for the agent's UI in `question.json`, naming
+    /// the session whose agent should show it; removes it when none is asked.
+    fn write_question(&self, sandbox: &str) {
+        let latest = lock(&self.sandboxes).get(sandbox).and_then(|s| s.questions.last().cloned());
+        let file = self.dirs.policy_dir(sandbox).join(network::QUESTION_FILE);
+        match latest {
+            Some(q) => {
+                let _ = fs::create_dir_all(self.dirs.policy_dir(sandbox));
+                let body = json!({"id": q.id, "question": q.question, "yes": q.yes, "no": q.no, "session": q.session});
+                let _ = network::write_json(&file, &body);
+            }
+            None => {
+                let _ = fs::remove_file(file);
+            }
+        }
+    }
+
+    // --- subscription limits -------------------------------------------------
+
+    fn usage_file(&self) -> PathBuf {
+        self.endpoint.dir.join("usage.json")
+    }
+
+    /// The limits the last daemon read, so that a restart neither shows
+    /// nothing nor asks again at once. Only percentages: no login is kept.
+    fn load_usage(&self) {
+        let Some(saved) =
+            fs::read_to_string(self.usage_file()).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        else {
+            return;
+        };
+        let mut usage = lock(&self.usage);
+        if let Ok(cached) = serde_json::from_value::<HashMap<String, Limits>>(saved["cached"].clone()) {
+            usage.cached = cached;
+        }
+        // Asked recently: not asked again before its time.
+        let since = |at: u64| Duration::from_secs(now().saturating_sub(at));
+        let cached: Vec<(String, u64)> = usage.cached.iter().map(|(k, v)| (k.clone(), v.fetched_at)).collect();
+        for (dir, at) in cached {
+            if let Some(at) = Instant::now().checked_sub(since(at)) {
+                usage.asked.insert(dir, at);
+            }
+        }
+    }
+
+    fn save_usage(&self) {
+        let cached = lock(&self.usage).cached.clone();
+        let _ = network::write_json(&self.usage_file(), &json!({ "cached": cached }));
+    }
+
+    /// The limits read with the login in `dir`, marked out of date when they are.
+    fn limits_of(&self, dir: &str) -> Option<Limits> {
+        let usage = lock(&self.usage);
+        let mut limits = usage.cached.get(dir)?.clone();
+        let age = Duration::from_secs(now().saturating_sub(limits.fetched_at));
+        limits.stale = match usage.trouble.get(dir) {
+            Some(why) => Some(why.clone()),
+            None if age > USAGE_STALE => Some("not read for a while".into()),
+            None => None,
+        };
+        Some(limits)
+    }
+
+    /// Asks for the limits of each login a session wants, as often as is
+    /// polite, and sends them to the sessions that want them.
+    fn watch_usage(self: Arc<Self>) {
+        loop {
+            thread::sleep(Duration::from_millis(500));
+            if lock(&self.ending).is_some() {
+                return;
+            }
+            let wanted: HashSet<String> = lock(&self.conns).values().filter_map(|c| lock(&c.usage).clone()).collect();
+            let poked = std::mem::take(&mut lock(&self.usage).poked);
+            for dir in wanted {
+                let due = {
+                    let usage = lock(&self.usage);
+                    let waited = usage.asked.get(&dir).map(Instant::elapsed);
+                    let backed_off = usage.backoff_until.get(&dir).is_some_and(|(until, _)| Instant::now() < *until);
+                    !backed_off && waited.is_none_or(|w| w >= USAGE_EVERY || (poked && w >= USAGE_AFTER_TURN))
+                };
+                if due {
+                    self.ask_usage(&dir);
+                }
+            }
+        }
+    }
+
+    fn ask_usage(&self, dir: &str) {
+        lock(&self.usage).asked.insert(dir.to_string(), Instant::now());
+        let fetched = crate::usage::fetch(&crate::usage::Credentials::new(Path::new(dir)));
+        let trouble = {
+            let mut usage = lock(&self.usage);
+            match fetched {
+                crate::usage::Fetched::Limits(limits) => {
+                    usage.backoff_until.remove(dir);
+                    usage.trouble.remove(dir);
+                    usage.cached.insert(
+                        dir.to_string(),
+                        Limits {
+                            five_hour: limits.five_hour,
+                            seven_day: limits.seven_day,
+                            fetched_at: now(),
+                            stale: None,
+                        },
+                    );
+                    None
+                }
+                crate::usage::Fetched::NoLogin => return,
+                crate::usage::Fetched::Expired => {
+                    Some("the Claude login on this computer has expired; running `claude` on it renews it".to_string())
+                }
+                crate::usage::Fetched::RateLimited(retry) => {
+                    let last = usage.backoff_until.get(dir).map(|(_, d)| *d);
+                    let wait = backoff(last, retry);
+                    note(format!("usage endpoint: asked too often; waiting {}s", wait.as_secs()));
+                    usage.backoff_until.insert(dir.to_string(), (Instant::now() + wait, wait));
+                    Some("Anthropic asked sand to ask for the limits less often".to_string())
+                }
+                crate::usage::Fetched::Failed(err) => {
+                    note(format!("usage endpoint: {err:#}"));
+                    Some("sand could not read the limits lately".to_string())
+                }
+            }
+        };
+        {
+            let mut usage = lock(&self.usage);
+            match trouble {
+                Some(why) => usage.trouble.insert(dir.to_string(), why),
+                None => usage.trouble.remove(dir),
+            };
+        }
+        let Some(limits) = self.limits_of(dir) else { return };
+        let conns: Vec<Arc<Conn>> = lock(&self.conns).values().cloned().collect();
+        for conn in conns.iter().filter(|c| lock(&c.usage).as_deref() == Some(dir)) {
+            conn.send(&ToClient::Limits { limits: limits.clone() });
+        }
+        self.save_usage();
+    }
+}
+
+/// How long to wait after the endpoint said "too many requests": what it
+/// asks, and twice as long as the last wait each time it says so again.
+fn backoff(last: Option<Duration>, retry: Option<Duration>) -> Duration {
+    let doubled = last.map_or(Duration::ZERO, |d| d * 2);
+    retry.unwrap_or_default().max(doubled).clamp(BACKOFF_MIN, BACKOFF_MAX)
+}
+
+/// Checks a session's hello: everything in it becomes a path or a log line.
+fn valid(mut info: SessionInfo) -> Option<SessionInfo> {
+    let name_ok = info.sandbox.len() >= 2
+        && info.sandbox.len() <= 128
+        && info.sandbox.chars().next().is_some_and(|c| c.is_ascii_alphanumeric())
+        && info.sandbox.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.');
+    if !name_ok || !crate::attention::valid_session(&info.session) {
+        return None;
+    }
+    if info.pane.as_ref().is_some_and(|p| p.len() > 20 || !p.bytes().all(|b| b.is_ascii_digit())) {
+        info.pane = None;
+    }
+    info.description = info.description.chars().filter(|c| !c.is_control()).take(500).collect();
+    info.statusline_mcp.retain(|s| crate::mcp::valid_name(s));
+    Some(info)
+}
+
+/// The thread that serves one sandbox: its requests, sbx's approvals for it,
+/// and its status line's MCP servers. It ends a while after its last session.
+struct Service {
+    daemon: Arc<Daemon>,
+    sandbox: String,
+}
+
+impl Service {
+    fn daemon(&self) -> &Arc<Daemon> {
+        &self.daemon
+    }
+
+    fn run(self) {
+        let d = self.daemon();
+        let (inbox, policy) = (d.dirs.requests_dir(&self.sandbox), d.dirs.policy_dir(&self.sandbox));
+        let _ = fs::create_dir_all(&inbox);
+        let _ = fs::create_dir_all(policy.join("results"));
+        self.clear_dead_runs();
+        let (mut pending_at, mut mcp_at, mut expired_at) = (None::<Instant>, Instant::now(), Instant::now());
+        note(format!("serving sandbox '{}'", self.sandbox));
+        loop {
+            if lock(&d.ending).is_some() {
+                return;
+            }
+            let empty_for = lock(&d.sandboxes).get(&self.sandbox).and_then(|s| s.empty_since).map(|t| t.elapsed());
+            if empty_for.is_some_and(|e| e >= LINGER) {
+                break;
+            }
+            self.intake(&inbox, &policy);
+            self.answer_orphans(&policy);
+            if pending_at.is_none_or(|t| t.elapsed() >= PENDING_EVERY) {
+                pending_at = Some(Instant::now());
+                self.list_pending(&policy);
+            }
+            if mcp_at.elapsed() >= MCP_EVERY {
+                mcp_at = Instant::now();
+                self.refresh_mcp();
+            }
+            if expired_at.elapsed() >= Duration::from_secs(60) {
+                expired_at = Instant::now();
+                network::expire_results(&policy.join("results"));
+            }
+            thread::sleep(INTAKE_EVERY);
+        }
+        note(format!("sandbox '{}' has no sessions left", self.sandbox));
+        // What the sandbox reads would be stale with nobody to answer it.
+        let _ = fs::remove_file(policy.join("pending.json"));
+        let _ = fs::remove_file(policy.join(network::QUESTION_FILE));
+        let mut sandboxes = lock(&d.sandboxes);
+        // A session that came back meanwhile keeps it served.
+        if d.sessions_of(&self.sandbox).is_empty() {
+            sandboxes.remove(&self.sandbox);
+        } else if let Some(entry) = sandboxes.get_mut(&self.sandbox) {
+            entry.serving = false;
+            drop(sandboxes);
+            d.serve_sandbox(&self.sandbox);
+        }
+    }
+
+    /// Takes the requests the agent filed, each to the session it is for.
+    fn intake(&self, inbox: &Path, policy: &Path) {
+        let d = self.daemon();
+        for (id, path) in network::inbox_entries(inbox).into_iter().take(20) {
+            if lock(&d.sandboxes).get(&self.sandbox).is_some_and(|s| s.inflight.contains_key(&id)) {
+                // Sent already, and not yet removed: removed now.
+                let _ = fs::remove_file(&path);
+                continue;
+            }
+            let request = match network::read_request_file(&path) {
+                network::Intake::NotYet => continue,
+                network::Intake::Unreadable => {
+                    let _ = fs::remove_file(&path);
+                    let failed = json!({"ok": false, "allowed": false, "message": "sand could not read the request"});
+                    let _ = network::write_json(&policy.join("results").join(format!("{id}.json")), &failed);
+                    continue;
+                }
+                network::Intake::Request(request) => request,
+            };
+            let session =
+                request["session"].as_str().filter(|s| crate::attention::valid_session(s)).map(str::to_string);
+            match request["kind"].as_str() {
+                Some("status") => {
+                    let _ = fs::remove_file(&path);
+                    if let Some(conn) = session.and_then(|s| d.session_conn(&self.sandbox, &s)) {
+                        conn.send(&ToClient::AgentStatus { report: request });
+                    }
+                }
+                Some("answer") => {
+                    let _ = fs::remove_file(&path);
+                    self.pass_answer(policy, &id, &request);
+                }
+                _ => {
+                    let target = session
+                        .as_deref()
+                        .and_then(|s| d.session_conn(&self.sandbox, s))
+                        .filter(|c| c.bridge())
+                        .or_else(|| d.primary_of(&self.sandbox));
+                    // Nobody answers requests now: it waits for a session that does.
+                    let Some(conn) = target else { continue };
+                    let Some(session) = conn.session_id().map(str::to_string) else { continue };
+                    lock(&d.sandboxes)
+                        .entry(self.sandbox.clone())
+                        .or_default()
+                        .inflight
+                        .insert(id.clone(), Inflight { session, orphaned: None });
+                    if conn.send(&ToClient::Request { id: id.clone(), request }) {
+                        let _ = fs::remove_file(&path);
+                    } else if let Some(s) = lock(&d.sandboxes).get_mut(&self.sandbox) {
+                        // Sent next time, perhaps elsewhere.
+                        s.inflight.remove(&id);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The agent's UI answered a question: to the session that asks it.
+    fn pass_answer(&self, policy: &Path, id: &str, request: &Value) {
+        let d = self.daemon();
+        let said = match request["said"].as_str() {
+            Some("yes") => Some(true),
+            Some("no") => Some(false),
+            _ => None,
+        };
+        let question = request["question"].as_str().unwrap_or_default();
+        let asker = lock(&d.sandboxes)
+            .get(&self.sandbox)
+            .and_then(|s| s.questions.iter().find(|q| q.id == question).map(|q| q.session.clone()));
+        let delivered = match (said, asker.and_then(|s| d.session_conn(&self.sandbox, &s))) {
+            (Some(said), Some(conn)) => conn.send(&ToClient::Answer { question: question.to_string(), said }),
+            _ => false,
+        };
+        let outcome = match (said, delivered) {
+            (None, _) => json!({"ok": false, "allowed": false, "message": "an answer says yes or no"}),
+            (_, true) => json!({"ok": true, "allowed": false, "message": "answered"}),
+            (_, false) => json!({"ok": false, "allowed": false, "message": "sand no longer asks that question"}),
+        };
+        let _ = network::write_json(&policy.join("results").join(format!("{id}.json")), &outcome);
+    }
+
+    /// Requests whose session went away and did not come back are answered as failed.
+    fn answer_orphans(&self, policy: &Path) {
+        let d = self.daemon();
+        let orphans: Vec<String> = {
+            let mut sandboxes = lock(&d.sandboxes);
+            let Some(entry) = sandboxes.get_mut(&self.sandbox) else { return };
+            let gone: Vec<String> = entry
+                .inflight
+                .iter()
+                .filter(|(_, i)| i.orphaned.is_some_and(|t| t.elapsed() >= ORPHANED_AFTER))
+                .map(|(id, _)| id.clone())
+                .collect();
+            for id in &gone {
+                entry.inflight.remove(id);
+            }
+            gone
+        };
+        for id in orphans {
+            let failed =
+                json!({"ok": false, "allowed": false, "message": "the sand session answering this request ended"});
+            let _ = network::write_json(&policy.join("results").join(format!("{id}.json")), &failed);
+        }
+    }
+
+    /// Lists sbx's pending approvals for the sandbox: for the mod, and for every session.
+    fn list_pending(&self, policy: &Path) {
+        let d = self.daemon();
+        if !d.sessions_of(&self.sandbox).iter().any(|c| c.bridge()) {
+            return;
+        }
+        let listed = d.sbx.capture(crate::args!["policy", "approval", "ls", "--json"]).ok().flatten();
+        // An sbx without approvals leaves the list out: the mod then offers allow rules alone.
+        let Some(approvals) = listed.and_then(|json| network::parse_approvals(&json, &self.sandbox)) else { return };
+        let approvals = serde_json::to_value(approvals).unwrap_or_default();
+        let changed = {
+            let mut sandboxes = lock(&d.sandboxes);
+            let entry = sandboxes.entry(self.sandbox.clone()).or_default();
+            let changed = entry.pending.as_ref() != Some(&approvals);
+            entry.pending = Some(approvals.clone());
+            changed
+        };
+        if !changed {
+            return;
+        }
+        let _ = network::write_json(&policy.join("pending.json"), &json!({ "approvals": approvals }));
+        for conn in d.sessions_of(&self.sandbox) {
+            conn.send(&ToClient::Pending { approvals: approvals.clone() });
+        }
+    }
+
+    /// Keeps `runtime/mcp-status` fresh while a session's status line shows it.
+    fn refresh_mcp(&self) {
+        let d = self.daemon();
+        let mut servers: Vec<String> = d
+            .sessions_of(&self.sandbox)
+            .iter()
+            .flat_map(|c| c.session.iter().flat_map(|s| s.statusline_mcp.clone()))
+            .collect();
+        servers.sort();
+        servers.dedup();
+        if servers.is_empty() {
+            return;
+        }
+        let status = crate::mcp::status(&d.sbx, &servers);
+        let _ = crate::runtime::write_mcp_status(&d.dirs.runtime_dir(&self.sandbox), &status);
+    }
+
+    /// Removes the output of host commands of sessions that are gone (their
+    /// files are named after the session's process); a live session's stay.
+    fn clear_dead_runs(&self) {
+        let d = self.daemon();
+        let runs = d.dirs.sandbox_dir(&self.sandbox).join("runs");
+        let Ok(entries) = fs::read_dir(&runs) else { return };
+        let alive: HashSet<String> = crate::lock::session_pids(&d.dirs, &self.sandbox).into_iter().collect();
+        for path in entries.flatten().map(|e| e.path()) {
+            let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let pid = name.split('-').next().unwrap_or_default().to_string();
+            if !alive.contains(&pid) {
+                let _ = fs::remove_file(path);
+            }
+        }
+    }
+}
+
+/// Records that sand `version` at `exe` is the newest seen, for whoever
+/// starts the next daemon: the newest always serves.
+pub fn record_latest(dirs: &Dirs, latest: &Latest) {
+    let file = Endpoint::of(dirs).dir.join(LATEST_FILE);
+    let newer = super::latest(dirs).is_none_or(|known| proto::newer(&latest.version, &known.version) != Some(false));
+    if newer {
+        let _ = network::write_json(&file, latest);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::daemon::client::{Link, tests::info};
+
+    /// Waits up to five seconds for `what`.
+    fn until(why: &str, what: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !what() {
+            assert!(Instant::now() < deadline, "{why}");
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn daemon(dirs: &Dirs) -> (Arc<Daemon>, thread::JoinHandle<()>) {
+        let daemon = Daemon::start(dirs, Sbx::with_bin("/nonexistent/sbx"), Duration::from_secs(60), GRACE).unwrap();
+        let main = {
+            let daemon = Arc::clone(&daemon);
+            thread::spawn(move || daemon.main_loop())
+        };
+        (daemon, main)
+    }
+
+    fn put(dir: &Path, id: &str, request: Value) {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(dir.join(format!("{id}.json")), request.to_string()).unwrap();
+    }
+
+    fn result(dirs: &Dirs, id: &str) -> Option<Value> {
+        let text = fs::read_to_string(dirs.policy_dir("claude-proj").join(format!("results/{id}.json"))).ok()?;
+        serde_json::from_str(&text).ok()
+    }
+
+    #[test]
+    fn requests_go_to_the_session_that_filed_them_and_survive_a_daemon_restart() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(tmp.path()).unwrap();
+        let dirs = Dirs { home: root.join("home"), data: root.join("data"), config_file: root.join("c.toml") };
+        let inbox = dirs.requests_dir("claude-proj");
+        let (first, main) = daemon(&dirs);
+
+        let older = Link::start(&dirs, info("claude-proj", "100"));
+        let newer = Link::start(&dirs, info("claude-proj", "200"));
+        let (to_older, to_newer) = (older.handle().requests(), newer.handle().requests());
+        let (status_tx, statuses) = std::sync::mpsc::channel();
+        newer.on_agent_status(move |report| {
+            let _ = status_tx.send(report);
+        });
+        until("the oldest session is primary", || older.handle().primary() && !newer.handle().primary());
+
+        // Each request reaches the session it names; one naming none reaches the primary.
+        put(&inbox, "r1", json!({"host": "a.com", "session": "200"}));
+        let (id, request) = to_newer.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!((id.as_str(), request["host"].as_str()), ("r1", Some("a.com")));
+        put(&inbox, "r2", json!({"host": "b.com"}));
+        assert_eq!(to_older.recv_timeout(Duration::from_secs(5)).unwrap().0, "r2");
+        put(&inbox, "r3", json!({"kind": "status", "status": "busy", "session": "200", "seq": 1}));
+        assert_eq!(statuses.recv_timeout(Duration::from_secs(5)).unwrap()["status"], "busy");
+        until("taken", || fs::read_dir(&inbox).unwrap().count() == 0);
+        assert!(to_older.try_recv().is_err() && to_newer.try_recv().is_err(), "each went to one session only");
+
+        newer.handle().outcome("r1", json!({"ok": true, "allowed": true, "message": "a.com allowed"}));
+        until("r1 written", || result(&dirs, "r1").is_some());
+
+        // A question in the agent's UI names the session that asks, and its answer goes back there.
+        let answers = older.handle().ask_inline("q1", "Restart sand on it now?", "Restart now", "Later");
+        let question = dirs.policy_dir("claude-proj").join(network::QUESTION_FILE);
+        until("question put", || question.exists());
+        let shown: Value = serde_json::from_str(&fs::read_to_string(&question).unwrap()).unwrap();
+        assert_eq!(shown["session"], "100");
+        put(&inbox, "a1", json!({"kind": "answer", "question": "q1", "said": "yes"}));
+        assert!(answers.recv_timeout(Duration::from_secs(5)).unwrap());
+        until("answer acknowledged", || result(&dirs, "a1").is_some());
+        assert_eq!(result(&dirs, "a1").unwrap()["ok"], true);
+        put(&inbox, "a2", json!({"kind": "answer", "question": "q-gone", "said": "no"}));
+        until("stale answer refused", || result(&dirs, "a2").is_some());
+        assert_eq!(result(&dirs, "a2").unwrap()["ok"], false);
+
+        // The daemon ends (an upgrade, a restart): nothing is lost.
+        first.stop("test restart");
+        main.join().unwrap();
+        // An outcome due meanwhile, and a request filed meanwhile.
+        older.handle().outcome("r2", json!({"ok": true, "allowed": true, "message": "b.com allowed"}));
+        put(&inbox, "r4", json!({"host": "c.com", "session": "200"}));
+        let (second, main) = daemon(&dirs);
+        until("r2 written by the next daemon", || result(&dirs, "r2").is_some());
+        assert_eq!(to_newer.recv_timeout(Duration::from_secs(5)).unwrap().0, "r4");
+        until("the question is put again", || question.exists());
+        until("the oldest is primary again", || older.handle().primary() && !newer.handle().primary());
+
+        // The primary ends: the next oldest takes over, and the requests naming nobody go to it.
+        drop(older);
+        until("the next is primary", || newer.handle().primary());
+        until("its question went with it", || !question.exists());
+        put(&inbox, "r5", json!({"host": "d.com"}));
+        assert_eq!(to_newer.recv_timeout(Duration::from_secs(5)).unwrap().0, "r5");
+        let status = second.status();
+        assert_eq!(status.sessions.len(), 1);
+        assert!(status.sessions[0].primary);
+        second.stop("done");
+        main.join().unwrap();
+    }
+
+    #[test]
+    fn a_request_whose_session_ended_is_answered_as_failed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(tmp.path()).unwrap();
+        let dirs = Dirs { home: root.join("home"), data: root.join("data"), config_file: root.join("c.toml") };
+        let (daemon, main) = daemon(&dirs);
+        let session = Link::start(&dirs, info("claude-proj", "300"));
+        let requests = session.handle().requests();
+        put(&dirs.requests_dir("claude-proj"), "r1", json!({"host": "a.com", "session": "300"}));
+        assert_eq!(requests.recv_timeout(Duration::from_secs(5)).unwrap().0, "r1");
+        drop(session);
+        // Back-dated, rather than waiting the whole while.
+        until("orphaned", || {
+            let mut sandboxes = lock(&daemon.sandboxes);
+            let inflight = sandboxes.get_mut("claude-proj").and_then(|s| s.inflight.get_mut("r1"));
+            match inflight {
+                Some(i) if i.orphaned.is_some() => {
+                    i.orphaned = Instant::now().checked_sub(ORPHANED_AFTER);
+                    true
+                }
+                _ => false,
+            }
+        });
+        until("answered", || result(&dirs, "r1").is_some());
+        assert!(result(&dirs, "r1").unwrap()["message"].as_str().unwrap().contains("ended"));
+        daemon.stop("done");
+        main.join().unwrap();
+    }
+
+    #[test]
+    fn asked_too_often_the_limits_wait_longer_each_time() {
+        assert_eq!(backoff(None, None), BACKOFF_MIN);
+        assert_eq!(backoff(None, Some(Duration::from_secs(300))), Duration::from_secs(300));
+        assert_eq!(backoff(Some(Duration::from_secs(120)), None), Duration::from_secs(240));
+        assert_eq!(backoff(Some(BACKOFF_MAX), Some(Duration::from_secs(5))), BACKOFF_MAX);
+    }
+
+    #[test]
+    fn only_the_output_of_sessions_that_are_gone_is_cleared() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dirs = Dirs { home: tmp.path().into(), data: tmp.path().join("data"), config_file: tmp.path().join("c") };
+        let (daemon, main) = daemon(&dirs);
+        let runs = dirs.sandbox_dir("claude-proj").join("runs");
+        fs::create_dir_all(&runs).unwrap();
+        let alive = crate::lock::attach(&dirs, "claude-proj", "here").unwrap();
+        let pid = std::process::id();
+        for name in [format!("{pid}-1.out"), format!("{pid}-2.done"), "1-1.out".into(), "1-2.done".into()] {
+            fs::write(runs.join(name), "x").unwrap();
+        }
+        Service { daemon: Arc::clone(&daemon), sandbox: "claude-proj".into() }.clear_dead_runs();
+        let mut left: Vec<String> =
+            fs::read_dir(&runs).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        left.sort();
+        assert_eq!(left, [format!("{pid}-1.out"), format!("{pid}-2.done")]);
+        drop(alive);
+        daemon.stop("done");
+        main.join().unwrap();
+    }
+
+    #[test]
+    fn hellos_are_checked_before_they_name_anything() {
+        let info = |sandbox: &str, session: &str| SessionInfo {
+            sandbox: sandbox.into(),
+            session: session.into(),
+            started: 0,
+            description: "in /p\u{1b}[31m".into(),
+            pane: Some("12".into()),
+            bridge: true,
+            statusline_mcp: vec!["gitlab".into(), "../x".into()],
+        };
+        let ok = valid(info("claude-proj", "4242")).unwrap();
+        assert_eq!(ok.description, "in /p[31m");
+        assert_eq!(ok.statusline_mcp, ["gitlab"]);
+        assert!(valid(info("../etc", "4242")).is_none());
+        assert!(valid(info("claude-proj", "../1")).is_none());
+        assert!(valid(info("x", "1")).is_none());
+        let mut odd_pane = info("claude-proj", "1");
+        odd_pane.pane = Some("1; rm".into());
+        assert_eq!(valid(odd_pane).unwrap().pane, None);
+    }
+}
