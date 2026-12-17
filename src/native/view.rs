@@ -2174,20 +2174,173 @@ fn approval(t: &Transcript, permission: &Permission) -> Option<Node<Msg>> {
     Some(node.child(actions).into())
 }
 
+/// Providers Tern ships a logo for, as `provider:<id>` names them (the list
+/// omp keeps, from Tern's icon set: Tern has no query for it). Another id
+/// would draw initials.
+const PROVIDER_LOGOS: &[&str] = &[
+    "openai",
+    "openai-codex",
+    "anthropic",
+    "google",
+    "gemini",
+    "google-vertex",
+    "google-antigravity",
+    "xai",
+    "meta",
+    "mistral",
+    "deepseek",
+    "moonshot",
+    "kimi-code",
+    "zai",
+    "zhipu-coding-plan",
+    "minimax",
+    "minimax-code",
+    "qwen-portal",
+    "alibaba-coding-plan",
+    "qianfan",
+    "stepfun",
+    "xiaomi",
+    "yandex",
+    "gigachat",
+    "sakana",
+    "sarvam",
+    "cohere",
+    "perplexity",
+    "poolside",
+    "inception",
+    "liquid",
+    "nace",
+    "typesafe",
+    "nvidia",
+    "amazon-bedrock",
+    "azure",
+    "snowflake",
+    "apple-intelligence",
+    "github-copilot",
+    "gitlab-duo",
+    "cursor",
+    "devin",
+    "kiro",
+    "cline-pass",
+    "factory-droid",
+    "commandcode",
+    "charm-hyper",
+    "kilo",
+    "opencode",
+    "opencode-zen",
+    "stencil",
+    "openrouter",
+    "vercel-ai-gateway",
+    "cloudflare-ai-gateway",
+    "huggingface",
+    "groq",
+    "cerebras",
+    "sambanova",
+    "fireworks",
+    "together",
+    "deepinfra",
+    "baseten",
+    "friendli",
+    "novita",
+    "nanogpt",
+    "siliconflow",
+    "synthetic",
+    "venice",
+    "coreweave",
+    "modal",
+    "modular",
+    "verda",
+    "arkanecloud",
+    "helmcode",
+    "coralbricks",
+    "chutes",
+    "singularityapi-dev",
+    "abliteration",
+    "refuseless",
+    "yolo-auto",
+    "scaleway",
+    "ovhai",
+    "gmi-cloud",
+    "aimlapi",
+    "aiand",
+    "zenmux",
+    "umans",
+    "wafer-serverless",
+    "litellm",
+    "bifrost",
+    "otari",
+    "ollama",
+    "lm-studio",
+    "llama-cpp",
+    "vllm",
+];
+
+/// Model families by the words in their ids and names, and their maker's logo.
+const MODEL_FAMILIES: &[(&[&str], &str)] = &[
+    (&["claude", "opus", "sonnet", "haiku", "fable", "anthropic"], "anthropic"),
+    (&["gpt", "codex", "openai", "astra", "chatgpt"], "openai"),
+    (&["gemini"], "gemini"),
+    (&["gemma", "google"], "google"),
+    (&["grok", "xai"], "xai"),
+    (&["mistral", "codestral", "devstral", "magistral", "ministral", "pixtral"], "mistral"),
+    (&["deepseek"], "deepseek"),
+    (&["llama"], "meta"),
+    (&["kimi", "moonshot"], "moonshot"),
+    (&["glm", "zhipu"], "zai"),
+    (&["minimax"], "minimax"),
+    (&["qwen", "qwq"], "qwen-portal"),
+    (&["command-r", "command-a", "cohere"], "cohere"),
+    (&["sonar", "perplexity"], "perplexity"),
+    (&["nemotron"], "nvidia"),
+];
+
+/// The icon a model leads with in the picker: its maker's logo, as Tern ships
+/// them (`provider:anthropic` for Opus, `provider:openai` for GPT and Astra).
+/// By the model's family first, so that Claude through OpenRouter is still
+/// Claude; then by a provider its id names (`groq/…`); then by the harness,
+/// for an agent whose models are all one maker's (Claude Code's `default`).
+/// Otherwise Tern's sparkle.
+fn model_icon(harness: &str, value: &str, name: &str) -> String {
+    let text = format!("{value} {name}").to_lowercase();
+    let words: Vec<&str> = text.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    // OpenAI's reasoning models are bare `o1`, `o3`, `o4-mini`.
+    let o_series = words.iter().any(|w| matches!(*w, "o1" | "o3" | "o4"));
+    let family = MODEL_FAMILIES
+        .iter()
+        .find(|(keys, _)| keys.iter().any(|k| text.contains(k)))
+        .map(|(_, logo)| *logo)
+        .or(o_series.then_some("openai"));
+    let provider = || {
+        let (prefix, _) = value.split_once('/')?;
+        let id = prefix.to_lowercase().replace(|c: char| !c.is_ascii_alphanumeric() && c != '-', "-");
+        PROVIDER_LOGOS.iter().find(|l| **l == id).copied()
+    };
+    let by_harness = || match harness {
+        "claude" => Some("anthropic"),
+        "codex" => Some("openai"),
+        "gemini" => Some("gemini"),
+        _ => None,
+    };
+    match family.or_else(provider).or_else(by_harness) {
+        Some(logo) => format!("provider:{logo}"),
+        None => "sparkle".to_string(),
+    }
+}
+
 /// The model, effort or mode: a picker of the agent's choices once it
 /// offers them, else what the host's settings name. The model and effort
 /// draw alike: a pill led by their icon, highlighted under the pointer; the
 /// effort's icon is Tern's effort ring, filled as far as the level goes.
-fn chip(t: &Transcript, key: &str, role: &str, icon: &str, text: &str, label: &str, setting: Setting) -> Node<Msg> {
+fn chip(t: &Transcript, key: &str, role: &str, harness: &str, text: &str, label: &str, setting: Setting) -> Node<Msg> {
     let (choices, current) = t.choices(setting);
     // A mode that drops the agent's permission prompts reads as a warning.
     let tone = match (setting, current.as_deref()) {
         (Setting::Mode, Some(mode)) if mode != "default" => "warning",
         _ => "accent",
     };
-    // The model leads with its icon; the effort with Tern's ring, below.
+    // The model leads with its maker's logo; the effort with Tern's ring, below.
     let effort = setting == Setting::Effort;
-    let icon = (setting == Setting::Model).then_some(icon);
+    let is_model = setting == Setting::Model;
     let (outer_key, outer_role) = (key, role);
     let (key, role) = if effort { ("v", "sand.composer.effort.pick") } else { (key, role) };
     let inner: Node<Msg> = if choices.len() > 1 {
@@ -2198,7 +2351,10 @@ fn chip(t: &Transcript, key: &str, role: &str, icon: &str, text: &str, label: &s
         let active = t.model_menu.as_ref().filter(|_| search).and_then(|m| shown.get(m.active)).map(|(v, _)| v.clone());
         let options: Vec<ui::SelectOption> = shown
             .into_iter()
-            .map(|(value, name)| ui::SelectOption { icon: icon.map(Into::into), ..ui::SelectOption::new(value, name) })
+            .map(|(value, name)| {
+                let icon = is_model.then(|| model_icon(harness, &value, &name).into());
+                ui::SelectOption { icon, ..ui::SelectOption::new(value, name) }
+            })
             .collect();
         let hint = if setting == Setting::Mode { " · Shift+Tab cycles" } else { "" };
         let mut select = ui::select()
@@ -2226,7 +2382,8 @@ fn chip(t: &Transcript, key: &str, role: &str, icon: &str, text: &str, label: &s
         if tone == "warning" { select.tone(tone).into() } else { select.into() }
     } else {
         let mut row = ui::row().key(key).role(role).gap("xs").align("center").title(label.to_string());
-        if let Some(icon) = icon {
+        if is_model {
+            let icon = model_icon(harness, current.as_deref().unwrap_or(text), text);
             row = row.child(ui::icon(icon).tone(tone).key("i"));
         }
         let row = row.child(ui::text(text.to_string()).key("t"));
@@ -2522,13 +2679,14 @@ fn bar(t: &Transcript, info: &Info) -> Node<Msg> {
                 .child(ui::spinner().tone("muted").key("spin")),
         );
     } else {
-        row = row.child(chip(t, "model", "sand.composer.model", "sparkle", info.model(t), "Model", Setting::Model));
+        row = row.child(chip(t, "model", "sand.composer.model", &info.harness, info.model(t), "Model", Setting::Model));
         if let Some(effort) = info.effort(t) {
-            row = row.child(chip(t, "effort", "sand.composer.effort", "", effort, "Effort", Setting::Effort));
+            row =
+                row.child(chip(t, "effort", "sand.composer.effort", &info.harness, effort, "Effort", Setting::Effort));
         }
     }
     if let Some(mode) = t.mode_name() {
-        row = row.child(chip(t, "mode", "sand.composer.mode", "shield", mode, "Mode", Setting::Mode));
+        row = row.child(chip(t, "mode", "sand.composer.mode", &info.harness, mode, "Mode", Setting::Mode));
     }
     // Host actions approved without asking: a permission setting too, so beside the mode.
     row = row.child(auto_approve(t.auto_approve, t.auto_in_pane));
@@ -2608,6 +2766,21 @@ mod tests {
                 find(n.child_nodes(), role)
             }
         })
+    }
+
+    #[test]
+    fn models_lead_with_their_makers_logo() {
+        let icon = |harness: &str, value: &str, name: &str| model_icon(harness, value, name);
+        assert_eq!(icon("claude", "opus", "Opus 5.5"), "provider:anthropic");
+        assert_eq!(icon("claude", "default", "Default (recommended)"), "provider:anthropic", "by the harness");
+        assert_eq!(icon("codex", "astra", "Astra"), "provider:openai");
+        assert_eq!(icon("codex", "o4-mini", "o4-mini"), "provider:openai");
+        assert_eq!(icon("opencode", "openrouter/anthropic/claude-fable-5-2", "Fable 5.2"), "provider:anthropic");
+        assert_eq!(icon("opencode", "google/gemini-3-pro", "Gemini 3 Pro"), "provider:gemini");
+        assert_eq!(icon("opencode", "xai/grok-5", "Grok 5"), "provider:xai");
+        assert_eq!(icon("opencode", "groq/some-model", "Some model"), "provider:groq", "by the provider it names");
+        assert_eq!(icon("opencode", "big-pickle", "Big Pickle"), "sparkle");
+        assert_eq!(icon("copilot", "auto", "Auto"), "sparkle");
     }
 
     #[test]
@@ -2903,7 +3076,7 @@ mod tests {
         let picker = |role: &str| find(region(&v, 1), role).unwrap().props().clone();
         let model = picker("sand.composer.model");
         assert_eq!((model["value"].as_str(), model["variant"].as_str()), (Some("sonnet"), Some("quiet")));
-        assert_eq!(model["options"][1], json!({"value": "opus", "label": "Opus 5.5", "icon": "sparkle"}));
+        assert_eq!(model["options"][1], json!({"value": "opus", "label": "Opus 5.5", "icon": "provider:anthropic"}));
         // The model's menu is a combobox; open, it shows what its search matches.
         assert_eq!((model["search"].as_bool(), model["total"].as_u64()), (Some(true), Some(2)));
         assert!(model.get("open").is_none_or(|o| o == false));
