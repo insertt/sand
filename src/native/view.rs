@@ -442,8 +442,8 @@ pub enum Msg {
     QueueContinue,
     QueueDiscard,
     DismissNotes,
-    /// A pasted image taken out of the next message.
-    RemoveImage(usize),
+    /// A pasted image taken out of the next message, by its id.
+    RemoveImage(u64),
     /// An image shown full size over the session, and that closed.
     PreviewImage(Box<Image>),
     ClosePreview,
@@ -1174,9 +1174,11 @@ fn user(key: String, text: &str, images: &[Image]) -> Node<Msg> {
 /// `removable` ones send `RemoveImage`. Chips, not tiles: Tern draws no
 /// action icons on a tile, so it would have no Preview to click.
 fn attachments(key: &str, images: &[Image], removable: bool) -> Node<Msg> {
-    let tiles = images.iter().enumerate().map(|(i, image)| {
+    // Keyed by id, not place: Tern keeps a chip's state by key, and a
+    // removed chip's must not pass to the next one or a new paste.
+    let tiles = images.iter().map(|image| {
         let mut tile = ui::attachment(image.name.clone())
-            .key(i)
+            .key(image.id)
             .variant("chip")
             .mime(image.mime.clone())
             .size(image.data.len() as u64)
@@ -1192,7 +1194,7 @@ fn attachments(key: &str, images: &[Image], removable: bool) -> Node<Msg> {
                 .on_action("open", Msg::PreviewImage(Box::new(image.clone())));
         }
         if removable {
-            tile = tile.on_action("remove", Msg::RemoveImage(i));
+            tile = tile.on_action("remove", Msg::RemoveImage(image.id));
         }
         tile
     });
@@ -3603,6 +3605,7 @@ mod tests {
         let mut t = Transcript::default();
         t.turn = Turn::Idle;
         let image = Image {
+            id: 1,
             data: std::sync::Arc::new(vec![0; 2048]),
             mime: "image/png".into(),
             name: "Image 1".into(),

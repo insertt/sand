@@ -15,6 +15,8 @@ use crate::log::Line;
 /// An image pasted into the composer, sent with a prompt.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Image {
+    /// sand's own id for it, never reused: its chip's key, and what removes it.
+    pub id: u64,
     pub data: std::sync::Arc<Vec<u8>>,
     pub mime: String,
     pub name: String,

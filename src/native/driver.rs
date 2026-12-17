@@ -100,8 +100,8 @@ pub struct Driver {
     /// The host directories the sandbox mounts: an `@` mention leaving the
     /// workspace names something only in one of them.
     mounts: Vec<PathBuf>,
-    /// Images pasted so far, for their names.
-    pasted_count: usize,
+    /// Images pasted so far, for their ids.
+    pasted_count: u64,
     /// A message forced past the running turn: sent once its stop is confirmed.
     forced: Option<Prompt>,
     can_resume: bool,
@@ -1039,9 +1039,14 @@ impl Driver {
             }
             Ok(Clip::Image(data, mime)) => {
                 let dims = super::clipboard::png_size(&data);
-                let name = format!("Image {}", self.pasted_count + 1);
                 self.pasted_count += 1;
+                // The lowest number no image in the composer has.
+                let name = (1..)
+                    .map(|n| format!("Image {n}"))
+                    .find(|name| self.composer.images.iter().all(|i| &i.name != name))
+                    .unwrap_or_default();
                 self.composer.images.push(Image {
+                    id: self.pasted_count,
                     data: std::sync::Arc::new(data),
                     mime: mime.to_string(),
                     name,
@@ -1391,11 +1396,8 @@ impl Driver {
                     self.resume(session);
                 }
             }
-            Msg::RemoveImage(index) => {
-                if index < self.composer.images.len() {
-                    self.composer.images.remove(index);
-                }
-            }
+            // By id, so a `remove` that comes twice takes out only its own image.
+            Msg::RemoveImage(id) => self.composer.images.retain(|i| i.id != id),
             Msg::PreviewImage(image) => self.t.preview = Some(*image),
             Msg::ClosePreview => self.t.preview = None,
             Msg::ShowChanges => self.show_changes(),
@@ -2013,8 +2015,24 @@ mod tests {
         d.composer.insert("look");
         d.key(&Key::named("enter"));
         assert_eq!((d.composer.images.len(), d.composer.draft.as_str()), (1, "look"));
-        d.msg(Msg::RemoveImage(0));
+        let id = d.composer.images[0].id;
+        d.msg(Msg::RemoveImage(id));
         assert!(d.composer.images.is_empty());
+
+        // Removing one of two takes only that one, even sent twice, and a
+        // new paste takes the lowest free number.
+        let mut d = working();
+        for _ in 0..2 {
+            d.command(Command::Pasted(Ok(Clip::Image(b"png!".to_vec(), "image/png"))));
+        }
+        let first = d.composer.images[0].id;
+        d.msg(Msg::RemoveImage(first));
+        d.msg(Msg::RemoveImage(first));
+        let names = |d: &Driver| d.composer.images.iter().map(|i| i.name.clone()).collect::<Vec<_>>();
+        assert_eq!(names(&d), ["Image 2"]);
+        d.command(Command::Pasted(Ok(Clip::Image(b"png!".to_vec(), "image/png"))));
+        assert_eq!(names(&d), ["Image 2", "Image 1"]);
+        assert_ne!(d.composer.images[1].id, first, "a new id, so Tern keeps nothing of the removed chip's");
 
         // A preview opens over the session, takes the keys, and Esc closes it.
         let mut d = working();
