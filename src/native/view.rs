@@ -19,8 +19,9 @@ use tern_sdk::ui::{
 };
 
 use super::commands::{self, SlashCommand};
-use super::composer::Composer;
+use super::composer::{Alert, Composer};
 use super::files;
+use super::git::{DiffBody, FileDiff, Git};
 use super::model::{
     Approval, Blocked, Entry, Image, Permission, Question, SessionPicker, Setting, Setup, StepStatus, TargetKind,
     Thought, ToolCall, ToolContent, ToolStatus, Transcript, Turn, TurnUsage,
@@ -28,10 +29,20 @@ use super::model::{
 use crate::mcp::{McpState, McpStatus};
 use crate::runtime::ApiState;
 
-/// The composer's look, after omp's floating composer: a card at the bottom of
-/// the column, the editor over a bar of chips. Tern scopes it to the surface.
+/// sand's own sheet for its surface: the composer after Tern's omp composer,
+/// whose values (sizes, gaps, radii, icon sizes) are copied here from
+/// `omp-composer.css` and the surface sheets of Tern 0.9.59 (MIT, © Stencil
+/// Labs, Inc.), so that a new Tern moves nothing of sand's.
+///
+/// Tern's own rules sit in `@scope (.sf-row, .sf-col, .sf-icon, …)`, which
+/// wins over a program sheet's at equal specificity, and every row or column
+/// without a `gap` prop carries `.gap-none`. So each rule here starts at a
+/// node with its kind's class and its role (`.sf-row[data-role='…']` or
+/// `.sf[data-role='…']`), a class more than Tern's, and sets every property
+/// it relies on rather than inheriting Tern's.
 pub const STYLE: &str = r#"
-[data-role='sand.composer'] {
+/* The floating composer: a card at the bottom of the column, the editor over a bar of chips. */
+.sf-col[data-role='sand.composer'] {
 	width: calc(100% - 24px);
 	max-width: 760px;
 	margin: 0 auto 12px !important;
@@ -47,9 +58,10 @@ pub const STYLE: &str = r#"
 	font-size: var(--sand-fs);
 }
 /* The input: in the pickers' font, on the card itself. */
-[data-role='sand.composer'] > .sf-editor {
+.sf-col[data-role='sand.composer'] > .sf-editor.sf {
 	min-height: calc(2 * 20px);
 	padding: 0 !important;
+	border-radius: 0;
 	font-family: var(--sans) !important;
 	font-size: var(--sand-fs) !important;
 	line-height: 20px !important;
@@ -57,9 +69,11 @@ pub const STYLE: &str = r#"
 	background: transparent !important;
 	box-shadow: none !important;
 }
+.sf-col[data-role='sand.composer'] > .sf-editor.sf .sf-ed-ph { color: var(--t4); }
+
 /* The context bar, as Tern's own chat draws it: over the card, the share
    used at the left and the window at the right, on a hairline that fills. */
-[data-role='sand.context'] {
+.sf-col[data-role='sand.context'] {
 	width: calc(100% - 24px);
 	max-width: 760px;
 	margin: 0 auto -2px !important;
@@ -68,52 +82,92 @@ pub const STYLE: &str = r#"
 	gap: 3px;
 	font: 11.5px/1 var(--sans);
 }
-[data-role='sand.context.head'] { align-items: baseline; }
-[data-role='sand.context.used'] { color: var(--t2); }
-[data-role='sand.context.size'] { color: var(--t3); }
-[data-role='sand.context.track'] { height: 1.5px; border-radius: 1px; overflow: hidden; }
-[data-role='sand.context.fill'] { flex-basis: 0 !important; min-width: 0; height: 100%; border-radius: 1px; background: var(--t2); }
-[data-role='sand.context.fill'][data-tone] { background: var(--tc); }
-[data-role='sand.context.rest'] { flex-basis: 0 !important; min-width: 0; }
-[data-role='sand.composer.bar'] { gap: 10px; min-width: 0; align-items: center !important; font: var(--sand-fs)/1.3 var(--sans); }
+.sf-row[data-role='sand.context.head'] { align-items: baseline; }
+.sf[data-role='sand.context.used'] { color: var(--t2); }
+.sf[data-role='sand.context.size'] { color: var(--t3); }
+.sf-row[data-role='sand.context.track'] { gap: 0; height: 1.5px; border-radius: 1px; overflow: hidden; }
+.sf[data-role='sand.context.fill'] { flex-basis: 0 !important; min-width: 0; height: 100%; border-radius: 1px; background: var(--t2); }
+.sf[data-role='sand.context.fill'][data-tone] { background: var(--tc); }
+.sf[data-role='sand.context.rest'] { flex-basis: 0 !important; min-width: 0; }
+
+/* The bar: the model, effort and mode chips, the auto-approve toggle, the cost and send. */
+.sf-row[data-role='sand.composer.bar'] {
+	gap: 6px;
+	min-width: 0;
+	align-items: center;
+	font: var(--sand-fs)/1.3 var(--sans);
+}
 /* Every chip on one centre line: a select keeps align-self: flex-start of its own. */
-[data-role='sand.composer.bar'] > * { flex: none; align-self: center !important; margin-top: 0 !important; margin-bottom: 0 !important; }
-[data-role='sand.composer.bar'] .sf-select {
-	display: inline-flex !important;
+.sf-row[data-role='sand.composer.bar'] > .sf {
+	flex: none;
+	align-self: center !important;
+	margin-top: 0 !important;
+	margin-bottom: 0 !important;
+}
+.sf-row[data-role='sand.composer.bar'] .sf-select.sf {
+	display: inline-flex;
 	align-items: center;
 	align-self: center !important;
 	height: 28px;
-	margin: 0 !important;
+	margin: 0;
 }
-/* Model, effort and mode: pills with a hairline ring, as Tern's own chat draws them. */
-:is([data-role='sand.composer.model'], [data-role='sand.composer.effort'], [data-role='sand.composer.mode']) :is(.sf-select-btn, .sf-menu-trigger),
-:is([data-role='sand.composer.model'], [data-role='sand.composer.effort'], [data-role='sand.composer.mode']).sf-row {
-	height: 28px !important;
+/* Model, effort and mode: pills with a hairline ring, a picker's button or, with
+   nothing to pick, the row itself. */
+.sf-select.sf:is([data-role='sand.composer.model'], [data-role='sand.composer.effort.pick'], [data-role='sand.composer.mode']) > .sf-select-btn,
+.sf-row.sf:is([data-role='sand.composer.model'], [data-role='sand.composer.effort'], [data-role='sand.composer.mode']) {
+	height: 28px;
 	box-sizing: border-box;
 	display: inline-flex;
 	align-items: center;
-	padding: 0 11px !important;
-	gap: 7px;
-	border-radius: 999px !important;
+	gap: 6px;
+	padding: 0 9px 0 10px;
+	border-radius: 999px;
 	background: transparent;
-	box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--t1) 13%, transparent) !important;
-	font: var(--sand-fs)/1 var(--sans) !important;
+	box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--t1) 13%, transparent);
+	font: 500 var(--sand-fs)/1 var(--sans);
+	letter-spacing: -0.003em;
+	white-space: nowrap;
 	color: var(--t1);
+	transition: background-color 0.15s var(--ease);
 }
-:is([data-role='sand.composer.model'], [data-role='sand.composer.effort'], [data-role='sand.composer.mode']) .sf-select-btn:hover {
-	background: color-mix(in srgb, var(--t1) 6%, transparent);
+.sf-select.sf:is([data-role='sand.composer.model'], [data-role='sand.composer.effort.pick'], [data-role='sand.composer.mode']) > .sf-select-btn:hover,
+.sf-select.sf:is([data-role='sand.composer.model'], [data-role='sand.composer.effort.pick'], [data-role='sand.composer.mode']) > .sf-select-btn[aria-expanded='true'] {
+	background: var(--fill-2);
+	transition-duration: 0s;
 }
-[data-role='sand.composer.bar'] .sf-select-label { display: none; }
+.sf-select.sf:is([data-role='sand.composer.model'], [data-role='sand.composer.effort.pick'], [data-role='sand.composer.mode']) > .sf-select-btn:active {
+	background: var(--fill-3);
+}
+.sf-row[data-role='sand.composer.bar'] .sf-select.sf .sf-select-label { display: none; }
+.sf-row[data-role='sand.composer.bar'] .sf-select.sf .sf-select-v { font-weight: 500; color: inherit; }
+/* The chips' icons: the lead 14px in --t2, the chevron 12px in --t3. */
+.sf-row[data-role='sand.composer.bar'] .sf-select.sf .sf-select-ic,
+.sf-row[data-role='sand.composer.bar'] .sf-select.sf .sf-select-ic > .ico,
+.sf-row.sf[data-role='sand.composer.model'] > .sf-icon,
+.sf-row.sf[data-role='sand.composer.model'] > .sf-icon .ico {
+	flex: none;
+	width: 14px;
+	height: 14px;
+}
+.sf-row[data-role='sand.composer.bar'] .sf-select.sf .sf-select-ic { color: var(--t2); }
+.sf-row[data-role='sand.composer.bar'] .sf-select.sf .sf-select-btn > .sf-select-chev {
+	flex: none;
+	width: 12px;
+	height: 12px;
+	margin-left: -1px;
+	color: var(--t3);
+}
 /* The effort: Tern's ring over the start of its picker's pill, which stays
    one button; with nothing to pick, the row itself is the pill. */
-.sf-row[data-role='sand.composer.effort'] { position: relative; }
-[data-role='sand.composer.effort'] .sf-effort { width: 16px; height: 16px; flex: none; }
-.sf-row[data-role='sand.composer.effort']:has(.sf-select) {
-	padding: 0 !important;
-	box-shadow: none !important;
-	background: transparent !important;
+.sf-row.sf[data-role='sand.composer.effort'] { position: relative; }
+.sf-row.sf[data-role='sand.composer.effort'] > .sf-effort.sf { flex: none; width: 14px; height: 14px; }
+.sf-row.sf[data-role='sand.composer.effort']:has(.sf-select) {
+	gap: 0;
+	padding: 0;
+	box-shadow: none;
+	background: transparent;
 }
-.sf-row[data-role='sand.composer.effort']:has(.sf-select) .sf-effort {
+.sf-row.sf[data-role='sand.composer.effort']:has(.sf-select) > .sf-effort.sf {
 	position: absolute;
 	left: 10px;
 	top: 50%;
@@ -121,63 +175,160 @@ pub const STYLE: &str = r#"
 	pointer-events: none;
 	z-index: 1;
 }
-.sf-row[data-role='sand.composer.effort']:has(.sf-select) .sf-select-btn { padding-left: 33px !important; }
+.sf-select.sf[data-role='sand.composer.effort.pick'] > .sf-select-btn { padding-left: 30px; }
 /* A mode other than the default: a pill tinted in its tone. */
-[data-role='sand.composer.mode'][data-tone] .sf-select-btn,
-[data-role='sand.composer.mode'][data-tone].sf-row {
-	background: color-mix(in srgb, var(--tc) 14%, transparent) !important;
-	box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--tc) 35%, transparent) !important;
+.sf-select.sf[data-role='sand.composer.mode'][data-tone] > .sf-select-btn,
+.sf-row.sf[data-role='sand.composer.mode'][data-tone] {
+	background: color-mix(in srgb, var(--tc) 14%, transparent);
+	box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--tc) 35%, transparent);
 	color: var(--tc);
 }
-[data-role='sand.composer.mcp'] .sf-btn-label, [data-role='sand.composer.mcp'] .ico { color: var(--tc); }
-/* sand's notifications: a bell at the status line's right end, in the tone of
-   the most pressing one; one waiting on you pulses until it is seen to. */
-[data-role='sand.notices'] .sf-btn-label, [data-role='sand.notices'] .ico { color: var(--tc, var(--t3)); }
-[data-role='sand.notices'][data-tone='warning'] :is(.sf-menu-trigger, .sf-btn) {
+.sf-select.sf[data-role='sand.composer.mode'][data-tone] > .sf-select-btn:hover {
+	background: color-mix(in srgb, var(--tc) 22%, transparent);
+}
+.sf-select.sf[data-role='sand.composer.mode'][data-tone] .sf-select-chev { color: inherit; }
+/* The auto-approve toggle: beside the mode, a round pill ringed as the chips
+   are; amber while it is on. */
+.sf-button.sf[data-role='sand.auto'] {
+	width: 28px !important;
+	height: 28px !important;
+	padding: 0 !important;
+	justify-content: center;
 	border-radius: 999px !important;
-	animation: sand-pulse 1.6s ease-in-out infinite;
+	color: var(--t2);
+	background: transparent;
+	box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--t1) 13%, transparent) !important;
 }
-@keyframes sand-pulse {
-	0%, 100% { box-shadow: 0 0 0 1px color-mix(in srgb, var(--tc) 55%, transparent); }
-	50% { box-shadow: 0 0 0 4px color-mix(in srgb, var(--tc) 25%, transparent); }
+.sf-button.sf[data-role='sand.auto'] .ico { width: 14px !important; height: 14px !important; margin: 0 !important; }
+.sf-button.sf[data-role='sand.auto']:hover { color: var(--t1); background: var(--fill-2); }
+.sf-button.sf[data-role='sand.auto']:is([aria-pressed='true'], .on) {
+	color: var(--warn) !important;
+	background: color-mix(in srgb, var(--warn) 14%, transparent) !important;
+	box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--warn) 35%, transparent) !important;
 }
-/* The status line: where the session runs, then the API, its limits and the MCP servers. */
-[data-role='sand.composer.facts'] {
-	gap: 4px;
-	padding: 6px 4px 0;
-	border-top: 1px solid color-mix(in srgb, var(--t1) 8%, transparent);
-	font: var(--sand-fs)/1.3 var(--sans);
-	color: var(--t3);
-}
-[data-role='sand.composer.facts.line'] { gap: 4px 16px; }
-/* The notifications at the line's right end, however the rest wraps. */
-[data-role='sand.notices'] { margin-left: auto !important; }
-[data-role='sand.composer.facts'] :is(.sf-btn, .sf-btn-label, .sf-menu-trigger, .sf-text) { font: inherit !important; }
-[data-role='sand.composer.usage'] { font: var(--sand-fs)/1 var(--sans); color: var(--t3); }
+.sf[data-role='sand.composer.usage'] { font: var(--sand-fs)/1 var(--sans); font-variant-numeric: tabular-nums; color: var(--t3); }
 /* Send and stop: a round button at the bar's end. */
-:is([data-role='sand.composer.send'], [data-role='sand.composer.stop']) {
+.sf-row.sf:is([data-role='sand.composer.send'], [data-role='sand.composer.stop']) {
 	width: 34px;
 	height: 34px;
 	flex: none !important;
+	gap: 0;
 	justify-content: center !important;
 	align-items: center !important;
 	padding: 0 !important;
 	border-radius: 50% !important;
-	background: color-mix(in srgb, var(--t1) 10%, transparent);
+	background: var(--fill-2);
 	font: 600 13px/1 var(--sans);
+	color: var(--t1);
 }
-:is([data-role='sand.composer.send'], [data-role='sand.composer.stop']):hover {
-	background: color-mix(in srgb, var(--t1) 16%, transparent);
+.sf-row.sf:is([data-role='sand.composer.send'], [data-role='sand.composer.stop']):hover { background: var(--fill-3); }
+.sf-row.sf[data-role='sand.composer.send'] .sf-kbd.sf,
+.sf-row.sf[data-role='sand.composer.send'] .sf-kbd.sf .kbd {
+	min-width: 0;
+	height: auto;
+	padding: 0;
+	border: 0;
+	background: transparent;
+	box-shadow: none;
+	font: 500 15px/1 var(--sans);
+	color: inherit;
 }
-[data-role='sand.composer.send'] .sf-kbd, [data-role='sand.composer.send'] .kbd {
-	background: transparent !important;
-	box-shadow: none !important;
-	border: 0 !important;
-	padding: 0 !important;
-	font-size: 15px;
+.sf-row.sf[data-role='sand.composer.stop'] { color: var(--bad); }
+.sf-row.sf[data-role='sand.composer.loading'] { height: 28px; padding: 0 6px; }
+
+/* The status line under the bar: where the session runs, then the API, its
+   limits and the MCP servers, each fact a 22px segment as Tern's status
+   segments are, with its icon at 12px. */
+.sf-col.sf[data-role='sand.composer.facts'] {
+	gap: 0;
+	margin: 0 -5px;
+	padding: 6px 0 0;
+	border-top: 1px solid color-mix(in srgb, var(--t1) 8%, transparent);
+	font: var(--sand-fs)/1 var(--sans);
+	color: var(--t3);
 }
-[data-role='sand.composer.stop'] { color: var(--sf-bad, var(--tc)); }
-[data-role='sand.notes'], [data-role='sand.queue'] {
+.sf-row.sf[data-role='sand.composer.facts.line'] { gap: 0 2px; }
+.sf-row.sf[data-role='sand.composer.place'] { gap: 2px; }
+.sf-row.sf:is([data-role='sand.composer.fact'], [data-role='sand.composer.branch']) {
+	flex: none;
+	gap: 4px;
+	height: 22px;
+	padding: 0 5px;
+	white-space: pre;
+}
+.sf-row.sf:is([data-role='sand.composer.fact'], [data-role='sand.composer.branch']) > .sf-icon.sf,
+.sf-row.sf:is([data-role='sand.composer.fact'], [data-role='sand.composer.branch']) > .sf-icon.sf .ico {
+	flex: none;
+	width: 12px;
+	height: 12px;
+}
+.sf-row.sf[data-role='sand.composer.fact'] > .sf-icon.sf:not([data-tone]) { color: var(--t4); }
+.sf-row.sf:is([data-role='sand.composer.fact'], [data-role='sand.composer.branch']) > .sf-text.sf { font: inherit; }
+/* The branch: a button, as Tern's own branch chip, that opens the changes. */
+.sf-row.sf[data-role='sand.composer.branch'] {
+	border-radius: 6px;
+	cursor: pointer;
+	transition: background-color 0.15s var(--ease);
+}
+.sf-row.sf[data-role='sand.composer.branch']:hover { background: var(--fill-2); transition-duration: 0s; }
+.sf-row.sf[data-role='sand.composer.branch'] > .sf-text.sf[data-role='sand.composer.branch.count'] {
+	font-variant-numeric: tabular-nums;
+}
+/* The MCP servers and the notifications: menus whose triggers sit in the line as its facts do. */
+.sf-menu.sf:is([data-role='sand.composer.mcp'], [data-role='sand.notices']) > .sf-menu-trigger {
+	display: inline-flex;
+	align-items: center;
+	gap: 4px;
+	width: auto;
+	min-width: 0;
+	height: 22px;
+	padding: 0 5px;
+	border-radius: 6px;
+	background: transparent;
+	box-shadow: none;
+	font: var(--sand-fs)/1 var(--sans);
+	color: var(--tc, var(--t3));
+	transition: background-color 0.15s var(--ease);
+}
+.sf-menu.sf:is([data-role='sand.composer.mcp'], [data-role='sand.notices']) > .sf-menu-trigger:hover,
+.sf-menu.sf:is([data-role='sand.composer.mcp'], [data-role='sand.notices']).open > .sf-menu-trigger {
+	background: var(--fill-2);
+	transition-duration: 0s;
+}
+.sf-menu.sf[data-role='sand.composer.mcp'] > .sf-menu-trigger :is(.ico, .sf-btn-ic) { flex: none; width: 12px; height: 12px; margin: 0; }
+.sf-menu.sf[data-role='sand.composer.mcp'] > .sf-menu-trigger .sf-btn-label { font: inherit; color: inherit; }
+.sf-menu.sf[data-role='sand.composer.mcp'] > .sf-menu-trigger .sf-menu-caret { width: 10px; height: 10px; color: var(--t4); }
+/* sand's notifications: a bell at the status line's right end, in the tone of
+   the most pressing one; one waiting on you pulses until it is seen to. */
+.sf-menu.sf[data-role='sand.notices'] { margin-left: auto !important; }
+.sf-menu.sf[data-role='sand.notices'] > .sf-menu-trigger {
+	padding: 0 6px;
+	border-radius: 11px;
+	font: 500 11px/1 var(--sans);
+	font-variant-numeric: tabular-nums;
+}
+.sf-menu.sf[data-role='sand.notices'] > .sf-menu-trigger.only-ic { justify-content: center; gap: 0; width: 25px; padding: 0; }
+.sf-menu.sf[data-role='sand.notices'] > .sf-menu-trigger :is(.ico, .sf-btn-ic) { flex: none; width: 13px; height: 13px; margin: 0; }
+.sf-menu.sf[data-role='sand.notices'] > .sf-menu-trigger .sf-btn-label { font: inherit; color: inherit; }
+.sf-menu.sf[data-role='sand.notices'][data-tone='warning'] > .sf-menu-trigger {
+	animation: sand-pulse 1.6s ease-in-out infinite;
+}
+.sf-still .sf-menu.sf[data-role='sand.notices'] > .sf-menu-trigger,
+.sf-paused .sf-menu.sf[data-role='sand.notices'] > .sf-menu-trigger { animation: none; }
+@keyframes sand-pulse {
+	0%, 100% { box-shadow: 0 0 0 1px color-mix(in srgb, var(--tc) 55%, transparent); }
+	50% { box-shadow: 0 0 0 4px color-mix(in srgb, var(--tc) 25%, transparent); }
+}
+/* The composer sits at the pane's bottom: its menus open upward, over the chip. */
+.sf-col[data-role='sand.composer'] .sf-menu > .sf-menu-pop {
+	top: auto !important;
+	bottom: calc(100% + 4px) !important;
+	max-height: 60vh;
+	overflow-y: auto;
+}
+
+/* Over the composer: sand's notes, what waits its turn and the working line. */
+.sf:is([data-role='sand.notes'], [data-role='sand.queue']) {
 	width: calc(100% - 24px);
 	max-width: 736px;
 	margin: 0 auto 6px !important;
@@ -187,68 +338,7 @@ pub const STYLE: &str = r#"
 	background: var(--l2);
 	font: 12.5px/1.4 var(--sans);
 }
-/* A tool waiting for permission, over the editor as omp asks: set apart from it by a hairline. */
-[data-role='sand.approval'] {
-	padding: 2px 0 10px;
-	gap: 8px !important;
-	border-bottom: 1px solid color-mix(in srgb, var(--t1) 10%, transparent);
-	font: 13px/1.4 var(--sans);
-}
-[data-role='omp.approval.details'] { font: 12px/1.3 var(--mono); }
-[data-role='sand.approval'] [data-role='omp.actions'] { gap: 8px; }
-[data-role='omp.queue.item'] { min-width: 0; }
-/* Room under the last turn, so that its footer clears the floating composer. */
-.sf-spacer[data-role='sand.tail'] { height: calc(2 * var(--sf-lh, 18px)) !important; }
-/* The composer sits at the pane's bottom: its menus open upward, over the chip. */
-[data-role='sand.composer'] .sf-menu > .sf-menu-pop {
-	top: auto !important;
-	bottom: calc(100% + 4px) !important;
-	max-height: 60vh;
-	overflow-y: auto;
-}
-/* The header, as omp's: the logo beside the name in large type, the versions under it. */
-[data-role='sand.header'] { padding: 28px 0 20px; text-align: center; }
-[data-role='sand.header.lockup'] { gap: 14px !important; }
-[data-role='sand.header.logo'], [data-role='sand.header.logo'] svg {
-	width: 48px !important;
-	height: 48px !important;
-	font-size: 48px !important;
-	color: var(--t1);
-}
-[data-role='sand.header.lockup'] > .sf-col { align-items: flex-start; gap: 0 !important; }
-[data-role='sand.header.wordmark'] { font: 700 36px/1.05 var(--sans); color: var(--t1); letter-spacing: -0.02em; }
-[data-role='sand.header.version'] { font: 12px/1.4 var(--sans); color: var(--t3); }
-[data-role='sand.header'] [data-role='agent.where'] { font: 12.5px/1.4 var(--sans); }
-/* The welcome card in the header (no setup log above it): just under the line of where it runs. */
-[data-role='sand.header'] > [data-role='omp.welcome'] { margin: 14px 0 0 !important; text-align: left; }
-/* The welcome card's Continue and suggested prompts: roomier than a small button. */
-[data-role='agent.starters'] { gap: 10px !important; }
-[data-role='agent.starters'] > * {
-	padding: 7px 14px !important;
-	gap: 8px;
-	border-radius: 10px !important;
-}
-/* A tool's head: its label centered on its icon, however many lines it takes. */
-.sf-tool > .sf-tool-head { align-items: center; }
-.sf-tool > .sf-tool-head > :is(.sf-tool-ic, .sf-tool-line, .sf-tool-time, .sf-tool-st, .sf-chev) { align-self: center; }
-.sf-tool > .sf-tool-head > .sf-tool-ic { display: inline-flex; align-items: center; }
-[data-role='omp.run.status'] { align-items: center; }
-/* The auto-approve toggle: in the composer's bar beside the mode, a round pill
-   ringed as the chips are; amber while it is on. */
-[data-role='sand.auto'] {
-	width: 28px; height: 28px;
-	padding: 0 !important;
-	justify-content: center;
-	border-radius: 999px !important;
-	background: transparent;
-	box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--t1) 13%, transparent) !important;
-}
-[data-role='sand.auto']:hover { background: color-mix(in srgb, var(--t1) 6%, transparent); }
-[data-role='sand.auto'][aria-pressed='true'], [data-role='sand.auto'].on {
-	color: var(--sf-warn, var(--warn, #d97706)) !important;
-	background: color-mix(in srgb, var(--sf-warn, var(--warn, #d97706)) 14%, transparent) !important;
-	box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--sf-warn, var(--warn, #d97706)) 35%, transparent) !important;
-}
+.sf-row[data-role='omp.queue.item'] { min-width: 0; }
 .sf-row[data-role='omp.working'] {
 	width: calc(100% - 24px);
 	max-width: 736px;
@@ -256,6 +346,59 @@ pub const STYLE: &str = r#"
 	padding: 0 4px !important;
 	box-sizing: border-box;
 }
+/* A refusal of what was just tried, at the composer's top in its tone. */
+.sf-row[data-role='sand.composer.alert'] {
+	margin-bottom: 8px;
+	padding: 4px 4px 4px 10px;
+	border-radius: 8px;
+	background: color-mix(in srgb, var(--tc) 12%, transparent);
+	box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--tc) 30%, transparent);
+	font: 12.5px/1.4 var(--sans);
+	animation: sand-alert-in 160ms ease-out;
+}
+.sf-row[data-role='sand.composer.alert'] > .sf-text { color: var(--t1); }
+@keyframes sand-alert-in {
+	from { opacity: 0; transform: translateY(4px); }
+}
+/* A tool waiting for permission, over the editor as omp asks: set apart from it by a hairline. */
+.sf-col[data-role='sand.approval'] {
+	padding: 2px 0 10px;
+	gap: 8px !important;
+	border-bottom: 1px solid color-mix(in srgb, var(--t1) 10%, transparent);
+	font: 13px/1.4 var(--sans);
+}
+.sf[data-role='omp.approval.details'] { font: 12px/1.3 var(--mono); }
+.sf-col[data-role='sand.approval'] .sf-row[data-role='omp.actions'] { gap: 8px; }
+/* Room under the last turn, so that its footer clears the floating composer. */
+.sf-spacer[data-role='sand.tail'] { height: calc(2 * var(--sf-lh, 18px)) !important; }
+
+/* The header, as omp's: the logo beside the name in large type, the versions under it. */
+.sf-col[data-role='sand.header'] { padding: 28px 0 20px; text-align: center; }
+.sf-row[data-role='sand.header.lockup'] { gap: 14px !important; }
+.sf[data-role='sand.header.logo'], .sf[data-role='sand.header.logo'] :is(svg, .ico) {
+	width: 48px !important;
+	height: 48px !important;
+	font-size: 48px !important;
+	color: var(--t1);
+}
+.sf-row[data-role='sand.header.lockup'] > .sf-col { align-items: flex-start; gap: 0 !important; }
+.sf[data-role='sand.header.wordmark'] { font: 700 36px/1.05 var(--sans); color: var(--t1); letter-spacing: -0.02em; }
+.sf[data-role='sand.header.version'] { font: 12px/1.4 var(--sans); color: var(--t3); }
+.sf-col[data-role='sand.header'] .sf[data-role='agent.where'] { font: 12.5px/1.4 var(--sans); }
+/* The welcome card in the header (no setup log above it): just under the line of where it runs. */
+.sf-col[data-role='sand.header'] > .sf[data-role='omp.welcome'] { margin: 14px 0 0 !important; text-align: left; }
+/* The welcome card's Continue and suggested prompts: roomier than a small button. */
+.sf[data-role='agent.starters'] { gap: 10px !important; }
+.sf[data-role='agent.starters'] > .sf-button {
+	padding: 7px 14px !important;
+	gap: 8px;
+	border-radius: 10px !important;
+}
+
+/* A tool's head: its label centered on its icon, however many lines it takes. */
+.sf-tool > .sf-tool-head { align-items: center; }
+.sf-tool > .sf-tool-head > :is(.sf-tool-ic, .sf-tool-line, .sf-tool-time, .sf-tool-st, .sf-chev) { align-self: center; }
+.sf-tool > .sf-tool-head > .sf-tool-ic { display: inline-flex; align-items: center; }
 "#;
 
 /// The composer's id: region `dock`, then `composer`, then `input`.
@@ -313,11 +456,17 @@ pub enum Msg {
     QueueContinue,
     QueueDiscard,
     DismissNotes,
-    /// A pasted image taken out of the next message.
-    RemoveImage(usize),
+    /// The refusal at the composer's top put away.
+    DismissAlert,
+    /// A pasted image taken out of the next message, by its id.
+    RemoveImage(u64),
     /// An image shown full size over the session, and that closed.
     PreviewImage(Box<Image>),
     ClosePreview,
+    /// The branch chip: the workspace's changes in a sheet (again, from its
+    /// Refresh), and that closed.
+    ShowChanges,
+    CloseChanges,
     /// The welcome card's Continue, and its suggested prompts.
     ContinueLast,
     Suggest(String),
@@ -353,12 +502,16 @@ pub struct Info {
     pub api_host: Option<String>,
     /// The agent reaches its models through Vertex AI, which counts as an API.
     pub vertex: bool,
-    pub branch: Option<String>,
+    /// The workspace's branch and what changed in it.
+    pub git: Option<Git>,
     /// The model and effort the host's settings pick, until the agent says.
     pub model: Option<String>,
     pub effort: Option<String>,
     /// A newer image of the sandbox on its way (`new image 31%`), or ready.
     pub image: Option<crate::update::Status>,
+    /// The link with which the branch chip opens Tern's git block beside
+    /// sand's pane (else sand's sheet).
+    pub tern_review: Option<String>,
     /// What the agent calls itself and its version (ACP's `agentInfo`), once it starts.
     pub agent: Option<(String, String)>,
     /// `--verbose`: setup's log stays in the transcript.
@@ -443,6 +596,9 @@ fn floating(t: &Transcript, composer: &Composer, info: &Info) -> Vec<Node<Msg>> 
     }
     if let Some(image) = &t.preview {
         return vec![preview(image)];
+    }
+    if let Some(changes) = &t.changes {
+        return vec![changes_sheet(changes.as_deref(), info)];
     }
     if let Some(picker) = &t.picker {
         return vec![session_picker(picker, info)];
@@ -1034,9 +1190,11 @@ fn user(key: String, text: &str, images: &[Image]) -> Node<Msg> {
 /// `removable` ones send `RemoveImage`. Chips, not tiles: Tern draws no
 /// action icons on a tile, so it would have no Preview to click.
 fn attachments(key: &str, images: &[Image], removable: bool) -> Node<Msg> {
-    let tiles = images.iter().enumerate().map(|(i, image)| {
+    // Keyed by id, not place: Tern keeps a chip's state by key, and a
+    // removed chip's must not pass to the next one or a new paste.
+    let tiles = images.iter().map(|image| {
         let mut tile = ui::attachment(image.name.clone())
-            .key(i)
+            .key(image.id)
             .variant("chip")
             .mime(image.mime.clone())
             .size(image.data.len() as u64)
@@ -1052,7 +1210,7 @@ fn attachments(key: &str, images: &[Image], removable: bool) -> Node<Msg> {
                 .on_action("open", Msg::PreviewImage(Box::new(image.clone())));
         }
         if removable {
-            tile = tile.on_action("remove", Msg::RemoveImage(i));
+            tile = tile.on_action("remove", Msg::RemoveImage(image.id));
         }
         tile
     });
@@ -1976,6 +2134,9 @@ fn composer_node(t: &Transcript, composer: &Composer, info: &Info) -> Node<Msg> 
         _ => editor,
     };
     let mut col = ui::col().key("composer").role("sand.composer");
+    if let Some(alert) = composer.alert() {
+        col = col.child(composer_alert(alert));
+    }
     if let Some(node) = t.permission.as_ref().and_then(|p| approval(t, p)) {
         col = col.child(node);
     }
@@ -1983,6 +2144,22 @@ fn composer_node(t: &Transcript, composer: &Composer, info: &Info) -> Node<Msg> 
         col = col.child(attachments("images", &composer.images, true));
     }
     col.child(editor).child(bar(t, info)).child(facts(t, info)).into()
+}
+
+/// What was just tried in the composer and refused, at its top where the
+/// eye already is: a tinted line in the refusal's tone, and its ✕.
+fn composer_alert(alert: &Alert) -> Node<Msg> {
+    let icon = if alert.tone == "error" { "x-circle" } else { "warn" };
+    ui::row()
+        .key("alert")
+        .role("sand.composer.alert")
+        .tone(alert.tone)
+        .gap("sm")
+        .align("center")
+        .child(ui::icon(icon).tone(alert.tone).key("i"))
+        .child(ui::text(alert.text.clone()).key("t").prop("wrap", "word").grow(1.0))
+        .child(ui::button("✕").key("dismiss").variant("quiet").size("sm").title("Dismiss").on_click(Msg::DismissAlert))
+        .into()
 }
 
 /// The tool waiting for permission, asked as omp asks it: over the editor,
@@ -2046,20 +2223,173 @@ fn approval(t: &Transcript, permission: &Permission) -> Option<Node<Msg>> {
     Some(node.child(actions).into())
 }
 
+/// Providers Tern ships a logo for, as `provider:<id>` names them (the list
+/// omp keeps, from Tern's icon set: Tern has no query for it). Another id
+/// would draw initials.
+const PROVIDER_LOGOS: &[&str] = &[
+    "openai",
+    "openai-codex",
+    "anthropic",
+    "google",
+    "gemini",
+    "google-vertex",
+    "google-antigravity",
+    "xai",
+    "meta",
+    "mistral",
+    "deepseek",
+    "moonshot",
+    "kimi-code",
+    "zai",
+    "zhipu-coding-plan",
+    "minimax",
+    "minimax-code",
+    "qwen-portal",
+    "alibaba-coding-plan",
+    "qianfan",
+    "stepfun",
+    "xiaomi",
+    "yandex",
+    "gigachat",
+    "sakana",
+    "sarvam",
+    "cohere",
+    "perplexity",
+    "poolside",
+    "inception",
+    "liquid",
+    "nace",
+    "typesafe",
+    "nvidia",
+    "amazon-bedrock",
+    "azure",
+    "snowflake",
+    "apple-intelligence",
+    "github-copilot",
+    "gitlab-duo",
+    "cursor",
+    "devin",
+    "kiro",
+    "cline-pass",
+    "factory-droid",
+    "commandcode",
+    "charm-hyper",
+    "kilo",
+    "opencode",
+    "opencode-zen",
+    "stencil",
+    "openrouter",
+    "vercel-ai-gateway",
+    "cloudflare-ai-gateway",
+    "huggingface",
+    "groq",
+    "cerebras",
+    "sambanova",
+    "fireworks",
+    "together",
+    "deepinfra",
+    "baseten",
+    "friendli",
+    "novita",
+    "nanogpt",
+    "siliconflow",
+    "synthetic",
+    "venice",
+    "coreweave",
+    "modal",
+    "modular",
+    "verda",
+    "arkanecloud",
+    "helmcode",
+    "coralbricks",
+    "chutes",
+    "singularityapi-dev",
+    "abliteration",
+    "refuseless",
+    "yolo-auto",
+    "scaleway",
+    "ovhai",
+    "gmi-cloud",
+    "aimlapi",
+    "aiand",
+    "zenmux",
+    "umans",
+    "wafer-serverless",
+    "litellm",
+    "bifrost",
+    "otari",
+    "ollama",
+    "lm-studio",
+    "llama-cpp",
+    "vllm",
+];
+
+/// Model families by the words in their ids and names, and their maker's logo.
+const MODEL_FAMILIES: &[(&[&str], &str)] = &[
+    (&["claude", "opus", "sonnet", "haiku", "fable", "anthropic"], "anthropic"),
+    (&["gpt", "codex", "openai", "astra", "chatgpt"], "openai"),
+    (&["gemini"], "gemini"),
+    (&["gemma", "google"], "google"),
+    (&["grok", "xai"], "xai"),
+    (&["mistral", "codestral", "devstral", "magistral", "ministral", "pixtral"], "mistral"),
+    (&["deepseek"], "deepseek"),
+    (&["llama"], "meta"),
+    (&["kimi", "moonshot"], "moonshot"),
+    (&["glm", "zhipu"], "zai"),
+    (&["minimax"], "minimax"),
+    (&["qwen", "qwq"], "qwen-portal"),
+    (&["command-r", "command-a", "cohere"], "cohere"),
+    (&["sonar", "perplexity"], "perplexity"),
+    (&["nemotron"], "nvidia"),
+];
+
+/// The icon a model leads with in the picker: its maker's logo, as Tern ships
+/// them (`provider:anthropic` for Opus, `provider:openai` for GPT and Astra).
+/// By the model's family first, so that Claude through OpenRouter is still
+/// Claude; then by a provider its id names (`groq/…`); then by the harness,
+/// for an agent whose models are all one maker's (Claude Code's `default`).
+/// Otherwise Tern's sparkle.
+fn model_icon(harness: &str, value: &str, name: &str) -> String {
+    let text = format!("{value} {name}").to_lowercase();
+    let words: Vec<&str> = text.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    // OpenAI's reasoning models are bare `o1`, `o3`, `o4-mini`.
+    let o_series = words.iter().any(|w| matches!(*w, "o1" | "o3" | "o4"));
+    let family = MODEL_FAMILIES
+        .iter()
+        .find(|(keys, _)| keys.iter().any(|k| text.contains(k)))
+        .map(|(_, logo)| *logo)
+        .or(o_series.then_some("openai"));
+    let provider = || {
+        let (prefix, _) = value.split_once('/')?;
+        let id = prefix.to_lowercase().replace(|c: char| !c.is_ascii_alphanumeric() && c != '-', "-");
+        PROVIDER_LOGOS.iter().find(|l| **l == id).copied()
+    };
+    let by_harness = || match harness {
+        "claude" => Some("anthropic"),
+        "codex" => Some("openai"),
+        "gemini" => Some("gemini"),
+        _ => None,
+    };
+    match family.or_else(provider).or_else(by_harness) {
+        Some(logo) => format!("provider:{logo}"),
+        None => "sparkle".to_string(),
+    }
+}
+
 /// The model, effort or mode: a picker of the agent's choices once it
 /// offers them, else what the host's settings name. The model and effort
 /// draw alike: a pill led by their icon, highlighted under the pointer; the
 /// effort's icon is Tern's effort ring, filled as far as the level goes.
-fn chip(t: &Transcript, key: &str, role: &str, icon: &str, text: &str, label: &str, setting: Setting) -> Node<Msg> {
+fn chip(t: &Transcript, key: &str, role: &str, harness: &str, text: &str, label: &str, setting: Setting) -> Node<Msg> {
     let (choices, current) = t.choices(setting);
     // A mode that drops the agent's permission prompts reads as a warning.
     let tone = match (setting, current.as_deref()) {
         (Setting::Mode, Some(mode)) if mode != "default" => "warning",
         _ => "accent",
     };
-    // The model leads with its icon; the effort with Tern's ring, below.
+    // The model leads with its maker's logo; the effort with Tern's ring, below.
     let effort = setting == Setting::Effort;
-    let icon = (setting == Setting::Model).then_some(icon);
+    let is_model = setting == Setting::Model;
     let (outer_key, outer_role) = (key, role);
     let (key, role) = if effort { ("v", "sand.composer.effort.pick") } else { (key, role) };
     let inner: Node<Msg> = if choices.len() > 1 {
@@ -2070,7 +2400,10 @@ fn chip(t: &Transcript, key: &str, role: &str, icon: &str, text: &str, label: &s
         let active = t.model_menu.as_ref().filter(|_| search).and_then(|m| shown.get(m.active)).map(|(v, _)| v.clone());
         let options: Vec<ui::SelectOption> = shown
             .into_iter()
-            .map(|(value, name)| ui::SelectOption { icon: icon.map(Into::into), ..ui::SelectOption::new(value, name) })
+            .map(|(value, name)| {
+                let icon = is_model.then(|| model_icon(harness, &value, &name).into());
+                ui::SelectOption { icon, ..ui::SelectOption::new(value, name) }
+            })
             .collect();
         let hint = if setting == Setting::Mode { " · Shift+Tab cycles" } else { "" };
         let mut select = ui::select()
@@ -2098,7 +2431,8 @@ fn chip(t: &Transcript, key: &str, role: &str, icon: &str, text: &str, label: &s
         if tone == "warning" { select.tone(tone).into() } else { select.into() }
     } else {
         let mut row = ui::row().key(key).role(role).gap("xs").align("center").title(label.to_string());
-        if let Some(icon) = icon {
+        if is_model {
+            let icon = model_icon(harness, current.as_deref().unwrap_or(text), text);
             row = row.child(ui::icon(icon).tone(tone).key("i"));
         }
         let row = row.child(ui::text(text.to_string()).key("t"));
@@ -2125,22 +2459,102 @@ fn chip(t: &Transcript, key: &str, role: &str, icon: &str, text: &str, label: &s
         .into()
 }
 
-/// A path as Tern's chat shortens it: `~/w…/app` for `~/work/clients/app`.
-fn short_path(path: &str) -> String {
-    let parts: Vec<&str> = path.split('/').collect();
-    if parts.len() <= 3 {
-        return path.to_string();
-    }
-    let first = parts[1].chars().next().map(String::from).unwrap_or_default();
-    format!("{}/{first}…/{}", parts[0], parts[parts.len() - 1])
-}
-
 /// One fact of the status line: an icon and its text, both in `tone`.
 fn fact(key: &str, icon: &str, text: String, tone: &str, title: String) -> Node<Msg> {
     let icon = ui::icon(icon).key("i");
     let text = ui::text(text).key("t");
     let (icon, text) = if tone.is_empty() { (icon, text) } else { (icon.tone(tone), text.tone(tone)) };
-    ui::row().key(key).gap("xs").align("center").title(title).child(icon).child(text).into()
+    ui::row().key(key).role("sand.composer.fact").align("center").title(title).child(icon).child(text).into()
+}
+
+/// The branch, as Tern's composer shows it: its name, a dot and the count of
+/// changed files, the summary on hover. A click opens Tern's git block on the
+/// workspace beside sand's pane when sand's plugin can (its menu still offers
+/// sand's sheet), else sand's changes sheet.
+fn branch_chip(git: &Git, tern_review: Option<&str>) -> Node<Msg> {
+    let what = if tern_review.is_some() { "click to review the changes" } else { "click for the changes" };
+    let mut chip = ui::row()
+        .key("branch")
+        .role("sand.composer.branch")
+        .align("center")
+        .title(format!("{} ({what})", git.summary()))
+        .child(ui::icon("branch").key("i").tone("success"))
+        .child(ui::text(git.branch.clone()).key("t").tone("success"));
+    if !git.changes.is_empty() {
+        chip = chip.child(
+            ui::text(format!("●{}", git.changes.len())).key("n").role("sand.composer.branch.count").tone("warning"),
+        );
+    }
+    let Some(link) = tern_review else {
+        return chip.on_click(Msg::ShowChanges).into();
+    };
+    let here = ui::MenuItem::new("diff-here", "Show the diff in sand").icon("files");
+    chip.prop("href", link)
+        .actions(ui::Actions::new().click("open").menu(here))
+        .on_menu("diff-here", Msg::ShowChanges)
+        .into()
+}
+
+/// The workspace's changes against `HEAD` in a sheet at the right, a card a
+/// file with its diff in Tern's diff view; `None` while they are read.
+fn changes_sheet(files: Option<&[FileDiff]>, info: &Info) -> Node<Msg> {
+    let (head, meta) = match &info.git {
+        Some(git) => (format!("Changes on {}", git.branch), git.summary()),
+        None => ("Changes".to_string(), String::new()),
+    };
+    let end = ui::row()
+        .key("actions")
+        .align("center")
+        .child(ui::button("Refresh").key("refresh").variant("quiet").size("sm").on_click(Msg::ShowChanges))
+        .child(ui::button("Close").key("close").variant("quiet").size("sm").keys(["esc"]).on_click(Msg::CloseChanges));
+    let mut sheet = ui::overlay()
+        .key("changes")
+        .role("sand.changes")
+        .side(ui::OverlaySide::Right)
+        .size_fraction(0.55)
+        .modal(true)
+        .icon("branch")
+        .head(head)
+        .meta(meta)
+        .end(end);
+    let files = match files {
+        None => return sheet.child(ui::text(spans(&[("Reading the changes…", "muted")])).key("reading")).into(),
+        Some([]) => return sheet.child(ui::text(spans(&[("No changes against HEAD.", "muted")])).key("clean")).into(),
+        Some(files) => files,
+    };
+    // Many files: each folded, to open one by one.
+    let folded = files.len() > 8;
+    for (i, file) in files.iter().enumerate() {
+        let change = &file.change;
+        let title = match &change.from {
+            Some(from) => format!("{} ← {from}", change.path),
+            None => change.path.clone(),
+        };
+        let mut card = ui::card()
+            .key(i)
+            .role("sand.changes.file")
+            .icon("file-code")
+            .head(title)
+            .meta(change.kind.label())
+            .end(ui::text(change.kind.letter()).key("kind").tone(change.kind.tone()))
+            .inset(true)
+            .collapsible(true)
+            .collapsed(folded);
+        card = match &file.body {
+            DiffBody::Text { text, cut } => {
+                let card = card.child(ui::diff().key("diff").path(change.path.clone()).text(text.clone()));
+                if *cut {
+                    card.child(ui::text(spans(&[("The rest of this diff is too long to show.", "muted")])).key("cut"))
+                } else {
+                    card
+                }
+            }
+            DiffBody::Binary => card.child(ui::text(spans(&[("Binary file", "muted")])).key("note")),
+            DiffBody::Empty => card.child(ui::text(spans(&[("No lines to show", "muted")])).key("note")),
+        };
+        sheet = sheet.child(card);
+    }
+    sheet.into()
 }
 
 /// The status line under the bar, on two lines that wrap rather than give
@@ -2158,21 +2572,21 @@ fn facts(t: &Transcript, info: &Info) -> Node<Msg> {
     if let Some((text, tone, icon)) = state {
         facts.push(fact("state", icon, text.to_string(), tone, "Session".to_string()));
     }
-    // Where it runs: the sandbox and its branch, kept together.
-    let mut place = ui::row().key("place").gap("sm").align("center").child(fact(
+    // Where it runs: the sandbox, the directory in full, then its branch, kept together.
+    let mut place = ui::row().key("place").role("sand.composer.place").align("center").child(fact(
         "sandbox",
         "box",
         info.sandbox.clone(),
         "accent",
         "Sandbox".to_string(),
     ));
-    if let Some(branch) = &info.branch {
-        place = place.child(fact("branch", "branch", branch.clone(), "success", "Git branch".to_string()));
+    if let Some(workspace) = &info.workspace {
+        place = place.child(fact("workspace", "folder", workspace.clone(), "", workspace.clone()));
+    }
+    if let Some(git) = &info.git {
+        place = place.child(branch_chip(git, info.tern_review.as_deref()));
     }
     facts.push(place.into());
-    if let Some(workspace) = &info.workspace {
-        facts.push(fact("workspace", "folder", short_path(workspace), "", workspace.clone()));
-    }
     // Subscription limits are reported only to Pro and Max plans, which names the sign-in.
     let kind = if info.vertex {
         "API (Vertex)"
@@ -2394,13 +2808,14 @@ fn bar(t: &Transcript, info: &Info) -> Node<Msg> {
                 .child(ui::spinner().tone("muted").key("spin")),
         );
     } else {
-        row = row.child(chip(t, "model", "sand.composer.model", "sparkle", info.model(t), "Model", Setting::Model));
+        row = row.child(chip(t, "model", "sand.composer.model", &info.harness, info.model(t), "Model", Setting::Model));
         if let Some(effort) = info.effort(t) {
-            row = row.child(chip(t, "effort", "sand.composer.effort", "", effort, "Effort", Setting::Effort));
+            row =
+                row.child(chip(t, "effort", "sand.composer.effort", &info.harness, effort, "Effort", Setting::Effort));
         }
     }
     if let Some(mode) = t.mode_name() {
-        row = row.child(chip(t, "mode", "sand.composer.mode", "shield", mode, "Mode", Setting::Mode));
+        row = row.child(chip(t, "mode", "sand.composer.mode", &info.harness, mode, "Mode", Setting::Mode));
     }
     // Host actions approved without asking: a permission setting too, so beside the mode.
     row = row.child(auto_approve(t.auto_approve, t.auto_in_pane));
@@ -2453,10 +2868,11 @@ mod tests {
             api: Some(ApiState::Ok),
             api_host: Some("api.anthropic.com".into()),
             vertex: false,
-            branch: Some("main".into()),
+            git: Some(Git { branch: "main".into(), ..Git::default() }),
             model: Some("opus".into()),
             effort: Some("high".into()),
             image: None,
+            tern_review: None,
             agent: Some(("Claude Agent".into(), "0.116.0".into())),
             verbose: true,
             prompts: None,
@@ -2480,6 +2896,90 @@ mod tests {
                 find(n.child_nodes(), role)
             }
         })
+    }
+
+    #[test]
+    fn the_branch_counts_its_changes_and_opens_them_in_a_sheet() {
+        use super::super::git::{Change, ChangeKind};
+        let change = |path: &str, kind| Change { path: path.into(), from: None, kind };
+        let mut info = info();
+        info.git = Some(Git {
+            branch: "main".into(),
+            upstream: Some("origin/main".into()),
+            changes: vec![change("src/a.rs", ChangeKind::Modified), change("b.bin", ChangeKind::Untracked)],
+            ..Git::default()
+        });
+        let mut t = Transcript::default();
+        let v = view(&t, &Composer::default(), &info);
+        let chip = find(region(&v, 1), "sand.composer.branch").expect("the branch chip");
+        let texts: Vec<&str> = chip.child_nodes()[1..].iter().map(|n| n.props()["text"].as_str().unwrap()).collect();
+        assert_eq!(texts, ["main", "●2"]);
+        assert_eq!(
+            chip.props()["title"],
+            "main · 1 modified · 1 untracked · up to date with origin/main (click for the changes)"
+        );
+
+        assert!(chip.props().get("href").is_none(), "without sand's plugin, sand's own sheet");
+
+        // With it, a click opens Tern's git block beside; the menu keeps sand's sheet.
+        let reviewing = Info { tern_review: Some("sand-review://beside/2f77".into()), ..info.clone() };
+        let v = view(&t, &Composer::default(), &reviewing);
+        let chip = find(region(&v, 1), "sand.composer.branch").unwrap();
+        assert_eq!(chip.props()["href"], "sand-review://beside/2f77");
+        assert_eq!(chip.props()["actions"]["click"], "open");
+        assert_eq!(chip.props()["actions"]["menu"][0]["id"], "diff-here");
+        assert!(chip.props()["title"].as_str().unwrap().ends_with("(click to review the changes)"));
+
+        // The body, without the slots (`head`, `end`) sent as children.
+        let body = |n: &Node<Msg>| -> Vec<Node<Msg>> {
+            n.child_nodes()
+                .iter()
+                .filter(|c| !matches!(c.props()["key"].as_str(), Some("head" | "end")))
+                .cloned()
+                .collect()
+        };
+        // While read, the sheet says so; then a card a file, with Tern's diff.
+        t.changes = Some(None);
+        let v = view(&t, &Composer::default(), &info);
+        let sheet = &region(&v, 2)[0];
+        assert_eq!(
+            (sheet.props()["role"].as_str(), sheet.props()["side"].as_str()),
+            (Some("sand.changes"), Some("right"))
+        );
+        assert_eq!(body(sheet)[0].props()["spans"][0]["t"], "Reading the changes…");
+        t.changes = Some(Some(vec![
+            FileDiff {
+                change: change("src/a.rs", ChangeKind::Modified),
+                body: DiffBody::Text { text: "@@ -1 +1 @@\n-a\n+b\n".into(), cut: false },
+            },
+            FileDiff { change: change("b.bin", ChangeKind::Untracked), body: DiffBody::Binary },
+        ]));
+        let v = view(&t, &Composer::default(), &info);
+        let cards = body(&region(&v, 2)[0]);
+        assert_eq!(cards.len(), 2);
+        assert_eq!(
+            (cards[0].props()["head"].as_str(), cards[0].props()["meta"].as_str()),
+            (Some("src/a.rs"), Some("modified"))
+        );
+        let diff = &body(&cards[0])[0];
+        assert_eq!((diff.kind(), diff.props()["path"].as_str()), ("diff", Some("src/a.rs")));
+        assert_eq!(diff.props()["text"], "@@ -1 +1 @@\n-a\n+b\n");
+        assert_eq!(body(&cards[1])[0].props()["spans"][0]["t"], "Binary file");
+    }
+
+    #[test]
+    fn models_lead_with_their_makers_logo() {
+        let icon = |harness: &str, value: &str, name: &str| model_icon(harness, value, name);
+        assert_eq!(icon("claude", "opus", "Opus 5.5"), "provider:anthropic");
+        assert_eq!(icon("claude", "default", "Default (recommended)"), "provider:anthropic", "by the harness");
+        assert_eq!(icon("codex", "astra", "Astra"), "provider:openai");
+        assert_eq!(icon("codex", "o4-mini", "o4-mini"), "provider:openai");
+        assert_eq!(icon("opencode", "openrouter/anthropic/claude-fable-5-2", "Fable 5.2"), "provider:anthropic");
+        assert_eq!(icon("opencode", "google/gemini-3-pro", "Gemini 3 Pro"), "provider:gemini");
+        assert_eq!(icon("opencode", "xai/grok-5", "Grok 5"), "provider:xai");
+        assert_eq!(icon("opencode", "groq/some-model", "Some model"), "provider:groq", "by the provider it names");
+        assert_eq!(icon("opencode", "big-pickle", "Big Pickle"), "sparkle");
+        assert_eq!(icon("copilot", "auto", "Auto"), "sparkle");
     }
 
     #[test]
@@ -2719,13 +3219,12 @@ mod tests {
         let place = &facts.child_nodes()[0];
         let texts: Vec<&str> =
             place.child_nodes().iter().map(|f| f.child_nodes()[1].props()["text"].as_str().unwrap()).collect();
-        assert_eq!(texts, ["claude-app", "main"], "the sandbox and its branch, on one line");
-        assert_eq!(place.child_nodes()[1].child_nodes()[1].props()["tone"], "success");
-        assert_eq!(facts.child_nodes()[1].child_nodes()[1].props()["text"], "~/src/app");
-        assert_eq!(facts.child_nodes().len(), 4);
-        assert_eq!(facts.child_nodes()[2].child_nodes()[1].props()["tone"], "success");
-        let mcp = facts.child_nodes()[3].props();
-        assert_eq!(facts.child_nodes()[3].kind(), "menu");
+        assert_eq!(texts, ["claude-app", "~/src/app", "main"], "the sandbox, the full directory, then its branch");
+        assert_eq!(place.child_nodes()[2].child_nodes()[1].props()["tone"], "success");
+        assert_eq!(facts.child_nodes().len(), 3);
+        assert_eq!(facts.child_nodes()[1].child_nodes()[1].props()["tone"], "success");
+        let mcp = facts.child_nodes()[2].props();
+        assert_eq!(facts.child_nodes()[2].kind(), "menu");
         assert_eq!(
             (mcp["text"].as_str(), mcp["icon"].as_str(), mcp["tone"].as_str()),
             (Some("MCP 1 ⚠"), Some("plug"), Some("warning"))
@@ -2775,7 +3274,7 @@ mod tests {
         let picker = |role: &str| find(region(&v, 1), role).unwrap().props().clone();
         let model = picker("sand.composer.model");
         assert_eq!((model["value"].as_str(), model["variant"].as_str()), (Some("sonnet"), Some("quiet")));
-        assert_eq!(model["options"][1], json!({"value": "opus", "label": "Opus 5.5", "icon": "sparkle"}));
+        assert_eq!(model["options"][1], json!({"value": "opus", "label": "Opus 5.5", "icon": "provider:anthropic"}));
         // The model's menu is a combobox; open, it shows what its search matches.
         assert_eq!((model["search"].as_bool(), model["total"].as_u64()), (Some(true), Some(2)));
         assert!(model.get("open").is_none_or(|o| o == false));
@@ -3141,6 +3640,7 @@ mod tests {
         let mut t = Transcript::default();
         t.turn = Turn::Idle;
         let image = Image {
+            id: 1,
             data: std::sync::Arc::new(vec![0; 2048]),
             mime: "image/png".into(),
             name: "Image 1".into(),
@@ -3234,13 +3734,6 @@ mod tests {
         );
         assert_eq!(hunks(None, "x\ny"), json!([{"oldStart": 0, "newStart": 1, "lines": ["+x", "+y"]}]));
         assert_eq!(hunks(Some("same"), "same"), json!([{"oldStart": 1, "newStart": 1, "lines": [" same"]}]));
-    }
-
-    #[test]
-    fn paths_shorten_as_terns_chat_does() {
-        assert_eq!(short_path("~/work/clients/na000009"), "~/w…/na000009");
-        assert_eq!(short_path("~/src/app"), "~/src/app");
-        assert_eq!(short_path("/srv/a/b/c"), "/s…/c");
     }
 
     #[test]

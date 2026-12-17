@@ -21,6 +21,7 @@ use super::client::{self, Call, Client, Incoming};
 use super::commands::{self, Builtin};
 use super::composer::Composer;
 use super::files;
+use super::git;
 use super::model::{
     Approval, Entry, Image, Mode, ModelMenu, Prompt, Question, SessionEntry, SessionPicker, Setting, Transcript, Turn,
 };
@@ -99,8 +100,8 @@ pub struct Driver {
     /// The host directories the sandbox mounts: an `@` mention leaving the
     /// workspace names something only in one of them.
     mounts: Vec<PathBuf>,
-    /// Images pasted so far, for their names.
-    pasted_count: usize,
+    /// Images pasted so far, for their ids.
+    pasted_count: u64,
     /// A message forced past the running turn: sent once its stop is confirmed.
     forced: Option<Prompt>,
     can_resume: bool,
@@ -350,6 +351,12 @@ impl Driver {
     }
 
     pub fn command(&mut self, command: Command) {
+        self.apply_command(command);
+        // A refusal goes once what it was about changed.
+        self.composer.settle_alert();
+    }
+
+    fn apply_command(&mut self, command: Command) {
         let now = Instant::now();
         match command {
             Command::Log(line) if self.t.turn == Turn::Setup => self.t.setup.log(line, now),
@@ -390,9 +397,16 @@ impl Driver {
             // The host's figures are the ones with percentages: they replace the agent's.
             Update::Limits(limits) => self.t.limits = Some(limits),
             Update::Mcp(mcp) => self.info.mcp = mcp,
-            Update::Branch(branch) => self.info.branch = branch,
+            Update::Git(git) => self.info.git = git,
+            // Only while the sheet that asked is open.
+            Update::Diffs(diffs) => {
+                if let Some(changes) = self.t.changes.as_mut() {
+                    *changes = Some(diffs);
+                }
+            }
             Update::Mounts(mounts) => self.info.mounts = mounts,
             Update::Image(image) => self.info.image = image,
+            Update::TernReview(link) => self.info.tern_review = link,
             Update::Pending(pending) => {
                 let new: Vec<String> = pending
                     .iter()
@@ -483,10 +497,17 @@ impl Driver {
                 }
                 sent
             };
+            // Whether a click on the branch opens Tern's git block: asked
+            // once, as it may install sand's plugin.
+            if let Some(dir) = &workspace
+                && !send(Update::TernReview(crate::panes::tern_reviews().then(|| crate::panes::review_link(dir))))
+            {
+                return;
+            }
             let mut probed = Instant::now();
             loop {
                 if let Some(dir) = &workspace
-                    && !send(Update::Branch(branch(dir)))
+                    && !send(Update::Git(git::status(dir)))
                 {
                     return;
                 }
@@ -508,6 +529,22 @@ impl Driver {
                     }
                     thread::sleep(Duration::from_millis(200));
                 }
+            }
+        });
+    }
+
+    /// Opens the changes sheet, or reads them again in it: the diffs are read
+    /// off the surface's thread, the sheet saying so meanwhile.
+    fn show_changes(&mut self) {
+        let Some(dir) = self.workspace.clone() else { return };
+        self.t.changes = Some(None);
+        let (tx, waker) = (self.commands.clone(), self.waker.clone());
+        thread::spawn(move || {
+            let changes = git::status(&dir).map(|g| g.changes).unwrap_or_default();
+            if tx.send(Command::Update(Update::Diffs(git::diffs(&dir, &changes)))).is_ok()
+                && let Some(waker) = &waker
+            {
+                waker.wake();
             }
         });
     }
@@ -727,7 +764,7 @@ impl Driver {
         }
         if !self.composer.images.is_empty() && !self.can_image && self.session.is_some() {
             let product = &self.info.product;
-            self.t.error(format!("{product} does not take images over ACP; remove them to send"), None);
+            self.composer.refuse(format!("{product} does not take images over ACP; remove them to send"), "error");
             return;
         }
         let draft = self.composer.take();
@@ -843,15 +880,15 @@ impl Driver {
             }
             Builtin::Fork => self.fork(),
             Builtin::Mount(None) => {
-                self.t.error("Say which directory: /mount <dir>, or <dir>:ro for read-only".to_string(), None);
+                self.composer.refuse("Say which directory: /mount <dir>, or <dir>:ro for read-only", "error");
             }
             Builtin::Mount(Some(dir)) => match &self.approvals {
                 Some(answers) if answers.send(Answered::Mount(dir.clone())).is_ok() => {
                     self.t.entries.push(Entry::Notice(format!("Mounting {dir}…")));
                 }
-                _ => {
-                    self.t.error(format!("sand cannot mount from here; run `sand mount {dir}` on this computer"), None)
-                }
+                _ => self
+                    .composer
+                    .refuse(format!("sand cannot mount from here; run `sand mount {dir}` on this computer"), "error"),
             },
             Builtin::Help => {
                 let agent = self.t.commands.iter().map(|c| format!("/{}", c.name)).collect::<Vec<_>>().join(" ");
@@ -872,7 +909,7 @@ impl Driver {
         self.t.picker = None;
         if !self.can_load && !self.can_resume {
             let product = &self.info.product;
-            self.t.error(format!("{product} cannot resume sessions over ACP"), None);
+            self.composer.refuse(format!("{product} cannot resume sessions over ACP"), "error");
             return;
         }
         self.previous = self.session.replace(session.id.clone());
@@ -888,11 +925,11 @@ impl Driver {
     fn fork(&mut self) {
         let product = &self.info.product;
         if !self.can_fork {
-            self.t.error(format!("{product} cannot fork sessions over ACP"), None);
+            self.composer.refuse(format!("{product} cannot fork sessions over ACP"), "error");
             return;
         }
         let Some(session) = self.session.clone() else {
-            self.t.error("There is no session to fork yet".to_string(), None);
+            self.composer.refuse("There is no session to fork yet", "error");
             return;
         };
         self.previous = Some(session.clone());
@@ -943,7 +980,7 @@ impl Driver {
         }
         if !self.composer.images.is_empty() && !self.can_image && self.session.is_some() {
             let product = &self.info.product;
-            self.t.error(format!("{product} does not take images over ACP; remove them to send"), None);
+            self.composer.refuse(format!("{product} does not take images over ACP; remove them to send"), "error");
             return;
         }
         // Pastes' placeholders go as what was pasted; a draft kept keeps them.
@@ -969,8 +1006,10 @@ impl Driver {
                 } else {
                     self.composer.set(&draft);
                     self.composer.images = prompt.images;
-                    self.t
-                        .error(format!("{QUEUE} follow-ups are waiting already; this one stays in the composer"), None);
+                    self.composer.refuse(
+                        format!("{QUEUE} follow-ups are waiting already; this one stays in the composer"),
+                        "warning",
+                    );
                 }
             }
         }
@@ -1004,13 +1043,18 @@ impl Driver {
         match clip {
             Ok(Clip::Text(text)) => self.composer.paste(&text),
             Ok(Clip::Image(..)) if self.composer.images.len() >= MAX_IMAGES => {
-                self.t.error(format!("{MAX_IMAGES} images is as many as one message takes"), None);
+                self.composer.refuse(format!("{MAX_IMAGES} images is as many as one message takes"), "warning");
             }
             Ok(Clip::Image(data, mime)) => {
                 let dims = super::clipboard::png_size(&data);
-                let name = format!("Image {}", self.pasted_count + 1);
                 self.pasted_count += 1;
+                // The lowest number no image in the composer has.
+                let name = (1..)
+                    .map(|n| format!("Image {n}"))
+                    .find(|name| self.composer.images.iter().all(|i| &i.name != name))
+                    .unwrap_or_default();
                 self.composer.images.push(Image {
+                    id: self.pasted_count,
                     data: std::sync::Arc::new(data),
                     mime: mime.to_string(),
                     name,
@@ -1018,7 +1062,7 @@ impl Driver {
                     blob: None,
                 });
             }
-            Err(why) => self.t.entries.push(Entry::Notice(format!("Nothing pasted: {why}"))),
+            Err(why) => self.composer.refuse(format!("Nothing pasted: {why}"), "warning"),
         }
     }
 
@@ -1222,6 +1266,12 @@ impl Driver {
     }
 
     pub fn msg(&mut self, msg: Msg) {
+        self.apply_msg(msg);
+        // A refusal goes once what it was about changed.
+        self.composer.settle_alert();
+    }
+
+    fn apply_msg(&mut self, msg: Msg) {
         match msg {
             // Tern's own send runs what the composer would: a command, or a prompt.
             Msg::Send(text) => {
@@ -1290,6 +1340,7 @@ impl Driver {
                 self.t.queue_paused = false;
             }
             Msg::DismissNotes => self.t.notes.clear(),
+            Msg::DismissAlert => self.composer.dismiss_alert(),
             Msg::OfferImage => crate::update::offer_again(),
             Msg::SeenNotices(seen) => {
                 for key in seen {
@@ -1311,11 +1362,11 @@ impl Driver {
                         blocked.sent = true;
                     }
                 }
-                _ => self.t.error(
+                _ => self.composer.refuse(
                     format!(
                         "sand cannot change the network policy from here; allow {host} with `sbx policy allow network`"
                     ),
-                    None,
+                    "error",
                 ),
             },
             Msg::DismissHost(host) => self.t.blocked.retain(|b| b.host != host),
@@ -1360,13 +1411,12 @@ impl Driver {
                     self.resume(session);
                 }
             }
-            Msg::RemoveImage(index) => {
-                if index < self.composer.images.len() {
-                    self.composer.images.remove(index);
-                }
-            }
+            // By id, so a `remove` that comes twice takes out only its own image.
+            Msg::RemoveImage(id) => self.composer.images.retain(|i| i.id != id),
             Msg::PreviewImage(image) => self.t.preview = Some(*image),
             Msg::ClosePreview => self.t.preview = None,
+            Msg::ShowChanges => self.show_changes(),
+            Msg::CloseChanges => self.t.changes = None,
             Msg::Suggest(prompt) => {
                 self.composer.set(&prompt);
                 self.submit();
@@ -1376,6 +1426,12 @@ impl Driver {
     }
 
     pub fn key(&mut self, key: &Key) {
+        self.apply_key(key);
+        // A refusal goes once what it was about changed.
+        self.composer.settle_alert();
+    }
+
+    fn apply_key(&mut self, key: &Key) {
         // Any other key takes back a first press of the exit keys.
         if !is_interrupt(key) && !key.is("ctrl+d") {
             self.t.exit_armed = None;
@@ -1384,6 +1440,13 @@ impl Driver {
         if self.t.preview.is_some() && !is_interrupt(key) && !key.is("ctrl+d") {
             if key.is("escape") || key.is("enter") {
                 self.t.preview = None;
+            }
+            return;
+        }
+        // So is the changes sheet.
+        if self.t.changes.is_some() && !is_interrupt(key) && !key.is("ctrl+d") {
+            if key.is("escape") {
+                self.t.changes = None;
             }
             return;
         }
@@ -1530,24 +1593,6 @@ fn log_tail(path: Option<&Path>) -> Option<String> {
     let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
     let tail = lines[lines.len().saturating_sub(LOG_TAIL)..].join("\n");
     (!tail.is_empty()).then_some(tail)
-}
-
-/// The branch checked out in `dir` (or the commit, detached), as the status line shows it.
-fn branch(dir: &Path) -> Option<String> {
-    let git = |args: &[&str]| {
-        let out = std::process::Command::new("git")
-            .arg("--no-optional-locks")
-            .arg("-C")
-            .arg(dir)
-            .args(args)
-            .stdin(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .output()
-            .ok()?;
-        let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        (out.status.success() && !text.is_empty()).then_some(text)
-    };
-    git(&["symbolic-ref", "--quiet", "--short", "HEAD"]).or_else(|| git(&["rev-parse", "--short", "HEAD"]))
 }
 
 #[cfg(test)]
@@ -1962,7 +2007,8 @@ mod tests {
         assert!(matches!(d.t.entries.last(), Some(Entry::Notice(t)) if t == "Mounting ~/notes:ro…"));
         d.composer.set("/mount");
         d.key(&Key::named("enter"));
-        assert!(matches!(d.t.entries.last(), Some(Entry::Error { .. })));
+        assert!(d.composer.alert().is_some_and(|a| a.text.starts_with("Say which directory")), "said in the composer");
+        assert!(matches!(d.t.entries.last(), Some(Entry::Notice(_))), "not in the chat");
         assert_eq!(d.agent_notes[2], "[sand] The directory ~/x was not mounted: mounting /h/x: declined on the host.");
     }
 
@@ -1975,7 +2021,7 @@ mod tests {
         assert_eq!(d.composer.images.len(), 1);
         assert_eq!((d.composer.images[0].name.as_str(), d.composer.images[0].dims), ("Image 1", Some((640, 480))));
         d.command(Command::Pasted(Err("the clipboard is empty".into())));
-        assert!(matches!(d.t.entries.last(), Some(Entry::Notice(t)) if t.contains("empty")));
+        assert!(d.composer.alert().is_some_and(|a| a.text.contains("empty") && a.tone == "warning"));
         // Text on the clipboard pastes as text, beside the image.
         d.command(Command::Pasted(Ok(Clip::Text("hi\r\n".into()))));
         assert_eq!((d.composer.draft.as_str(), d.composer.images.len()), ("hi\n", 1));
@@ -1991,8 +2037,24 @@ mod tests {
         d.composer.insert("look");
         d.key(&Key::named("enter"));
         assert_eq!((d.composer.images.len(), d.composer.draft.as_str()), (1, "look"));
-        d.msg(Msg::RemoveImage(0));
+        let id = d.composer.images[0].id;
+        d.msg(Msg::RemoveImage(id));
         assert!(d.composer.images.is_empty());
+
+        // Removing one of two takes only that one, even sent twice, and a
+        // new paste takes the lowest free number.
+        let mut d = working();
+        for _ in 0..2 {
+            d.command(Command::Pasted(Ok(Clip::Image(b"png!".to_vec(), "image/png"))));
+        }
+        let first = d.composer.images[0].id;
+        d.msg(Msg::RemoveImage(first));
+        d.msg(Msg::RemoveImage(first));
+        let names = |d: &Driver| d.composer.images.iter().map(|i| i.name.clone()).collect::<Vec<_>>();
+        assert_eq!(names(&d), ["Image 2"]);
+        d.command(Command::Pasted(Ok(Clip::Image(b"png!".to_vec(), "image/png"))));
+        assert_eq!(names(&d), ["Image 2", "Image 1"]);
+        assert_ne!(d.composer.images[1].id, first, "a new id, so Tern keeps nothing of the removed chip's");
 
         // A preview opens over the session, takes the keys, and Esc closes it.
         let mut d = working();
@@ -2007,6 +2069,24 @@ mod tests {
         assert!(d.t.preview.is_none());
     }
 
+    #[test]
+    fn the_changes_sheet_is_read_off_the_thread_and_esc_closes_it() {
+        let mut d = working();
+        // No workspace: nothing to open.
+        d.msg(Msg::ShowChanges);
+        assert!(d.t.changes.is_none());
+        d.workspace = Some(std::env::temp_dir());
+        d.msg(Msg::ShowChanges);
+        assert_eq!(d.t.changes, Some(None), "reading");
+        d.update(Update::Diffs(Vec::new()));
+        assert_eq!(d.t.changes, Some(Some(Vec::new())));
+        d.composer.insert("x");
+        d.key(&Key::named("escape"));
+        assert_eq!((d.t.changes.is_none(), d.composer.draft.as_str()), (true, "x"));
+        // Diffs arriving after it closed open nothing.
+        d.update(Update::Diffs(Vec::new()));
+        assert!(d.t.changes.is_none());
+    }
     #[test]
     fn force_send_stops_the_turn_and_goes_first() {
         let mut d = working();
@@ -2037,10 +2117,36 @@ mod tests {
     }
 
     #[test]
+    fn a_refusal_shows_in_the_composer_until_what_it_was_about_changes() {
+        let mut d = working();
+        d.can_image = true;
+        for _ in 0..=MAX_IMAGES {
+            d.command(Command::Pasted(Ok(Clip::Image(b"png!".to_vec(), "image/png"))));
+        }
+        let entries = d.t.entries.len();
+        assert!(d.composer.alert().is_some_and(|a| a.text.contains("as many as one message takes")));
+        // The same refusal again stays one; nothing goes into the chat.
+        d.command(Command::Pasted(Ok(Clip::Image(b"png!".to_vec(), "image/png"))));
+        assert_eq!(d.t.entries.len(), entries);
+        // Taking out an image answers it.
+        let id = d.composer.images[0].id;
+        d.msg(Msg::RemoveImage(id));
+        assert!(d.composer.alert().is_none());
+
+        // Typing puts it away too, and so does its ✕.
+        d.command(Command::Pasted(Err("the clipboard is empty".into())));
+        d.msg(Msg::Edit { from: 0, to: 0, text: "x".into(), cursor: 1, len: 0 });
+        assert!(d.composer.alert().is_none());
+        d.command(Command::Pasted(Err("the clipboard is empty".into())));
+        d.msg(Msg::DismissAlert);
+        assert!(d.composer.alert().is_none());
+    }
+
+    #[test]
     fn fork_goes_on_in_a_copy_and_keeps_the_conversation() {
         let mut d = working();
         type_and_send(&mut d, "/fork");
-        assert!(matches!(d.t.entries.last(), Some(Entry::Error { .. })), "only an agent that can fork");
+        assert!(d.composer.alert().is_some_and(|a| a.text.contains("cannot fork")), "only an agent that can fork");
         assert_eq!(d.session.as_deref(), Some("S"));
 
         d.can_fork = true;

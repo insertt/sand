@@ -19,6 +19,7 @@ mod composer;
 mod describe;
 mod driver;
 mod files;
+mod git;
 mod model;
 pub mod prompts;
 mod view;
@@ -93,12 +94,17 @@ pub enum Update {
     /// The subscription's limits, as Anthropic reports them to the host.
     Limits(Limits),
     Mcp(Vec<McpStatus>),
-    Branch(Option<String>),
+    /// The workspace's branch and changes, `None` outside a repository.
+    Git(Option<git::Git>),
+    /// The changes' diffs the changes sheet asked for.
+    Diffs(Vec<git::FileDiff>),
     Mounts(Vec<String>),
     /// The network approvals sbx has pending for the sandbox.
     Pending(Vec<crate::network::Approval>),
     /// How a newer image's download goes, or that it is ready; `None` once there is nothing to show.
     Image(Option<crate::update::Status>),
+    /// The link that opens the changes in Tern, beside sand's pane, through sand's plugin.
+    TernReview(Option<String>),
 }
 
 /// How to start the agent, and what to keep looking at while it runs.

@@ -38,3 +38,13 @@ be done.
     no icon for the effort ring; that ring is the separate `effort` node.
   - The ACP adapter titles MCP tool calls `"<server>: <tool>"` and sends the
     raw `mcp__<server>__<tool>` as `name`.
+
+## Commits
+
+Use the [Conventional Commits](https://www.conventionalcommits.org/) convention for every commit message:
+
+- Format: `<type>(<optional scope>): <description>`
+- Types: `feat`, `fix`, `docs`, `style`, `refactor`, `perf`, `test`, `build`, `ci`, `chore`, `revert`.
+- Write the description in the imperative mood, lowercase, with no trailing period.
+- Mark breaking changes with `!` after the type/scope (e.g. `feat(api)!: drop v1 endpoints`) or a `BREAKING CHANGE:` footer.
+- Use the body to explain what and why when the change is not obvious.

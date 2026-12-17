@@ -100,9 +100,45 @@ pub struct Composer {
     /// The draft (and caret) that was there before the first ↑, which ↓ past
     /// the newest brings back.
     stash: Option<(String, usize)>,
+    /// What was just tried here and refused, shown at the composer's top.
+    alert: Option<Alert>,
+}
+
+/// A refusal of what was just tried in the composer (one image too many, a
+/// command that cannot run). It stays at the composer's top only while the
+/// draft and its images are what they were when it came, or until dismissed.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Alert {
+    pub text: String,
+    /// `error` or `warning`.
+    pub tone: &'static str,
+    draft: String,
+    images: usize,
 }
 
 impl Composer {
+    /// Says what was just refused, in place of what was said before.
+    pub fn refuse(&mut self, text: impl Into<String>, tone: &'static str) {
+        let (draft, images) = (self.draft.clone(), self.images.len());
+        self.alert = Some(Alert { text: text.into(), tone, draft, images });
+    }
+
+    pub fn alert(&self) -> Option<&Alert> {
+        self.alert.as_ref()
+    }
+
+    pub fn dismiss_alert(&mut self) {
+        self.alert = None;
+    }
+
+    /// Drops the refusal once the draft or its images changed: it was about
+    /// what is no longer there.
+    pub fn settle_alert(&mut self) {
+        if self.alert.as_ref().is_some_and(|a| a.draft != self.draft || a.images != self.images.len()) {
+            self.alert = None;
+        }
+    }
+
     fn byte(&self, chars: usize) -> usize {
         self.draft.char_indices().nth(chars).map_or(self.draft.len(), |(i, _)| i)
     }

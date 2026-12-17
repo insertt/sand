@@ -414,6 +414,7 @@ mod tests {
         let out = Shared::default();
         let mut client = Client::new(Box::new(out.clone()), None);
         let image = super::super::model::Image {
+            id: 1,
             data: std::sync::Arc::new(b"png!".to_vec()),
             mime: "image/png".into(),
             name: "Image 1".into(),
