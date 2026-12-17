@@ -21,6 +21,7 @@ use tern_sdk::ui::{
 use super::commands::{self, SlashCommand};
 use super::composer::Composer;
 use super::files;
+use super::git::{DiffBody, FileDiff, Git};
 use super::model::{
     Approval, Blocked, Entry, Image, Permission, Question, SessionPicker, Setting, Setup, StepStatus, TargetKind,
     Thought, ToolCall, ToolContent, ToolStatus, Transcript, Turn, TurnUsage,
@@ -446,6 +447,10 @@ pub enum Msg {
     /// An image shown full size over the session, and that closed.
     PreviewImage(Box<Image>),
     ClosePreview,
+    /// The branch chip: the workspace's changes in a sheet (again, from its
+    /// Refresh), and that closed.
+    ShowChanges,
+    CloseChanges,
     /// The welcome card's Continue, and its suggested prompts.
     ContinueLast,
     Suggest(String),
@@ -481,12 +486,16 @@ pub struct Info {
     pub api_host: Option<String>,
     /// The agent reaches its models through Vertex AI, which counts as an API.
     pub vertex: bool,
-    pub branch: Option<String>,
+    /// The workspace's branch and what changed in it.
+    pub git: Option<Git>,
     /// The model and effort the host's settings pick, until the agent says.
     pub model: Option<String>,
     pub effort: Option<String>,
     /// A newer image of the sandbox on its way (`new image 31%`), or ready.
     pub image: Option<crate::update::Status>,
+    /// The link with which the branch chip opens Tern's git block beside
+    /// sand's pane (else sand's sheet).
+    pub tern_review: Option<String>,
     /// What the agent calls itself and its version (ACP's `agentInfo`), once it starts.
     pub agent: Option<(String, String)>,
     /// `--verbose`: setup's log stays in the transcript.
@@ -571,6 +580,9 @@ fn floating(t: &Transcript, composer: &Composer, info: &Info) -> Vec<Node<Msg>> 
     }
     if let Some(image) = &t.preview {
         return vec![preview(image)];
+    }
+    if let Some(changes) = &t.changes {
+        return vec![changes_sheet(changes.as_deref(), info)];
     }
     if let Some(picker) = &t.picker {
         return vec![session_picker(picker, info)];
@@ -2410,22 +2422,102 @@ fn chip(t: &Transcript, key: &str, role: &str, harness: &str, text: &str, label:
         .into()
 }
 
-/// A path as Tern's chat shortens it: `~/w…/app` for `~/work/clients/app`.
-fn short_path(path: &str) -> String {
-    let parts: Vec<&str> = path.split('/').collect();
-    if parts.len() <= 3 {
-        return path.to_string();
-    }
-    let first = parts[1].chars().next().map(String::from).unwrap_or_default();
-    format!("{}/{first}…/{}", parts[0], parts[parts.len() - 1])
-}
-
 /// One fact of the status line: an icon and its text, both in `tone`.
 fn fact(key: &str, icon: &str, text: String, tone: &str, title: String) -> Node<Msg> {
     let icon = ui::icon(icon).key("i");
     let text = ui::text(text).key("t");
     let (icon, text) = if tone.is_empty() { (icon, text) } else { (icon.tone(tone), text.tone(tone)) };
-    ui::row().key(key).gap("xs").align("center").title(title).child(icon).child(text).into()
+    ui::row().key(key).role("sand.composer.fact").align("center").title(title).child(icon).child(text).into()
+}
+
+/// The branch, as Tern's composer shows it: its name, a dot and the count of
+/// changed files, the summary on hover. A click opens Tern's git block on the
+/// workspace beside sand's pane when sand's plugin can (its menu still offers
+/// sand's sheet), else sand's changes sheet.
+fn branch_chip(git: &Git, tern_review: Option<&str>) -> Node<Msg> {
+    let what = if tern_review.is_some() { "click to review the changes" } else { "click for the changes" };
+    let mut chip = ui::row()
+        .key("branch")
+        .role("sand.composer.branch")
+        .align("center")
+        .title(format!("{} ({what})", git.summary()))
+        .child(ui::icon("branch").key("i").tone("success"))
+        .child(ui::text(git.branch.clone()).key("t").tone("success"));
+    if !git.changes.is_empty() {
+        chip = chip.child(
+            ui::text(format!("●{}", git.changes.len())).key("n").role("sand.composer.branch.count").tone("warning"),
+        );
+    }
+    let Some(link) = tern_review else {
+        return chip.on_click(Msg::ShowChanges).into();
+    };
+    let here = ui::MenuItem::new("diff-here", "Show the diff in sand").icon("files");
+    chip.prop("href", link)
+        .actions(ui::Actions::new().click("open").menu(here))
+        .on_menu("diff-here", Msg::ShowChanges)
+        .into()
+}
+
+/// The workspace's changes against `HEAD` in a sheet at the right, a card a
+/// file with its diff in Tern's diff view; `None` while they are read.
+fn changes_sheet(files: Option<&[FileDiff]>, info: &Info) -> Node<Msg> {
+    let (head, meta) = match &info.git {
+        Some(git) => (format!("Changes on {}", git.branch), git.summary()),
+        None => ("Changes".to_string(), String::new()),
+    };
+    let end = ui::row()
+        .key("actions")
+        .align("center")
+        .child(ui::button("Refresh").key("refresh").variant("quiet").size("sm").on_click(Msg::ShowChanges))
+        .child(ui::button("Close").key("close").variant("quiet").size("sm").keys(["esc"]).on_click(Msg::CloseChanges));
+    let mut sheet = ui::overlay()
+        .key("changes")
+        .role("sand.changes")
+        .side(ui::OverlaySide::Right)
+        .size_fraction(0.55)
+        .modal(true)
+        .icon("branch")
+        .head(head)
+        .meta(meta)
+        .end(end);
+    let files = match files {
+        None => return sheet.child(ui::text(spans(&[("Reading the changes…", "muted")])).key("reading")).into(),
+        Some([]) => return sheet.child(ui::text(spans(&[("No changes against HEAD.", "muted")])).key("clean")).into(),
+        Some(files) => files,
+    };
+    // Many files: each folded, to open one by one.
+    let folded = files.len() > 8;
+    for (i, file) in files.iter().enumerate() {
+        let change = &file.change;
+        let title = match &change.from {
+            Some(from) => format!("{} ← {from}", change.path),
+            None => change.path.clone(),
+        };
+        let mut card = ui::card()
+            .key(i)
+            .role("sand.changes.file")
+            .icon("file-code")
+            .head(title)
+            .meta(change.kind.label())
+            .end(ui::text(change.kind.letter()).key("kind").tone(change.kind.tone()))
+            .inset(true)
+            .collapsible(true)
+            .collapsed(folded);
+        card = match &file.body {
+            DiffBody::Text { text, cut } => {
+                let card = card.child(ui::diff().key("diff").path(change.path.clone()).text(text.clone()));
+                if *cut {
+                    card.child(ui::text(spans(&[("The rest of this diff is too long to show.", "muted")])).key("cut"))
+                } else {
+                    card
+                }
+            }
+            DiffBody::Binary => card.child(ui::text(spans(&[("Binary file", "muted")])).key("note")),
+            DiffBody::Empty => card.child(ui::text(spans(&[("No lines to show", "muted")])).key("note")),
+        };
+        sheet = sheet.child(card);
+    }
+    sheet.into()
 }
 
 /// The status line under the bar, on two lines that wrap rather than give
@@ -2443,21 +2535,21 @@ fn facts(t: &Transcript, info: &Info) -> Node<Msg> {
     if let Some((text, tone, icon)) = state {
         facts.push(fact("state", icon, text.to_string(), tone, "Session".to_string()));
     }
-    // Where it runs: the sandbox and its branch, kept together.
-    let mut place = ui::row().key("place").gap("sm").align("center").child(fact(
+    // Where it runs: the sandbox, the directory in full, then its branch, kept together.
+    let mut place = ui::row().key("place").role("sand.composer.place").align("center").child(fact(
         "sandbox",
         "box",
         info.sandbox.clone(),
         "accent",
         "Sandbox".to_string(),
     ));
-    if let Some(branch) = &info.branch {
-        place = place.child(fact("branch", "branch", branch.clone(), "success", "Git branch".to_string()));
+    if let Some(workspace) = &info.workspace {
+        place = place.child(fact("workspace", "folder", workspace.clone(), "", workspace.clone()));
+    }
+    if let Some(git) = &info.git {
+        place = place.child(branch_chip(git, info.tern_review.as_deref()));
     }
     facts.push(place.into());
-    if let Some(workspace) = &info.workspace {
-        facts.push(fact("workspace", "folder", short_path(workspace), "", workspace.clone()));
-    }
     // Subscription limits are reported only to Pro and Max plans, which names the sign-in.
     let kind = if info.vertex {
         "API (Vertex)"
@@ -2739,10 +2831,11 @@ mod tests {
             api: Some(ApiState::Ok),
             api_host: Some("api.anthropic.com".into()),
             vertex: false,
-            branch: Some("main".into()),
+            git: Some(Git { branch: "main".into(), ..Git::default() }),
             model: Some("opus".into()),
             effort: Some("high".into()),
             image: None,
+            tern_review: None,
             agent: Some(("Claude Agent".into(), "0.116.0".into())),
             verbose: true,
             prompts: None,
@@ -2766,6 +2859,75 @@ mod tests {
                 find(n.child_nodes(), role)
             }
         })
+    }
+
+    #[test]
+    fn the_branch_counts_its_changes_and_opens_them_in_a_sheet() {
+        use super::super::git::{Change, ChangeKind};
+        let change = |path: &str, kind| Change { path: path.into(), from: None, kind };
+        let mut info = info();
+        info.git = Some(Git {
+            branch: "main".into(),
+            upstream: Some("origin/main".into()),
+            changes: vec![change("src/a.rs", ChangeKind::Modified), change("b.bin", ChangeKind::Untracked)],
+            ..Git::default()
+        });
+        let mut t = Transcript::default();
+        let v = view(&t, &Composer::default(), &info);
+        let chip = find(region(&v, 1), "sand.composer.branch").expect("the branch chip");
+        let texts: Vec<&str> = chip.child_nodes()[1..].iter().map(|n| n.props()["text"].as_str().unwrap()).collect();
+        assert_eq!(texts, ["main", "●2"]);
+        assert_eq!(
+            chip.props()["title"],
+            "main · 1 modified · 1 untracked · up to date with origin/main (click for the changes)"
+        );
+
+        assert!(chip.props().get("href").is_none(), "without sand's plugin, sand's own sheet");
+
+        // With it, a click opens Tern's git block beside; the menu keeps sand's sheet.
+        let reviewing = Info { tern_review: Some("sand-review://beside/2f77".into()), ..info.clone() };
+        let v = view(&t, &Composer::default(), &reviewing);
+        let chip = find(region(&v, 1), "sand.composer.branch").unwrap();
+        assert_eq!(chip.props()["href"], "sand-review://beside/2f77");
+        assert_eq!(chip.props()["actions"]["click"], "open");
+        assert_eq!(chip.props()["actions"]["menu"][0]["id"], "diff-here");
+        assert!(chip.props()["title"].as_str().unwrap().ends_with("(click to review the changes)"));
+
+        // The body, without the slots (`head`, `end`) sent as children.
+        let body = |n: &Node<Msg>| -> Vec<Node<Msg>> {
+            n.child_nodes()
+                .iter()
+                .filter(|c| !matches!(c.props()["key"].as_str(), Some("head" | "end")))
+                .cloned()
+                .collect()
+        };
+        // While read, the sheet says so; then a card a file, with Tern's diff.
+        t.changes = Some(None);
+        let v = view(&t, &Composer::default(), &info);
+        let sheet = &region(&v, 2)[0];
+        assert_eq!(
+            (sheet.props()["role"].as_str(), sheet.props()["side"].as_str()),
+            (Some("sand.changes"), Some("right"))
+        );
+        assert_eq!(body(sheet)[0].props()["spans"][0]["t"], "Reading the changes…");
+        t.changes = Some(Some(vec![
+            FileDiff {
+                change: change("src/a.rs", ChangeKind::Modified),
+                body: DiffBody::Text { text: "@@ -1 +1 @@\n-a\n+b\n".into(), cut: false },
+            },
+            FileDiff { change: change("b.bin", ChangeKind::Untracked), body: DiffBody::Binary },
+        ]));
+        let v = view(&t, &Composer::default(), &info);
+        let cards = body(&region(&v, 2)[0]);
+        assert_eq!(cards.len(), 2);
+        assert_eq!(
+            (cards[0].props()["head"].as_str(), cards[0].props()["meta"].as_str()),
+            (Some("src/a.rs"), Some("modified"))
+        );
+        let diff = &body(&cards[0])[0];
+        assert_eq!((diff.kind(), diff.props()["path"].as_str()), ("diff", Some("src/a.rs")));
+        assert_eq!(diff.props()["text"], "@@ -1 +1 @@\n-a\n+b\n");
+        assert_eq!(body(&cards[1])[0].props()["spans"][0]["t"], "Binary file");
     }
 
     #[test]
@@ -3020,13 +3182,12 @@ mod tests {
         let place = &facts.child_nodes()[0];
         let texts: Vec<&str> =
             place.child_nodes().iter().map(|f| f.child_nodes()[1].props()["text"].as_str().unwrap()).collect();
-        assert_eq!(texts, ["claude-app", "main"], "the sandbox and its branch, on one line");
-        assert_eq!(place.child_nodes()[1].child_nodes()[1].props()["tone"], "success");
-        assert_eq!(facts.child_nodes()[1].child_nodes()[1].props()["text"], "~/src/app");
-        assert_eq!(facts.child_nodes().len(), 4);
-        assert_eq!(facts.child_nodes()[2].child_nodes()[1].props()["tone"], "success");
-        let mcp = facts.child_nodes()[3].props();
-        assert_eq!(facts.child_nodes()[3].kind(), "menu");
+        assert_eq!(texts, ["claude-app", "~/src/app", "main"], "the sandbox, the full directory, then its branch");
+        assert_eq!(place.child_nodes()[2].child_nodes()[1].props()["tone"], "success");
+        assert_eq!(facts.child_nodes().len(), 3);
+        assert_eq!(facts.child_nodes()[1].child_nodes()[1].props()["tone"], "success");
+        let mcp = facts.child_nodes()[2].props();
+        assert_eq!(facts.child_nodes()[2].kind(), "menu");
         assert_eq!(
             (mcp["text"].as_str(), mcp["icon"].as_str(), mcp["tone"].as_str()),
             (Some("MCP 1 ⚠"), Some("plug"), Some("warning"))
@@ -3535,13 +3696,6 @@ mod tests {
         );
         assert_eq!(hunks(None, "x\ny"), json!([{"oldStart": 0, "newStart": 1, "lines": ["+x", "+y"]}]));
         assert_eq!(hunks(Some("same"), "same"), json!([{"oldStart": 1, "newStart": 1, "lines": [" same"]}]));
-    }
-
-    #[test]
-    fn paths_shorten_as_terns_chat_does() {
-        assert_eq!(short_path("~/work/clients/na000009"), "~/w…/na000009");
-        assert_eq!(short_path("~/src/app"), "~/src/app");
-        assert_eq!(short_path("/srv/a/b/c"), "/s…/c");
     }
 
     #[test]

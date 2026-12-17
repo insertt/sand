@@ -21,6 +21,7 @@ use super::client::{self, Call, Client, Incoming};
 use super::commands::{self, Builtin};
 use super::composer::Composer;
 use super::files;
+use super::git;
 use super::model::{
     Approval, Entry, Image, Mode, ModelMenu, Prompt, Question, SessionEntry, SessionPicker, Setting, Transcript, Turn,
 };
@@ -390,9 +391,16 @@ impl Driver {
             // The host's figures are the ones with percentages: they replace the agent's.
             Update::Limits(limits) => self.t.limits = Some(limits),
             Update::Mcp(mcp) => self.info.mcp = mcp,
-            Update::Branch(branch) => self.info.branch = branch,
+            Update::Git(git) => self.info.git = git,
+            // Only while the sheet that asked is open.
+            Update::Diffs(diffs) => {
+                if let Some(changes) = self.t.changes.as_mut() {
+                    *changes = Some(diffs);
+                }
+            }
             Update::Mounts(mounts) => self.info.mounts = mounts,
             Update::Image(image) => self.info.image = image,
+            Update::TernReview(link) => self.info.tern_review = link,
             Update::Pending(pending) => {
                 let new: Vec<String> = pending
                     .iter()
@@ -483,10 +491,17 @@ impl Driver {
                 }
                 sent
             };
+            // Whether a click on the branch opens Tern's git block: asked
+            // once, as it may install sand's plugin.
+            if let Some(dir) = &workspace
+                && !send(Update::TernReview(crate::panes::tern_reviews().then(|| crate::panes::review_link(dir))))
+            {
+                return;
+            }
             let mut probed = Instant::now();
             loop {
                 if let Some(dir) = &workspace
-                    && !send(Update::Branch(branch(dir)))
+                    && !send(Update::Git(git::status(dir)))
                 {
                     return;
                 }
@@ -508,6 +523,22 @@ impl Driver {
                     }
                     thread::sleep(Duration::from_millis(200));
                 }
+            }
+        });
+    }
+
+    /// Opens the changes sheet, or reads them again in it: the diffs are read
+    /// off the surface's thread, the sheet saying so meanwhile.
+    fn show_changes(&mut self) {
+        let Some(dir) = self.workspace.clone() else { return };
+        self.t.changes = Some(None);
+        let (tx, waker) = (self.commands.clone(), self.waker.clone());
+        thread::spawn(move || {
+            let changes = git::status(&dir).map(|g| g.changes).unwrap_or_default();
+            if tx.send(Command::Update(Update::Diffs(git::diffs(&dir, &changes)))).is_ok()
+                && let Some(waker) = &waker
+            {
+                waker.wake();
             }
         });
     }
@@ -1367,6 +1398,8 @@ impl Driver {
             }
             Msg::PreviewImage(image) => self.t.preview = Some(*image),
             Msg::ClosePreview => self.t.preview = None,
+            Msg::ShowChanges => self.show_changes(),
+            Msg::CloseChanges => self.t.changes = None,
             Msg::Suggest(prompt) => {
                 self.composer.set(&prompt);
                 self.submit();
@@ -1384,6 +1417,13 @@ impl Driver {
         if self.t.preview.is_some() && !is_interrupt(key) && !key.is("ctrl+d") {
             if key.is("escape") || key.is("enter") {
                 self.t.preview = None;
+            }
+            return;
+        }
+        // So is the changes sheet.
+        if self.t.changes.is_some() && !is_interrupt(key) && !key.is("ctrl+d") {
+            if key.is("escape") {
+                self.t.changes = None;
             }
             return;
         }
@@ -1530,24 +1570,6 @@ fn log_tail(path: Option<&Path>) -> Option<String> {
     let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
     let tail = lines[lines.len().saturating_sub(LOG_TAIL)..].join("\n");
     (!tail.is_empty()).then_some(tail)
-}
-
-/// The branch checked out in `dir` (or the commit, detached), as the status line shows it.
-fn branch(dir: &Path) -> Option<String> {
-    let git = |args: &[&str]| {
-        let out = std::process::Command::new("git")
-            .arg("--no-optional-locks")
-            .arg("-C")
-            .arg(dir)
-            .args(args)
-            .stdin(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .output()
-            .ok()?;
-        let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        (out.status.success() && !text.is_empty()).then_some(text)
-    };
-    git(&["symbolic-ref", "--quiet", "--short", "HEAD"]).or_else(|| git(&["rev-parse", "--short", "HEAD"]))
 }
 
 #[cfg(test)]
@@ -2007,6 +2029,24 @@ mod tests {
         assert!(d.t.preview.is_none());
     }
 
+    #[test]
+    fn the_changes_sheet_is_read_off_the_thread_and_esc_closes_it() {
+        let mut d = working();
+        // No workspace: nothing to open.
+        d.msg(Msg::ShowChanges);
+        assert!(d.t.changes.is_none());
+        d.workspace = Some(std::env::temp_dir());
+        d.msg(Msg::ShowChanges);
+        assert_eq!(d.t.changes, Some(None), "reading");
+        d.update(Update::Diffs(Vec::new()));
+        assert_eq!(d.t.changes, Some(Some(Vec::new())));
+        d.composer.insert("x");
+        d.key(&Key::named("escape"));
+        assert_eq!((d.t.changes.is_none(), d.composer.draft.as_str()), (true, "x"));
+        // Diffs arriving after it closed open nothing.
+        d.update(Update::Diffs(Vec::new()));
+        assert!(d.t.changes.is_none());
+    }
     #[test]
     fn force_send_stops_the_turn_and_goes_first() {
         let mut d = working();

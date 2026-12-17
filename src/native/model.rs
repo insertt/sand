@@ -607,6 +607,9 @@ pub struct Transcript {
     pub model_menu: Option<ModelMenu>,
     /// A pasted or sent image shown full size over the session.
     pub preview: Option<Image>,
+    /// The workspace's changes, in a sheet the branch chip opens; `None`
+    /// inside while they are read.
+    pub changes: Option<Option<Vec<super::git::FileDiff>>>,
     /// A session being resumed: the working line says so until the agent answers.
     pub resuming: Option<String>,
     /// A first press of an exit key (when, and which), waiting for the second.
@@ -660,6 +663,7 @@ impl Default for Transcript {
             picker: None,
             model_menu: None,
             preview: None,
+            changes: None,
             resuming: None,
             exit_armed: None,
             model: None,
