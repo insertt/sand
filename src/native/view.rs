@@ -28,10 +28,20 @@ use super::model::{
 use crate::mcp::{McpState, McpStatus};
 use crate::runtime::ApiState;
 
-/// The composer's look, after omp's floating composer: a card at the bottom of
-/// the column, the editor over a bar of chips. Tern scopes it to the surface.
+/// sand's own sheet for its surface: the composer after Tern's omp composer,
+/// whose values (sizes, gaps, radii, icon sizes) are copied here from
+/// `omp-composer.css` and the surface sheets of Tern 0.9.59 (MIT, © Stencil
+/// Labs, Inc.), so that a new Tern moves nothing of sand's.
+///
+/// Tern's own rules sit in `@scope (.sf-row, .sf-col, .sf-icon, …)`, which
+/// wins over a program sheet's at equal specificity, and every row or column
+/// without a `gap` prop carries `.gap-none`. So each rule here starts at a
+/// node with its kind's class and its role (`.sf-row[data-role='…']` or
+/// `.sf[data-role='…']`), a class more than Tern's, and sets every property
+/// it relies on rather than inheriting Tern's.
 pub const STYLE: &str = r#"
-[data-role='sand.composer'] {
+/* The floating composer: a card at the bottom of the column, the editor over a bar of chips. */
+.sf-col[data-role='sand.composer'] {
 	width: calc(100% - 24px);
 	max-width: 760px;
 	margin: 0 auto 12px !important;
@@ -47,9 +57,10 @@ pub const STYLE: &str = r#"
 	font-size: var(--sand-fs);
 }
 /* The input: in the pickers' font, on the card itself. */
-[data-role='sand.composer'] > .sf-editor {
+.sf-col[data-role='sand.composer'] > .sf-editor.sf {
 	min-height: calc(2 * 20px);
 	padding: 0 !important;
+	border-radius: 0;
 	font-family: var(--sans) !important;
 	font-size: var(--sand-fs) !important;
 	line-height: 20px !important;
@@ -57,9 +68,11 @@ pub const STYLE: &str = r#"
 	background: transparent !important;
 	box-shadow: none !important;
 }
+.sf-col[data-role='sand.composer'] > .sf-editor.sf .sf-ed-ph { color: var(--t4); }
+
 /* The context bar, as Tern's own chat draws it: over the card, the share
    used at the left and the window at the right, on a hairline that fills. */
-[data-role='sand.context'] {
+.sf-col[data-role='sand.context'] {
 	width: calc(100% - 24px);
 	max-width: 760px;
 	margin: 0 auto -2px !important;
@@ -68,52 +81,92 @@ pub const STYLE: &str = r#"
 	gap: 3px;
 	font: 11.5px/1 var(--sans);
 }
-[data-role='sand.context.head'] { align-items: baseline; }
-[data-role='sand.context.used'] { color: var(--t2); }
-[data-role='sand.context.size'] { color: var(--t3); }
-[data-role='sand.context.track'] { height: 1.5px; border-radius: 1px; overflow: hidden; }
-[data-role='sand.context.fill'] { flex-basis: 0 !important; min-width: 0; height: 100%; border-radius: 1px; background: var(--t2); }
-[data-role='sand.context.fill'][data-tone] { background: var(--tc); }
-[data-role='sand.context.rest'] { flex-basis: 0 !important; min-width: 0; }
-[data-role='sand.composer.bar'] { gap: 10px; min-width: 0; align-items: center !important; font: var(--sand-fs)/1.3 var(--sans); }
+.sf-row[data-role='sand.context.head'] { align-items: baseline; }
+.sf[data-role='sand.context.used'] { color: var(--t2); }
+.sf[data-role='sand.context.size'] { color: var(--t3); }
+.sf-row[data-role='sand.context.track'] { gap: 0; height: 1.5px; border-radius: 1px; overflow: hidden; }
+.sf[data-role='sand.context.fill'] { flex-basis: 0 !important; min-width: 0; height: 100%; border-radius: 1px; background: var(--t2); }
+.sf[data-role='sand.context.fill'][data-tone] { background: var(--tc); }
+.sf[data-role='sand.context.rest'] { flex-basis: 0 !important; min-width: 0; }
+
+/* The bar: the model, effort and mode chips, the auto-approve toggle, the cost and send. */
+.sf-row[data-role='sand.composer.bar'] {
+	gap: 6px;
+	min-width: 0;
+	align-items: center;
+	font: var(--sand-fs)/1.3 var(--sans);
+}
 /* Every chip on one centre line: a select keeps align-self: flex-start of its own. */
-[data-role='sand.composer.bar'] > * { flex: none; align-self: center !important; margin-top: 0 !important; margin-bottom: 0 !important; }
-[data-role='sand.composer.bar'] .sf-select {
-	display: inline-flex !important;
+.sf-row[data-role='sand.composer.bar'] > .sf {
+	flex: none;
+	align-self: center !important;
+	margin-top: 0 !important;
+	margin-bottom: 0 !important;
+}
+.sf-row[data-role='sand.composer.bar'] .sf-select.sf {
+	display: inline-flex;
 	align-items: center;
 	align-self: center !important;
 	height: 28px;
-	margin: 0 !important;
+	margin: 0;
 }
-/* Model, effort and mode: pills with a hairline ring, as Tern's own chat draws them. */
-:is([data-role='sand.composer.model'], [data-role='sand.composer.effort'], [data-role='sand.composer.mode']) :is(.sf-select-btn, .sf-menu-trigger),
-:is([data-role='sand.composer.model'], [data-role='sand.composer.effort'], [data-role='sand.composer.mode']).sf-row {
-	height: 28px !important;
+/* Model, effort and mode: pills with a hairline ring, a picker's button or, with
+   nothing to pick, the row itself. */
+.sf-select.sf:is([data-role='sand.composer.model'], [data-role='sand.composer.effort.pick'], [data-role='sand.composer.mode']) > .sf-select-btn,
+.sf-row.sf:is([data-role='sand.composer.model'], [data-role='sand.composer.effort'], [data-role='sand.composer.mode']) {
+	height: 28px;
 	box-sizing: border-box;
 	display: inline-flex;
 	align-items: center;
-	padding: 0 11px !important;
-	gap: 7px;
-	border-radius: 999px !important;
+	gap: 6px;
+	padding: 0 9px 0 10px;
+	border-radius: 999px;
 	background: transparent;
-	box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--t1) 13%, transparent) !important;
-	font: var(--sand-fs)/1 var(--sans) !important;
+	box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--t1) 13%, transparent);
+	font: 500 var(--sand-fs)/1 var(--sans);
+	letter-spacing: -0.003em;
+	white-space: nowrap;
 	color: var(--t1);
+	transition: background-color 0.15s var(--ease);
 }
-:is([data-role='sand.composer.model'], [data-role='sand.composer.effort'], [data-role='sand.composer.mode']) .sf-select-btn:hover {
-	background: color-mix(in srgb, var(--t1) 6%, transparent);
+.sf-select.sf:is([data-role='sand.composer.model'], [data-role='sand.composer.effort.pick'], [data-role='sand.composer.mode']) > .sf-select-btn:hover,
+.sf-select.sf:is([data-role='sand.composer.model'], [data-role='sand.composer.effort.pick'], [data-role='sand.composer.mode']) > .sf-select-btn[aria-expanded='true'] {
+	background: var(--fill-2);
+	transition-duration: 0s;
 }
-[data-role='sand.composer.bar'] .sf-select-label { display: none; }
+.sf-select.sf:is([data-role='sand.composer.model'], [data-role='sand.composer.effort.pick'], [data-role='sand.composer.mode']) > .sf-select-btn:active {
+	background: var(--fill-3);
+}
+.sf-row[data-role='sand.composer.bar'] .sf-select.sf .sf-select-label { display: none; }
+.sf-row[data-role='sand.composer.bar'] .sf-select.sf .sf-select-v { font-weight: 500; color: inherit; }
+/* The chips' icons: the lead 14px in --t2, the chevron 12px in --t3. */
+.sf-row[data-role='sand.composer.bar'] .sf-select.sf .sf-select-ic,
+.sf-row[data-role='sand.composer.bar'] .sf-select.sf .sf-select-ic > .ico,
+.sf-row.sf[data-role='sand.composer.model'] > .sf-icon,
+.sf-row.sf[data-role='sand.composer.model'] > .sf-icon .ico {
+	flex: none;
+	width: 14px;
+	height: 14px;
+}
+.sf-row[data-role='sand.composer.bar'] .sf-select.sf .sf-select-ic { color: var(--t2); }
+.sf-row[data-role='sand.composer.bar'] .sf-select.sf .sf-select-btn > .sf-select-chev {
+	flex: none;
+	width: 12px;
+	height: 12px;
+	margin-left: -1px;
+	color: var(--t3);
+}
 /* The effort: Tern's ring over the start of its picker's pill, which stays
    one button; with nothing to pick, the row itself is the pill. */
-.sf-row[data-role='sand.composer.effort'] { position: relative; }
-[data-role='sand.composer.effort'] .sf-effort { width: 16px; height: 16px; flex: none; }
-.sf-row[data-role='sand.composer.effort']:has(.sf-select) {
-	padding: 0 !important;
-	box-shadow: none !important;
-	background: transparent !important;
+.sf-row.sf[data-role='sand.composer.effort'] { position: relative; }
+.sf-row.sf[data-role='sand.composer.effort'] > .sf-effort.sf { flex: none; width: 14px; height: 14px; }
+.sf-row.sf[data-role='sand.composer.effort']:has(.sf-select) {
+	gap: 0;
+	padding: 0;
+	box-shadow: none;
+	background: transparent;
 }
-.sf-row[data-role='sand.composer.effort']:has(.sf-select) .sf-effort {
+.sf-row.sf[data-role='sand.composer.effort']:has(.sf-select) > .sf-effort.sf {
 	position: absolute;
 	left: 10px;
 	top: 50%;
@@ -121,63 +174,160 @@ pub const STYLE: &str = r#"
 	pointer-events: none;
 	z-index: 1;
 }
-.sf-row[data-role='sand.composer.effort']:has(.sf-select) .sf-select-btn { padding-left: 33px !important; }
+.sf-select.sf[data-role='sand.composer.effort.pick'] > .sf-select-btn { padding-left: 30px; }
 /* A mode other than the default: a pill tinted in its tone. */
-[data-role='sand.composer.mode'][data-tone] .sf-select-btn,
-[data-role='sand.composer.mode'][data-tone].sf-row {
-	background: color-mix(in srgb, var(--tc) 14%, transparent) !important;
-	box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--tc) 35%, transparent) !important;
+.sf-select.sf[data-role='sand.composer.mode'][data-tone] > .sf-select-btn,
+.sf-row.sf[data-role='sand.composer.mode'][data-tone] {
+	background: color-mix(in srgb, var(--tc) 14%, transparent);
+	box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--tc) 35%, transparent);
 	color: var(--tc);
 }
-[data-role='sand.composer.mcp'] .sf-btn-label, [data-role='sand.composer.mcp'] .ico { color: var(--tc); }
-/* sand's notifications: a bell at the status line's right end, in the tone of
-   the most pressing one; one waiting on you pulses until it is seen to. */
-[data-role='sand.notices'] .sf-btn-label, [data-role='sand.notices'] .ico { color: var(--tc, var(--t3)); }
-[data-role='sand.notices'][data-tone='warning'] :is(.sf-menu-trigger, .sf-btn) {
+.sf-select.sf[data-role='sand.composer.mode'][data-tone] > .sf-select-btn:hover {
+	background: color-mix(in srgb, var(--tc) 22%, transparent);
+}
+.sf-select.sf[data-role='sand.composer.mode'][data-tone] .sf-select-chev { color: inherit; }
+/* The auto-approve toggle: beside the mode, a round pill ringed as the chips
+   are; amber while it is on. */
+.sf-button.sf[data-role='sand.auto'] {
+	width: 28px !important;
+	height: 28px !important;
+	padding: 0 !important;
+	justify-content: center;
 	border-radius: 999px !important;
-	animation: sand-pulse 1.6s ease-in-out infinite;
+	color: var(--t2);
+	background: transparent;
+	box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--t1) 13%, transparent) !important;
 }
-@keyframes sand-pulse {
-	0%, 100% { box-shadow: 0 0 0 1px color-mix(in srgb, var(--tc) 55%, transparent); }
-	50% { box-shadow: 0 0 0 4px color-mix(in srgb, var(--tc) 25%, transparent); }
+.sf-button.sf[data-role='sand.auto'] .ico { width: 14px !important; height: 14px !important; margin: 0 !important; }
+.sf-button.sf[data-role='sand.auto']:hover { color: var(--t1); background: var(--fill-2); }
+.sf-button.sf[data-role='sand.auto']:is([aria-pressed='true'], .on) {
+	color: var(--warn) !important;
+	background: color-mix(in srgb, var(--warn) 14%, transparent) !important;
+	box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--warn) 35%, transparent) !important;
 }
-/* The status line: where the session runs, then the API, its limits and the MCP servers. */
-[data-role='sand.composer.facts'] {
-	gap: 4px;
-	padding: 6px 4px 0;
-	border-top: 1px solid color-mix(in srgb, var(--t1) 8%, transparent);
-	font: var(--sand-fs)/1.3 var(--sans);
-	color: var(--t3);
-}
-[data-role='sand.composer.facts.line'] { gap: 4px 16px; }
-/* The notifications at the line's right end, however the rest wraps. */
-[data-role='sand.notices'] { margin-left: auto !important; }
-[data-role='sand.composer.facts'] :is(.sf-btn, .sf-btn-label, .sf-menu-trigger, .sf-text) { font: inherit !important; }
-[data-role='sand.composer.usage'] { font: var(--sand-fs)/1 var(--sans); color: var(--t3); }
+.sf[data-role='sand.composer.usage'] { font: var(--sand-fs)/1 var(--sans); font-variant-numeric: tabular-nums; color: var(--t3); }
 /* Send and stop: a round button at the bar's end. */
-:is([data-role='sand.composer.send'], [data-role='sand.composer.stop']) {
+.sf-row.sf:is([data-role='sand.composer.send'], [data-role='sand.composer.stop']) {
 	width: 34px;
 	height: 34px;
 	flex: none !important;
+	gap: 0;
 	justify-content: center !important;
 	align-items: center !important;
 	padding: 0 !important;
 	border-radius: 50% !important;
-	background: color-mix(in srgb, var(--t1) 10%, transparent);
+	background: var(--fill-2);
 	font: 600 13px/1 var(--sans);
+	color: var(--t1);
 }
-:is([data-role='sand.composer.send'], [data-role='sand.composer.stop']):hover {
-	background: color-mix(in srgb, var(--t1) 16%, transparent);
+.sf-row.sf:is([data-role='sand.composer.send'], [data-role='sand.composer.stop']):hover { background: var(--fill-3); }
+.sf-row.sf[data-role='sand.composer.send'] .sf-kbd.sf,
+.sf-row.sf[data-role='sand.composer.send'] .sf-kbd.sf .kbd {
+	min-width: 0;
+	height: auto;
+	padding: 0;
+	border: 0;
+	background: transparent;
+	box-shadow: none;
+	font: 500 15px/1 var(--sans);
+	color: inherit;
 }
-[data-role='sand.composer.send'] .sf-kbd, [data-role='sand.composer.send'] .kbd {
-	background: transparent !important;
-	box-shadow: none !important;
-	border: 0 !important;
-	padding: 0 !important;
-	font-size: 15px;
+.sf-row.sf[data-role='sand.composer.stop'] { color: var(--bad); }
+.sf-row.sf[data-role='sand.composer.loading'] { height: 28px; padding: 0 6px; }
+
+/* The status line under the bar: where the session runs, then the API, its
+   limits and the MCP servers, each fact a 22px segment as Tern's status
+   segments are, with its icon at 12px. */
+.sf-col.sf[data-role='sand.composer.facts'] {
+	gap: 0;
+	margin: 0 -5px;
+	padding: 6px 0 0;
+	border-top: 1px solid color-mix(in srgb, var(--t1) 8%, transparent);
+	font: var(--sand-fs)/1 var(--sans);
+	color: var(--t3);
 }
-[data-role='sand.composer.stop'] { color: var(--sf-bad, var(--tc)); }
-[data-role='sand.notes'], [data-role='sand.queue'] {
+.sf-row.sf[data-role='sand.composer.facts.line'] { gap: 0 2px; }
+.sf-row.sf[data-role='sand.composer.place'] { gap: 2px; }
+.sf-row.sf:is([data-role='sand.composer.fact'], [data-role='sand.composer.branch']) {
+	flex: none;
+	gap: 4px;
+	height: 22px;
+	padding: 0 5px;
+	white-space: pre;
+}
+.sf-row.sf:is([data-role='sand.composer.fact'], [data-role='sand.composer.branch']) > .sf-icon.sf,
+.sf-row.sf:is([data-role='sand.composer.fact'], [data-role='sand.composer.branch']) > .sf-icon.sf .ico {
+	flex: none;
+	width: 12px;
+	height: 12px;
+}
+.sf-row.sf[data-role='sand.composer.fact'] > .sf-icon.sf:not([data-tone]) { color: var(--t4); }
+.sf-row.sf:is([data-role='sand.composer.fact'], [data-role='sand.composer.branch']) > .sf-text.sf { font: inherit; }
+/* The branch: a button, as Tern's own branch chip, that opens the changes. */
+.sf-row.sf[data-role='sand.composer.branch'] {
+	border-radius: 6px;
+	cursor: pointer;
+	transition: background-color 0.15s var(--ease);
+}
+.sf-row.sf[data-role='sand.composer.branch']:hover { background: var(--fill-2); transition-duration: 0s; }
+.sf-row.sf[data-role='sand.composer.branch'] > .sf-text.sf[data-role='sand.composer.branch.count'] {
+	font-variant-numeric: tabular-nums;
+}
+/* The MCP servers and the notifications: menus whose triggers sit in the line as its facts do. */
+.sf-menu.sf:is([data-role='sand.composer.mcp'], [data-role='sand.notices']) > .sf-menu-trigger {
+	display: inline-flex;
+	align-items: center;
+	gap: 4px;
+	width: auto;
+	min-width: 0;
+	height: 22px;
+	padding: 0 5px;
+	border-radius: 6px;
+	background: transparent;
+	box-shadow: none;
+	font: var(--sand-fs)/1 var(--sans);
+	color: var(--tc, var(--t3));
+	transition: background-color 0.15s var(--ease);
+}
+.sf-menu.sf:is([data-role='sand.composer.mcp'], [data-role='sand.notices']) > .sf-menu-trigger:hover,
+.sf-menu.sf:is([data-role='sand.composer.mcp'], [data-role='sand.notices']).open > .sf-menu-trigger {
+	background: var(--fill-2);
+	transition-duration: 0s;
+}
+.sf-menu.sf[data-role='sand.composer.mcp'] > .sf-menu-trigger :is(.ico, .sf-btn-ic) { flex: none; width: 12px; height: 12px; margin: 0; }
+.sf-menu.sf[data-role='sand.composer.mcp'] > .sf-menu-trigger .sf-btn-label { font: inherit; color: inherit; }
+.sf-menu.sf[data-role='sand.composer.mcp'] > .sf-menu-trigger .sf-menu-caret { width: 10px; height: 10px; color: var(--t4); }
+/* sand's notifications: a bell at the status line's right end, in the tone of
+   the most pressing one; one waiting on you pulses until it is seen to. */
+.sf-menu.sf[data-role='sand.notices'] { margin-left: auto !important; }
+.sf-menu.sf[data-role='sand.notices'] > .sf-menu-trigger {
+	padding: 0 6px;
+	border-radius: 11px;
+	font: 500 11px/1 var(--sans);
+	font-variant-numeric: tabular-nums;
+}
+.sf-menu.sf[data-role='sand.notices'] > .sf-menu-trigger.only-ic { justify-content: center; gap: 0; width: 25px; padding: 0; }
+.sf-menu.sf[data-role='sand.notices'] > .sf-menu-trigger :is(.ico, .sf-btn-ic) { flex: none; width: 13px; height: 13px; margin: 0; }
+.sf-menu.sf[data-role='sand.notices'] > .sf-menu-trigger .sf-btn-label { font: inherit; color: inherit; }
+.sf-menu.sf[data-role='sand.notices'][data-tone='warning'] > .sf-menu-trigger {
+	animation: sand-pulse 1.6s ease-in-out infinite;
+}
+.sf-still .sf-menu.sf[data-role='sand.notices'] > .sf-menu-trigger,
+.sf-paused .sf-menu.sf[data-role='sand.notices'] > .sf-menu-trigger { animation: none; }
+@keyframes sand-pulse {
+	0%, 100% { box-shadow: 0 0 0 1px color-mix(in srgb, var(--tc) 55%, transparent); }
+	50% { box-shadow: 0 0 0 4px color-mix(in srgb, var(--tc) 25%, transparent); }
+}
+/* The composer sits at the pane's bottom: its menus open upward, over the chip. */
+.sf-col[data-role='sand.composer'] .sf-menu > .sf-menu-pop {
+	top: auto !important;
+	bottom: calc(100% + 4px) !important;
+	max-height: 60vh;
+	overflow-y: auto;
+}
+
+/* Over the composer: sand's notes, what waits its turn and the working line. */
+.sf:is([data-role='sand.notes'], [data-role='sand.queue']) {
 	width: calc(100% - 24px);
 	max-width: 736px;
 	margin: 0 auto 6px !important;
@@ -187,68 +337,7 @@ pub const STYLE: &str = r#"
 	background: var(--l2);
 	font: 12.5px/1.4 var(--sans);
 }
-/* A tool waiting for permission, over the editor as omp asks: set apart from it by a hairline. */
-[data-role='sand.approval'] {
-	padding: 2px 0 10px;
-	gap: 8px !important;
-	border-bottom: 1px solid color-mix(in srgb, var(--t1) 10%, transparent);
-	font: 13px/1.4 var(--sans);
-}
-[data-role='omp.approval.details'] { font: 12px/1.3 var(--mono); }
-[data-role='sand.approval'] [data-role='omp.actions'] { gap: 8px; }
-[data-role='omp.queue.item'] { min-width: 0; }
-/* Room under the last turn, so that its footer clears the floating composer. */
-.sf-spacer[data-role='sand.tail'] { height: calc(2 * var(--sf-lh, 18px)) !important; }
-/* The composer sits at the pane's bottom: its menus open upward, over the chip. */
-[data-role='sand.composer'] .sf-menu > .sf-menu-pop {
-	top: auto !important;
-	bottom: calc(100% + 4px) !important;
-	max-height: 60vh;
-	overflow-y: auto;
-}
-/* The header, as omp's: the logo beside the name in large type, the versions under it. */
-[data-role='sand.header'] { padding: 28px 0 20px; text-align: center; }
-[data-role='sand.header.lockup'] { gap: 14px !important; }
-[data-role='sand.header.logo'], [data-role='sand.header.logo'] svg {
-	width: 48px !important;
-	height: 48px !important;
-	font-size: 48px !important;
-	color: var(--t1);
-}
-[data-role='sand.header.lockup'] > .sf-col { align-items: flex-start; gap: 0 !important; }
-[data-role='sand.header.wordmark'] { font: 700 36px/1.05 var(--sans); color: var(--t1); letter-spacing: -0.02em; }
-[data-role='sand.header.version'] { font: 12px/1.4 var(--sans); color: var(--t3); }
-[data-role='sand.header'] [data-role='agent.where'] { font: 12.5px/1.4 var(--sans); }
-/* The welcome card in the header (no setup log above it): just under the line of where it runs. */
-[data-role='sand.header'] > [data-role='omp.welcome'] { margin: 14px 0 0 !important; text-align: left; }
-/* The welcome card's Continue and suggested prompts: roomier than a small button. */
-[data-role='agent.starters'] { gap: 10px !important; }
-[data-role='agent.starters'] > * {
-	padding: 7px 14px !important;
-	gap: 8px;
-	border-radius: 10px !important;
-}
-/* A tool's head: its label centered on its icon, however many lines it takes. */
-.sf-tool > .sf-tool-head { align-items: center; }
-.sf-tool > .sf-tool-head > :is(.sf-tool-ic, .sf-tool-line, .sf-tool-time, .sf-tool-st, .sf-chev) { align-self: center; }
-.sf-tool > .sf-tool-head > .sf-tool-ic { display: inline-flex; align-items: center; }
-[data-role='omp.run.status'] { align-items: center; }
-/* The auto-approve toggle: in the composer's bar beside the mode, a round pill
-   ringed as the chips are; amber while it is on. */
-[data-role='sand.auto'] {
-	width: 28px; height: 28px;
-	padding: 0 !important;
-	justify-content: center;
-	border-radius: 999px !important;
-	background: transparent;
-	box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--t1) 13%, transparent) !important;
-}
-[data-role='sand.auto']:hover { background: color-mix(in srgb, var(--t1) 6%, transparent); }
-[data-role='sand.auto'][aria-pressed='true'], [data-role='sand.auto'].on {
-	color: var(--sf-warn, var(--warn, #d97706)) !important;
-	background: color-mix(in srgb, var(--sf-warn, var(--warn, #d97706)) 14%, transparent) !important;
-	box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--sf-warn, var(--warn, #d97706)) 35%, transparent) !important;
-}
+.sf-row[data-role='omp.queue.item'] { min-width: 0; }
 .sf-row[data-role='omp.working'] {
 	width: calc(100% - 24px);
 	max-width: 736px;
@@ -256,6 +345,45 @@ pub const STYLE: &str = r#"
 	padding: 0 4px !important;
 	box-sizing: border-box;
 }
+/* A tool waiting for permission, over the editor as omp asks: set apart from it by a hairline. */
+.sf-col[data-role='sand.approval'] {
+	padding: 2px 0 10px;
+	gap: 8px !important;
+	border-bottom: 1px solid color-mix(in srgb, var(--t1) 10%, transparent);
+	font: 13px/1.4 var(--sans);
+}
+.sf[data-role='omp.approval.details'] { font: 12px/1.3 var(--mono); }
+.sf-col[data-role='sand.approval'] .sf-row[data-role='omp.actions'] { gap: 8px; }
+/* Room under the last turn, so that its footer clears the floating composer. */
+.sf-spacer[data-role='sand.tail'] { height: calc(2 * var(--sf-lh, 18px)) !important; }
+
+/* The header, as omp's: the logo beside the name in large type, the versions under it. */
+.sf-col[data-role='sand.header'] { padding: 28px 0 20px; text-align: center; }
+.sf-row[data-role='sand.header.lockup'] { gap: 14px !important; }
+.sf[data-role='sand.header.logo'], .sf[data-role='sand.header.logo'] :is(svg, .ico) {
+	width: 48px !important;
+	height: 48px !important;
+	font-size: 48px !important;
+	color: var(--t1);
+}
+.sf-row[data-role='sand.header.lockup'] > .sf-col { align-items: flex-start; gap: 0 !important; }
+.sf[data-role='sand.header.wordmark'] { font: 700 36px/1.05 var(--sans); color: var(--t1); letter-spacing: -0.02em; }
+.sf[data-role='sand.header.version'] { font: 12px/1.4 var(--sans); color: var(--t3); }
+.sf-col[data-role='sand.header'] .sf[data-role='agent.where'] { font: 12.5px/1.4 var(--sans); }
+/* The welcome card in the header (no setup log above it): just under the line of where it runs. */
+.sf-col[data-role='sand.header'] > .sf[data-role='omp.welcome'] { margin: 14px 0 0 !important; text-align: left; }
+/* The welcome card's Continue and suggested prompts: roomier than a small button. */
+.sf[data-role='agent.starters'] { gap: 10px !important; }
+.sf[data-role='agent.starters'] > .sf-button {
+	padding: 7px 14px !important;
+	gap: 8px;
+	border-radius: 10px !important;
+}
+
+/* A tool's head: its label centered on its icon, however many lines it takes. */
+.sf-tool > .sf-tool-head { align-items: center; }
+.sf-tool > .sf-tool-head > :is(.sf-tool-ic, .sf-tool-line, .sf-tool-time, .sf-tool-st, .sf-chev) { align-self: center; }
+.sf-tool > .sf-tool-head > .sf-tool-ic { display: inline-flex; align-items: center; }
 "#;
 
 /// The composer's id: region `dock`, then `composer`, then `input`.
