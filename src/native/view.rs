@@ -2199,14 +2199,26 @@ fn facts(t: &Transcript, info: &Info) -> Node<Msg> {
             ("limit7d", "7d", limits.seven_day, "Share of the weekly subscription limit used"),
         ] {
             let Some(used) = used else { continue };
-            let tone = if used >= 90.0 {
+            let title = if limits.stale {
+                format!(
+                    "{title}. May be out of date: sand could not read the limits lately \
+                     (running `claude` on this computer renews an expired login)"
+                )
+            } else {
+                title.to_string()
+            };
+            let tone = if limits.stale {
+                ""
+            } else if used >= 90.0 {
                 "error"
             } else if used >= 70.0 {
                 "warning"
             } else {
                 "success"
             };
-            limits_line.push(fact(key, "history", format!("{label} {}%", used.round()), tone, title.to_string()));
+            let text =
+                if limits.stale { format!("{label} ~{}%", used.round()) } else { format!("{label} {}%", used.round()) };
+            limits_line.push(fact(key, "history", text, tone, title));
         }
     }
     limits_line.push(notices_menu(&notices(t, info)));

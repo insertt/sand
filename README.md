@@ -121,6 +121,7 @@ Other commands:
 | `sand worktree ls [HARNESS] [DIR]` | List the sandbox's worktrees: branch, what each holds, whether a session uses it. |
 | `sand worktree rm NAME [HARNESS] [DIR]` | Remove a worktree, with the branch made for it. One holding changes or commits no other branch has needs `--force`. |
 | `sand template build\|save\|ls\|rm` | Manage [templates](#templates). |
+| `sand daemon status\|start\|stop\|restart` | Look at or control [sandd](#host-daemon), the host daemon sessions share. |
 
 `sand status` prints the harness, kind, creation time, template, nightly image,
 mounts (sand's own included), MCP servers and data directory, whether `sbx`
@@ -214,22 +215,25 @@ directory is never mounted this way.
 
 Several `sand` sessions can run in one sandbox at once, in terminals or from
 editors. A session joining a running sandbox waits while another one is setting
-it up, then starts its agent beside the others. One of the sessions answers the
-sandbox's network prompts and looks for newer nightly images for all of them;
-when it ends, another takes over. Each question is still asked in the pane of
-the session whose agent asked (a mount, a host, a command to run, a pane to
-read): its requests name the session, and the answering session hands the
-question to it, falling back to its own pane when that session does not answer.
-A request names its session, but agents sharing a sandbox can see each other,
-so this only routes questions: it is not a boundary between them. **Allow all**
-chosen in one session applies to requests that name that session, and any agent
-in the sandbox can name it.
-sbx's own network approvals are not tied to a session and are asked in the
-answering one. What would remove the sandbox from under the
+it up, then starts its agent beside the others. They coordinate through
+[sandd](#host-daemon), sand's host daemon: each request an agent files (a
+mount, a host, a command to run, a pane to read) goes to the session whose
+agent filed it, which asks in its own pane and is told how it went; a request
+naming no session, or one that has ended, goes to the sandbox's oldest
+session, its primary, which also looks for newer nightly images. When the
+primary ends, the next oldest takes over. A request names its session, but
+agents sharing a sandbox can see each other, so this only routes questions: it
+is not a boundary between them. **Allow all** chosen in one session applies to
+requests that name that session, and any agent in the sandbox can name it.
+sbx's own network approvals are not tied to a session: every session of the
+sandbox lists them and can answer them, and only one whose agent is at work
+raises a notification for them. The subscription limits are read once for all
+sessions. What would remove the sandbox from under the
 others waits: `--recreate` and `--force-recreate` fail while another session is
 attached, a switch to a newer nightly image happens once the session is alone,
-and a `--dedicated-scratch` sandbox still in use is left in place. All of this
-uses OS file locks in sand's data directory, released if `sand` crashes.
+and a `--dedicated-scratch` sandbox still in use is left in place. Those use
+OS file locks in sand's data directory, released if `sand` crashes, so they
+hold even while the daemon restarts.
 Sessions started with plain `sbx run` are not detected. `sand mount`,
 `sand umount`, `sand status` and `sand allow` work while sessions run.
 
@@ -726,12 +730,15 @@ every kind of sandbox, but not with agent arguments, which open the terminal
 UI. The subscription limits (5h, 7d) appear under the composer for Claude Code
 Pro and Max plans, and the API mark reads `Subscription` instead of `API`.
 ACP reports a limit's state but not how much of it is spent, so sand asks
-Anthropic for the figures itself, every few minutes and soon after each turn,
-with the Claude login on the host (`~/.claude/.credentials.json`, or the
-Keychain on macOS). The request goes from the host, not through the sandbox,
-and the token is never logged, stored or passed to the sandbox, which only
-gets the percentages. An expired login is not refreshed (Claude Code on the
-host does that); the limits then stay as they were. Set
+Anthropic for the figures itself, every few minutes and soon after a turn, with
+the Claude login on the host (`~/.claude/.credentials.json`, or the Keychain on
+macOS). [sandd](#host-daemon) asks once for every session, so a second session
+shows them at once, and waits longer each time Anthropic says sand asks too
+often. The request goes from the host, not through the sandbox, and the token
+is never logged, stored or passed to the sandbox, which only gets the
+percentages. An expired login is not refreshed (Claude Code on the host does
+that, so running `claude` on the host renews it); the last figures then stay,
+greyed out with a `~`, and their tooltip says why. Set
 `usage_limits = false` in the config to turn this off. If setup fails or is
 aborted, its log is printed in the terminal as usual. The agent's stderr goes
 to `acp-agent.log` in the sandbox's runtime directory. To keep the terminal
@@ -880,6 +887,46 @@ The agent is told (in Claude Code's or OpenCode's system prompt from the mod, or
 server's instructions over ACP) to use `host_run` and `host_capture` when
 something it needs is not in the sandbox, and in Tern also about `tern_ls` and
 Tern panes.
+## Host daemon
+
+`sandd` is a small process on the host that sand's sessions share, one per
+data directory. It is the only thing on the host that reads what the agents
+file in their sandboxes' request directories and writes the answers back. It
+hands each request to the session it belongs to, tells each session what its
+agent is doing and which session is its sandbox's primary, lists sbx's pending
+network approvals once per sandbox, asks for the subscription limits once for
+everyone, and keeps the status line's MCP servers fresh.
+
+Nobody installs or starts it: the first session that needs it starts it from
+the same executable, detached from the terminal, and it ends on its own five
+minutes after its last session. It keeps nothing that matters only in memory:
+sessions say who they are again when they reconnect and send their answers
+until they are written, and requests wait in their files. So it can end at any
+moment without losing anything, and the next session to need it starts it again.
+
+```console
+$ sand daemon status       # version, pid, socket, log, and the sessions attached
+$ sand daemon restart      # switch to this sand's daemon; sessions carry on
+$ sand daemon stop         # end it; sessions start it again when they need it
+$ sand daemon start
+```
+
+Upgrades need nothing: a daemon whose executable is replaced hands over to the
+new one, a daemon a newer sand connects to steps aside for it, and the newest
+sand that has connected is the one the next daemon runs. Sessions reconnect
+within a moment and carry on, even across a protocol change in the old
+direction; a daemon that no longer speaks an old session's protocol says so in
+that session, which keeps running without it.
+
+On Linux and macOS it listens on a Unix socket in a directory only you can
+enter (`run/` in the data directory, 0700, the socket 0600), and each side
+checks with the kernel that the other runs as you, so another user can neither
+connect nor stand in for it. A socket file cannot be reached over the network,
+so not from a sandbox, whose only way out is sbx's proxy. On Windows it listens
+on the loopback interface and admits only a client that shows the random secret
+it keeps in your data directory. Everything a session says is checked before it
+names a file, and its log is `run/sandd.log`.
+
 ## Configuration
 
 `sand` reads `config.toml` from the platform config directory
@@ -932,7 +979,8 @@ All harness keys: `agent`, `host_config_dir`, `sandbox_config_dir`, `copy`,
 State lives in the platform data directory (`~/.local/share/sand`,
 `~/Library/Application Support/sand`, `%LOCALAPPDATA%\sand`), or
 `$SAND_DATA_DIR`: per-sandbox state, history and session worktrees, the shared
-scratch directory, and session locks.
+scratch directory, session locks, and the host daemon's socket and log
+(`run/`).
 
 Environment variables:
 
@@ -948,6 +996,7 @@ Environment variables:
 | `SAND_TERN_DIALOG` | `0`: in a Tern pane, ask in the system dialog rather than in sand's card (and leave Tern's plugins alone). |
 | `SAND_PROGRAM_STATUS` | `0`: in a Tern pane, do not report the session's status (working, waiting for you, done) to Tern, which raises its notifications by it. |
 | `SAND_TERN` | The `tern` command sand runs on the host for the agent's pane requests and its dialogs (default `tern`). |
+| `SAND_DAEMON_IDLE_SECS` | How long sandd stays without sessions before it ends (default 300). |
 | `SAND_VERSION`, `SAND_INSTALL_DIR` | Read by the install scripts only. |
 
 ## Development

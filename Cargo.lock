@@ -736,6 +736,7 @@ dependencies = [
  "dirs",
  "dunce",
  "jsonc-parser",
+ "libc",
  "serde",
  "serde_json",
  "sha2",

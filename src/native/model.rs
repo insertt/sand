@@ -237,6 +237,9 @@ pub struct ModelMenu {
 pub struct Limits {
     pub five_hour: Option<f64>,
     pub seven_day: Option<f64>,
+    /// The host's figures may be out of date (its login expired, or the
+    /// endpoint asked sand to wait); the agent's own report is fresh.
+    pub stale: bool,
 }
 
 impl Limits {
@@ -244,6 +247,7 @@ impl Limits {
     fn apply(&mut self, info: &Value) {
         let Some(used) = info["utilization"].as_f64() else { return };
         let percent = (used * 100.0).clamp(0.0, 100.0);
+        self.stale = false;
         match info["rateLimitType"].as_str() {
             Some("five_hour") => self.five_hour = Some(percent),
             Some("seven_day") => self.seven_day = Some(percent),

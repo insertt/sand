@@ -8,11 +8,12 @@
 //   ~/.sand-requests/<id>.json        this mod: { host, approval, option } or { kind: 'mount', path, mode, reason }
 //   ~/.sand-policy/pending.json       sand: the sbx approvals waiting for this sandbox
 //   ~/.sand-policy/results/<id>.json  sand: { ok, allowed, message }
-//   ~/.sand-policy/question.json      sand: { id, question, yes, no }, answered with
+//   ~/.sand-policy/question.json      sand: { id, question, yes, no, session }, answered with
 //                                     ~/.sand-requests/<id>.json { kind: 'answer', question, said: 'yes' | 'no' }
 //
 // question.json is a question that is not about access (whether to update to a
-// newer image), which sand asks here when it cannot show a Tern card. When sand
+// newer image), which sand asks here when it cannot show a Tern card; it names
+// the session that asks, and only that session's agent shows it. When sand
 // cannot ask on the host at all (no dialog there), the row stays with what to run.
 //
 // In a Tern pane sand names the session in SAND_SESSION, and the mod reports
@@ -22,7 +23,9 @@
 //
 // Every request names the session it comes from (`session`, from
 // SAND_SESSION): sessions sharing a sandbox file into one directory, and sand
-// asks each question in the pane of the session whose agent asked.
+// asks each question in the pane of the session whose agent asked. sbx's
+// approvals are the sandbox's, so every session lists them; only one whose
+// agent is at work raises a desktop notification for them.
 //
 // Its host_run, host_capture, host_stop and tern_ls tools run commands on the host (in
 // the background by default, or in a Tern pane when the person chooses that on
@@ -338,9 +341,13 @@ const reply = async ($: EngineInterface, asked: Question, said: 'yes' | 'no') =>
 
 /** Shows the question sand asks in this UI, and takes it down once sand has its answer. */
 const pollQuestion = async ($: EngineInterface, dir: string) => {
-  const put = await readJson<Partial<Question>>($, `${dir}/question.json`)
+  const put = await readJson<Partial<Question> & { session?: unknown }>($, `${dir}/question.json`)
+  const own = await sessionId($)
+  // Another session of the sandbox asks it: its agent shows it, not this one.
+  const ours = typeof put?.session !== 'string' || own === undefined || put.session === own
   const valid =
     put !== undefined &&
+    ours &&
     [put.id, put.question, put.yes, put.no].every(v => typeof v === 'string' && v !== '')
       ? (put as Question)
       : undefined
@@ -359,8 +366,12 @@ const pollQuestion = async ($: EngineInterface, dir: string) => {
 /** Orders the status reports, across reloads of the mod too: sand drops one older than the last. */
 let statusSeq = 0
 
+/** What the agent last did (busy, waiting, idle), once Claude Code said. */
+let agentStatus: string | undefined
+
 /** Tells sand what the agent does (busy, waiting on the person, idle), for the Tern pane the session runs in. */
 const reportState = async ($: EngineInterface, state: SessionState) => {
+  agentStatus = state.status
   const session = await sessionId($)
   if (!session || (await $.env.get('SAND_REPORT_STATUS')) === '0') return
   statusSeq = Math.max(Date.now() * 1000, statusSeq + 1)
@@ -415,7 +426,8 @@ const poll = async ($: EngineInterface) => {
     })
     if (fresh.length > 0) {
       $.ui.toast(`Sandbox needs approval for ${fresh.join(', ')}: answer it above the prompt`, { timeoutMs: 8000 })
-      await notify($, fresh)
+      // An idle agent is not the one blocked: another session's is, and that one notifies.
+      if (agentStatus !== 'idle') await notify($, fresh)
     }
   }
 

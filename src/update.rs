@@ -105,6 +105,7 @@ pub fn terminal_ui(end: Arc<AtomicBool>, inline: Option<crate::network::Inline>)
 }
 
 /// The sandbox whose image the updater watches.
+#[derive(Clone)]
 pub struct Watch {
     pub dirs: Dirs,
     pub sbx: Sbx,

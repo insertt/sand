@@ -27,6 +27,12 @@
 //! `question.json` is for questions that are not about access (the nightly
 //! update), asked in the agent's UI when no Tern card can: the sandbox can
 //! forge that answer, so nothing it decides may widen what the agent reaches.
+//! It names the session whose agent should show it.
+//!
+//! On the host only `sandd` reads and writes these directories (see
+//! `daemon::server`): it hands each request to the session whose agent filed
+//! it, whose `Bridge` asks the person in that session's own pane and does
+//! what the answer allows; the daemon writes the outcome back.
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
@@ -136,13 +142,12 @@ pub fn settings(sandbox_home: &str) -> Value {
     json!({ "env": env })
 }
 
-const POLL: Duration = Duration::from_millis(500);
+const POLL: Duration = Duration::from_millis(100);
 /// Faster poll while any `host_run` command is waiting to finish so short commands return quickly.
 const WAIT_POLL: Duration = Duration::from_millis(50);
 /// Default and maximum seconds `host_run` waits for a command to finish before returning.
 const DEFAULT_RUN_WAIT: u64 = 5;
 const MAX_RUN_WAIT: u64 = 30;
-const PENDING_EVERY: Duration = Duration::from_secs(3);
 /// A request this young that does not parse may still be being written.
 const WRITE_GRACE: Duration = Duration::from_secs(2);
 /// Results the mod had time to read are removed after this long.
@@ -164,14 +169,14 @@ const LOG_LAG: Duration = Duration::ZERO;
 /// Hosts one check looks up; a tool's output may name any number.
 const MAX_CHECKED: usize = 20;
 
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Choice {
     pub id: String,
     pub label: String,
 }
 
 /// An approval the sbx daemon published for this sandbox.
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Approval {
     pub id: String,
     pub host: String,
@@ -425,6 +430,69 @@ fn valid_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 64 && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
 }
 
+/// Whether `id` can name a request's files: a plain name, nothing like a path.
+pub fn valid_request_id(id: &str) -> bool {
+    valid_id(id)
+}
+
+/// The request files in the sandbox's inbox, oldest first; anything else in
+/// it is removed. Nothing here follows a link: the agent makes the entries.
+pub fn inbox_entries(inbox: &Path) -> Vec<(String, PathBuf)> {
+    let Ok(entries) = fs::read_dir(inbox) else { return Vec::new() };
+    let mut found: Vec<(SystemTime, String, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        // `DirEntry::metadata` does not follow links, unlike `Path::metadata`.
+        let meta = entry.metadata().ok();
+        match name.strip_suffix(".json").filter(|id| valid_id(id)) {
+            Some(id) if meta.as_ref().is_some_and(fs::Metadata::is_file) => {
+                let modified = meta.and_then(|m| m.modified().ok()).unwrap_or(SystemTime::UNIX_EPOCH);
+                found.push((modified, id.to_string(), path));
+            }
+            _ => {
+                let _ = crate::state::remove_any(&path);
+            }
+        }
+    }
+    found.sort();
+    found.into_iter().map(|(_, id, path)| (id, path)).collect()
+}
+
+/// What a request file holds.
+#[derive(Debug, PartialEq)]
+pub enum Intake {
+    /// The request, as sand reads it: only the fields it knows.
+    Request(Value),
+    /// It may still be being written.
+    NotYet,
+    /// It never will read.
+    Unreadable,
+}
+
+/// Reads the request in `path`, not following a link.
+pub fn read_request_file(path: &Path) -> Intake {
+    let text = read_plain_file(path).unwrap_or_default();
+    match serde_json::from_str::<Request>(&text) {
+        Ok(request) => Intake::Request(serde_json::to_value(request).unwrap_or_default()),
+        Err(_) => {
+            let age = fs::symlink_metadata(path).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
+            if age.is_some_and(|age| age < WRITE_GRACE) { Intake::NotYet } else { Intake::Unreadable }
+        }
+    }
+}
+
+/// Removes results nobody read in time.
+pub fn expire_results(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let old = entry.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
+        if old.is_some_and(|age| age > RESULT_TTL) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
 pub fn is_deny(choice: &Choice) -> bool {
     let text = format!("{} {}", choice.id, choice.label).to_ascii_lowercase();
     ["deny", "reject", "block", "decline"].iter().any(|word| text.contains(word))
@@ -496,7 +564,7 @@ pub fn parse_approvals(json: &str, sandbox: &str) -> Option<Vec<Approval>> {
 }
 
 /// Writes `value` as JSON through a temporary file, so the mod never reads half of it.
-fn write_json(path: &Path, value: &impl Serialize) -> std::io::Result<()> {
+pub fn write_json(path: &Path, value: &impl Serialize) -> std::io::Result<()> {
     let tmp = path.with_extension("tmp");
     fs::write(&tmp, serde_json::to_vec(value)?)?;
     fs::rename(&tmp, path)
@@ -588,35 +656,30 @@ fn native_dialog(question: &str) -> Answer {
 }
 
 /// Where sand puts the question it asks in the agent's UI, in the policy directory.
-const QUESTION_FILE: &str = "question.json";
+pub const QUESTION_FILE: &str = "question.json";
 
 /// A yes-or-no question asked in the agent's own UI, in the mod's row above
 /// the prompt, when sand runs in a terminal other than Tern. The sandbox can
 /// write that answer itself, so only questions whose answer gives the agent
 /// nothing come here (whether to update to a newer image), never access.
+/// The daemon puts it in `question.json`, naming this session, and hands the
+/// answer back to this session alone.
 #[derive(Clone)]
 pub struct Inline(Arc<InlineState>);
 
 struct InlineState {
-    file: PathBuf,
-    /// The question asked now and, once given, its answer.
-    asked: Mutex<(Option<String>, Option<bool>)>,
+    link: crate::daemon::client::Handle,
     closed: AtomicBool,
 }
 
 impl Inline {
-    /// Asks in the sandbox whose policy directory is `policy_dir`.
-    pub fn new(policy_dir: PathBuf) -> Self {
-        let _ = fs::create_dir_all(&policy_dir);
-        let file = policy_dir.join(QUESTION_FILE);
-        // One left by a session that ended while it asked.
-        let _ = fs::remove_file(&file);
-        Self(Arc::new(InlineState { file, asked: Mutex::new((None, None)), closed: AtomicBool::new(false) }))
+    /// Asks in this session's agent's UI, through the daemon.
+    pub fn new(link: crate::daemon::client::Handle) -> Self {
+        Self(Arc::new(InlineState { link, closed: AtomicBool::new(false) }))
     }
 
     /// Asks `question` with buttons that say `yes` and `no` and waits for the
-    /// answer: `Some(true)` for yes, `None` when the session ended first or
-    /// the question could not be put.
+    /// answer: `Some(true)` for yes, `None` when the session ended first.
     pub fn ask(&self, question: &str, yes: &str, no: &str) -> Option<bool> {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         if self.0.closed.load(Ordering::Relaxed) {
@@ -624,41 +687,24 @@ impl Inline {
         }
         let stamp = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_millis());
         let id = format!("q{stamp}-{}", NEXT.fetch_add(1, Ordering::Relaxed));
-        *self.lock() = (Some(id.clone()), None);
-        let put = write_json(&self.0.file, &json!({ "id": id, "question": question, "yes": yes, "no": no }));
-        let said = put.ok().and_then(|()| {
-            loop {
-                if self.0.closed.load(Ordering::Relaxed) {
-                    break None;
-                }
-                if let Some(said) = self.lock().1 {
-                    break Some(said);
-                }
-                thread::sleep(Duration::from_millis(250));
+        let answers = self.0.link.ask_inline(&id, question, yes, no);
+        let said = loop {
+            if self.0.closed.load(Ordering::Relaxed) {
+                break None;
             }
-        });
-        *self.lock() = (None, None);
-        let _ = fs::remove_file(&self.0.file);
+            match answers.recv_timeout(Duration::from_millis(250)) {
+                Ok(said) => break Some(said),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break None,
+            }
+        };
+        self.0.link.unask(&id);
         said
-    }
-
-    /// Takes the mod's answer to question `id`; false when that is not the one asked now.
-    fn answer(&self, id: &str, said: bool) -> bool {
-        let mut asked = self.lock();
-        if asked.0.as_deref() != Some(id) || asked.1.is_some() {
-            return false;
-        }
-        asked.1 = Some(said);
-        true
     }
 
     /// Stops asking: the session ended.
     pub fn close(&self) {
         self.0.closed.store(true, Ordering::Relaxed);
-    }
-
-    fn lock(&self) -> std::sync::MutexGuard<'_, (Option<String>, Option<bool>)> {
-        self.0.asked.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -668,6 +714,9 @@ pub struct Summary {
     pub allowed: Vec<String>,
     pub mounted: Vec<String>,
 }
+
+/// Hands the outcome of request `id` back to the daemon, which writes it for the agent.
+type Deliver = Box<dyn Fn(&str, &Outcome) + Send>;
 
 /// Mounts a directory into the running sandbox; answers whether anything changed.
 type Mounter = Box<dyn Fn(&Mount) -> anyhow::Result<bool> + Send>;
@@ -734,24 +783,41 @@ pub struct Bridge {
 }
 
 impl Bridge {
-    /// Answers the mod's requests, and its answers to `inline`'s questions when given.
-    /// `ask_pending` when no mod offers sbx's approvals in the agent's UI:
-    /// sand then asks about each one itself, as it comes.
-    pub fn start(sbx: Sbx, dirs: Dirs, sandbox: String, inline: Option<Inline>, ask_pending: bool) -> Self {
-        Self::start_full(sbx, dirs, sandbox, None, inline, ask_pending)
+    /// Answers the requests of this session's agent, which the daemon hands it
+    /// over `link`. `inline` is the question this session asks in the agent's
+    /// UI, closed when it ends. `ask_pending` when no mod offers sbx's
+    /// approvals in the agent's UI: sand then asks about each one itself, as it
+    /// comes, while this session is the sandbox's primary.
+    pub fn start(
+        sbx: Sbx,
+        dirs: Dirs,
+        sandbox: String,
+        link: crate::daemon::client::Handle,
+        inline: Option<Inline>,
+        ask_pending: bool,
+    ) -> Self {
+        Self::start_full(sbx, dirs, sandbox, link, None, inline, ask_pending)
     }
 
     /// Like `start`, asking and showing through `hooks` when given; without
     /// them sand asks about sbx's approvals itself when `ask_pending`.
-    pub fn start_with(sbx: Sbx, dirs: Dirs, sandbox: String, hooks: Option<Hooks>, ask_pending: bool) -> Self {
+    pub fn start_with(
+        sbx: Sbx,
+        dirs: Dirs,
+        sandbox: String,
+        link: crate::daemon::client::Handle,
+        hooks: Option<Hooks>,
+        ask_pending: bool,
+    ) -> Self {
         let ask_pending = ask_pending && hooks.is_none();
-        Self::start_full(sbx, dirs, sandbox, hooks, None, ask_pending)
+        Self::start_full(sbx, dirs, sandbox, link, hooks, None, ask_pending)
     }
 
     fn start_full(
         sbx: Sbx,
         dirs: Dirs,
         sandbox: String,
+        link: crate::daemon::client::Handle,
         hooks: Option<Hooks>,
         inline: Option<Inline>,
         ask_pending: bool,
@@ -771,18 +837,33 @@ impl Bridge {
             Box::new(move |hosts| crate::policy::blocked_lately(&sbx, &sandbox, hosts, BLOCKED_WITHIN))
         };
         let jobs = Jobs::default();
+        let (approvals_tx, approvals) = std::sync::mpsc::channel();
+        link.on_pending(move |listed| {
+            if let Ok(listed) = serde_json::from_value::<Vec<Approval>>(listed) {
+                let _ = approvals_tx.send(listed);
+            }
+        });
+        let requests = link.requests();
+        let primary = {
+            let link = link.clone();
+            Box::new(move || link.primary())
+        };
+        let deliver: Deliver = Box::new(move |id, outcome| {
+            link.outcome(id, serde_json::to_value(outcome).unwrap_or_default());
+        });
         let mut worker = Worker {
             sbx,
             seen,
             lately,
-            dir: dirs.policy_dir(&sandbox),
-            inbox: dirs.requests_dir(&sandbox),
             log: dirs.sandbox_dir(&sandbox).join("network-prompts.log"),
             sandbox,
             dirs,
             mounter,
+            requests: Some(requests),
+            deliver,
+            approvals: Some(approvals),
+            primary,
             pending: Vec::new(),
-            pending_at: None,
             declined: HashMap::new(),
             summary: summary.clone(),
             confirm: Box::new(confirm),
@@ -797,7 +878,6 @@ impl Bridge {
             jobs: jobs.clone(),
             waiting: Vec::new(),
             runs: 0,
-            inline: inline.clone(),
             auto: &AUTO_APPROVE,
             auto_pane: &AUTO_IN_PANE,
             session: crate::attention::session_id(),
@@ -814,7 +894,6 @@ impl Bridge {
         let flag = stop.clone();
         // Not joined: it may be waiting on a dialog nobody answers.
         thread::spawn(move || {
-            worker.reset();
             while !flag.load(Ordering::Relaxed) {
                 worker.round(&flag);
                 thread::sleep(if worker.waiting.is_empty() { POLL } else { WAIT_POLL });
@@ -846,13 +925,15 @@ struct Worker {
     lately: Lately,
     dirs: Dirs,
     sandbox: String,
-    /// What sand writes back; read-only in the sandbox.
-    dir: PathBuf,
-    /// Where the sandbox files requests; anything in it is the agent's.
-    inbox: PathBuf,
     log: PathBuf,
+    /// The requests the daemon hands this session, and where their outcomes go.
+    requests: Option<Receiver<(String, Value)>>,
+    deliver: Deliver,
+    /// sbx's pending approvals for the sandbox, as the daemon lists them.
+    approvals: Option<Receiver<Vec<Approval>>>,
+    /// Whether this session is the sandbox's primary now.
+    primary: Box<dyn Fn() -> bool + Send>,
     pending: Vec<Approval>,
-    pending_at: Option<Instant>,
     declined: HashMap<String, Instant>,
     summary: Arc<Mutex<Summary>>,
     confirm: Confirm,
@@ -877,8 +958,6 @@ struct Worker {
     /// `host_run` requests waiting up to their deadline for completion before returning output.
     waiting: Vec<PendingRun>,
     runs: u64,
-    /// The question asked in the agent's UI, which the mod answers.
-    inline: Option<Inline>,
     /// Whether host actions are approved without asking: `AUTO_APPROVE`, which the toggle flips.
     /// It is this session's choice, for the requests that name this session (or none):
     /// a request's session is its agent's claim, which any agent in the sandbox can make.
@@ -886,12 +965,14 @@ struct Worker {
     /// Whether commands approved without asking open in a Tern pane: `AUTO_IN_PANE`.
     auto_pane: &'static AtomicBool,
     /// This session (`attention::session_id`), and the one whose agent filed
-    /// the request being answered, when it says: a question for another
-    /// session sharing the sandbox is asked in that session's pane (`relay`).
+    /// the request being answered, when it says. The daemon hands a request
+    /// to the session it names; one naming another session reaches this one
+    /// only when that session is gone, and is asked about here.
     session: String,
     asker: Option<String>,
     /// No mod offers sbx's approvals in the agent's UI and no hooks show
-    /// them: sand asks about each itself, once (`asked` holds their ids).
+    /// them: sand asks about each itself, once (`asked` holds their ids),
+    /// while this session is the sandbox's primary.
     ask_pending: bool,
     asked: HashSet<String>,
 }
@@ -1081,26 +1162,9 @@ struct Float {
 }
 
 impl Worker {
-    /// Starts from a clean directory: requests filed while no session ran are
-    /// answered now, but a pending list from an earlier session would be stale.
-    fn reset(&self) {
-        let _ = fs::create_dir_all(&self.inbox);
-        let _ = fs::create_dir_all(self.dir.join("results"));
-        let _ = fs::remove_file(self.dir.join("pending.json"));
-        // Output of background commands of an earlier session that ended without
-        // removing it: only the session leading the sandbox runs them.
-        if let Ok(entries) = fs::read_dir(self.dirs.sandbox_dir(&self.sandbox).join("runs")) {
-            for path in entries.flatten().map(|e| e.path()) {
-                if path.extension().is_some_and(|x| x == "out") {
-                    let _ = fs::remove_file(path);
-                }
-            }
-        }
-    }
-
     fn round(&mut self, stop: &AtomicBool) {
-        if self.pending_at.is_none_or(|at| at.elapsed() >= PENDING_EVERY) {
-            self.refresh_pending();
+        self.take_approvals();
+        if self.ask_pending && (self.primary)() {
             self.ask_new_approvals();
         }
         let answered: Vec<Answered> = self.answers.as_ref().map(|rx| rx.try_iter().collect()).unwrap_or_default();
@@ -1144,27 +1208,41 @@ impl Worker {
             }
         }
         self.poll_waiting();
-        for (id, path) in self.requests().into_iter().take(PER_ROUND) {
+        let handed: Vec<(String, Value)> =
+            self.requests.as_ref().map(|rx| rx.try_iter().take(PER_ROUND).collect()).unwrap_or_default();
+        for (id, request) in handed {
             if stop.load(Ordering::Relaxed) {
                 return;
             }
-            let Some(outcome) = self.take(&id, &path) else { continue };
-            let _ = write_json(&self.dir.join("results").join(format!("{id}.json")), &outcome);
+            self.take(&id, request);
         }
         self.poll_waiting();
-        self.expire_results();
     }
 
+    /// The approvals the daemon listed since the last round.
+    fn take_approvals(&mut self) {
+        let Some(latest) = self.approvals.as_ref().and_then(|rx| rx.try_iter().last()) else { return };
+        if latest == self.pending {
+            return;
+        }
+        if let Some(watch) = &self.watch {
+            watch(&latest);
+        }
+        self.pending = latest;
+    }
+
+    /// Lists sbx's pending approvals for the sandbox again, right before one
+    /// is answered: its host and options come from sbx, never from the request
+    /// or a list that may be a moment old.
     fn refresh_pending(&mut self) {
-        self.pending_at = Some(Instant::now());
         let listed = self.sbx.capture(args!["policy", "approval", "ls", "--json"]).ok().flatten();
-        // An sbx without approvals leaves the list out: the mod then offers allow rules alone.
         if let Some(approvals) = listed.and_then(|json| parse_approvals(&json, &self.sandbox)) {
-            if let Some(watch) = self.watch.as_ref().filter(|_| approvals != self.pending) {
+            if approvals != self.pending
+                && let Some(watch) = &self.watch
+            {
                 watch(&approvals);
             }
             self.pending = approvals;
-            let _ = write_json(&self.dir.join("pending.json"), &json!({ "approvals": self.pending }));
         }
     }
 
@@ -1193,57 +1271,25 @@ impl Worker {
         }
     }
 
-    /// Request files by age, oldest first; anything else in the directory is
-    /// removed. Nothing here follows a link: the agent makes the entries.
-    fn requests(&self) -> Vec<(String, PathBuf)> {
-        let Ok(entries) = fs::read_dir(&self.inbox) else { return Vec::new() };
-        let mut found: Vec<(SystemTime, String, PathBuf)> = Vec::new();
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let name = entry.file_name().to_string_lossy().into_owned();
-            // `DirEntry::metadata` does not follow links, unlike `Path::metadata`.
-            let meta = entry.metadata().ok();
-            match name.strip_suffix(".json").filter(|id| valid_id(id)) {
-                Some(id) if meta.as_ref().is_some_and(fs::Metadata::is_file) => {
-                    let modified = meta.and_then(|m| m.modified().ok()).unwrap_or(SystemTime::UNIX_EPOCH);
-                    found.push((modified, id.to_string(), path));
-                }
-                _ => {
-                    let _ = crate::state::remove_any(&path);
-                }
-            }
-        }
-        found.sort();
-        found.into_iter().map(|(_, id, path)| (id, path)).collect()
-    }
-
-    /// Reads, answers and removes one request; `None` while it may still be being written
-    /// or while a `host_run` is waiting up to its bounded window to return output.
-    fn take(&mut self, id: &str, path: &Path) -> Option<Outcome> {
-        let text = read_plain_file(path).unwrap_or_default();
-        let request = match serde_json::from_str::<Request>(&text) {
-            Ok(request) => request,
-            Err(_) => {
-                let age = fs::symlink_metadata(path).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
-                if age.is_some_and(|age| age < WRITE_GRACE) {
-                    return None;
-                }
-                let _ = fs::remove_file(path);
-                return Some(Outcome::failed("sand could not read the request".into()));
-            }
+    /// Answers request `id`, which the daemon read for this session, and hands
+    /// the outcome back; a `host_run` that waits for its command hands it later.
+    fn take(&mut self, id: &str, request: Value) {
+        let Ok(request) = serde_json::from_value::<Request>(request) else {
+            (self.deliver)(id, &Outcome::failed("sand could not read the request".into()));
+            return;
         };
-        let _ = fs::remove_file(path);
         self.asker = request.session.clone().filter(|s| crate::attention::valid_session(s));
         let outcome = self.take_request(id, request);
         self.asker = None;
-        outcome
+        if let Some(outcome) = outcome {
+            (self.deliver)(id, &outcome);
+        }
     }
 
     fn take_request(&mut self, id: &str, request: Request) -> Option<Outcome> {
-        // Nobody reads a status's result, and the log would fill with them.
-        if request.kind.as_deref() == Some("status") {
-            self.pass_status(&request);
-            return None;
+        // The daemon passes these on itself; one here has nowhere to go.
+        if matches!(request.kind.as_deref(), Some("status" | "answer")) {
+            return Some(Outcome::failed("not a request for a session".into()));
         }
         if request.kind.as_deref() == Some("host_run") {
             return match self.answer_host_run(id, &request) {
@@ -1262,8 +1308,9 @@ impl Worker {
         if request.kind.as_deref() != Some("blocked") {
             self.record(&request, &outcome);
         }
-        // No mod reads the result back in a session sand draws: it tells the agent.
-        if let Some(told) = self.told.as_ref().filter(|_| request.kind.as_deref() == Some("mount")) {
+        // No mod reads the result back in a session sand draws: it tells the agent, when it is this one's.
+        let ours = self.asker.as_ref().is_none_or(|s| *s == self.session);
+        if let Some(told) = self.told.as_ref().filter(|_| ours && request.kind.as_deref() == Some("mount")) {
             told(&Asked::Mount(request.path.clone().unwrap_or_default()), &outcome);
         }
         Some(outcome)
@@ -1276,18 +1323,6 @@ impl Worker {
                 return self.answer_mount(path, request.mode.as_deref(), request.reason.as_deref(), false);
             }
             Some("tern_ls") => return self.answer_tern_ls(),
-            Some("answer") => {
-                let said = match request.said.as_deref() {
-                    Some("yes") => true,
-                    Some("no") => false,
-                    _ => return Outcome::failed("an answer says yes or no".into()),
-                };
-                let id = request.question.as_deref().unwrap_or_default();
-                return match &self.inline {
-                    Some(inline) if inline.answer(id, said) => Outcome::done("answered".into()),
-                    _ => Outcome::failed("sand no longer asks that question".into()),
-                };
-            }
             Some("host_capture") => {
                 let target = request.id.as_deref().or(request.block.as_deref()).unwrap_or_default();
                 return self.answer_host_capture(target, request);
@@ -1304,25 +1339,6 @@ impl Worker {
             Some(approval) => self.answer_approval(approval, request.option.as_deref(), false),
             None => self.answer_allow(&request.host, false),
         }
-    }
-
-    /// Hands what the agent does to the session it runs in, which tells its
-    /// Tern pane (`attention`): sessions sharing the sandbox each watch their own file.
-    fn pass_status(&self, request: &Request) {
-        let Some(session) = request.session.as_deref().filter(|s| crate::attention::valid_session(s)) else { return };
-        let report = crate::attention::Report {
-            status: request.status.clone().unwrap_or_default(),
-            waiting: request.waiting.clone(),
-            seq: request.seq.unwrap_or_default(),
-        };
-        if report.agent().is_none() {
-            return;
-        }
-        let file = crate::attention::status_file(&self.dirs.sandbox_dir(&self.sandbox), session);
-        if let Some(dir) = file.parent() {
-            let _ = fs::create_dir_all(dir);
-        }
-        let _ = write_json(&file, &report);
     }
 
     /// Mounts `path`; `confirmed` when the person asked for it in a UI the
@@ -1464,7 +1480,7 @@ impl Worker {
             };
             if let Some(outcome) = ready {
                 self.record(&item.request, &outcome);
-                let _ = write_json(&self.dir.join("results").join(format!("{}.json", item.id)), &outcome);
+                (self.deliver)(&item.id, &outcome);
             } else {
                 still.push(item);
             }
@@ -2313,21 +2329,16 @@ impl Worker {
     /// asked, when that is another session sharing the sandbox and it answers
     /// (`relay`), else here. `host_action` for a command or a pane to read,
     /// which that session's Allow all covers.
-    fn ask(&mut self, question: &str, host_action: bool) -> Answer {
-        if let Some(other) = self.asker.clone().filter(|s| *s != self.session) {
-            let dir = self.dirs.sandbox_dir(&self.sandbox);
-            if let Some(answer) = crate::relay::ask(&dir, &other, question, host_action) {
-                return answer;
-            }
-        }
+    fn ask(&mut self, question: &str, _host_action: bool) -> Answer {
         (self.confirm)(question)
     }
 
     /// The Tern pane of the session whose agent filed the request: this
-    /// session's, or the one another session sharing the sandbox says is its own.
+    /// session's. A request naming another session reaches this one only when
+    /// that session is gone, and its command does not open beside this pane.
     fn asker_pane(&self) -> Option<String> {
         match self.asker.as_ref().filter(|s| **s != self.session) {
-            Some(other) => crate::relay::pane(&self.dirs.sandbox_dir(&self.sandbox), other),
+            Some(_) => None,
             None => self.own_pane.clone(),
         }
     }
@@ -2343,18 +2354,9 @@ impl Worker {
         // What a pane showed stays out of the log: it can hold anything.
         let outcome = json!({ "ok": outcome.ok, "allowed": outcome.allowed, "message": outcome.message });
         let line = json!({ "at": crate::state::now(), "request": request, "outcome": outcome });
+        // One write, whole: sessions of the sandbox append to the same log.
         if let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(&self.log) {
-            let _ = writeln!(file, "{line}");
-        }
-    }
-
-    fn expire_results(&self) {
-        let Ok(entries) = fs::read_dir(self.dir.join("results")) else { return };
-        for entry in entries.flatten() {
-            let old = entry.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
-            if old.is_some_and(|age| age > RESULT_TTL) {
-                let _ = fs::remove_file(entry.path());
-            }
+            let _ = file.write_all(format!("{line}\n").as_bytes());
         }
     }
 }
@@ -2535,11 +2537,17 @@ mod tests {
             dirs,
             mounter: Box::new(|mount| Ok(!mount.path.ends_with("already"))),
             sandbox: "claude-proj".into(),
-            dir: dir.join("policy"),
-            inbox: dir.join("requests"),
             log: dir.join("log"),
+            requests: None,
+            // Written where the daemon would write it.
+            deliver: {
+                let results = dir.join("policy/results");
+                fs::create_dir_all(&results).unwrap();
+                Box::new(move |id, outcome| write_json(&results.join(format!("{id}.json")), outcome).unwrap())
+            },
+            approvals: None,
+            primary: Box::new(|| true),
             pending: Vec::new(),
-            pending_at: None,
             declined: HashMap::new(),
             summary: Arc::default(),
             confirm: Box::new(move |q| {
@@ -2557,7 +2565,6 @@ mod tests {
             jobs: Jobs::default(),
             waiting: Vec::new(),
             runs: 0,
-            inline: None,
             // Each test its own: the global one is the session's.
             auto: Box::leak(Box::new(AtomicBool::new(false))),
             auto_pane: Box::leak(Box::new(AtomicBool::new(false))),
@@ -2566,7 +2573,6 @@ mod tests {
             ask_pending: false,
             asked: HashSet::new(),
         };
-        worker.reset();
         (worker, asked)
     }
 
@@ -2613,7 +2619,6 @@ mod tests {
             Approval { id: "a1".into(), host: "api.github.com".into(), options: vec![choice("allow", "Allow")] },
             Approval { id: "a2".into(), host: "pypi.org".into(), options: vec![choice("allow", "Allow")] },
         ];
-        worker.pending_at = Some(Instant::now());
         let told = Arc::new(Mutex::new(Vec::new()));
         let heard = told.clone();
         worker.told = Some(Box::new(move |asked: &Asked, outcome: &Outcome| {
@@ -2725,84 +2730,32 @@ mod tests {
         (tern, calls)
     }
 
+    /// Hands `request` to the worker as the daemon would, and reads its outcome where the daemon writes it.
     fn file(worker: &mut Worker, id: &str, request: Value) -> Value {
-        fs::write(worker.inbox.join(format!("{id}.json")), request.to_string()).unwrap();
+        let results = worker.dirs.home.parent().unwrap().join("policy/results");
+        worker.take(id, request);
         worker.round(&AtomicBool::new(false));
-        serde_json::from_str(&fs::read_to_string(worker.dir.join(format!("results/{id}.json"))).unwrap()).unwrap()
+        serde_json::from_str(&fs::read_to_string(results.join(format!("{id}.json"))).unwrap()).unwrap()
     }
 
     #[test]
-    fn status_reports_go_to_the_session_they_name_and_leave_no_trace() {
+    fn status_reports_and_answers_are_not_a_sessions_to_take() {
         let tmp = tempfile::tempdir().unwrap();
         let (mut worker, asked) = worker(tmp.path(), Answer::Deny);
-        worker.reset();
-        let put = |worker: &mut Worker, id: &str, request: Value| {
-            fs::write(worker.inbox.join(format!("{id}.json")), request.to_string()).unwrap();
-            worker.round(&AtomicBool::new(false));
-        };
-        let report =
-            json!({"kind": "status", "status": "waiting", "waiting": "permission prompt", "session": "4242", "seq": 7});
-        put(&mut worker, "s1", report);
-        let status = crate::attention::status_file(&worker.dirs.sandbox_dir("claude-proj"), "4242");
-        let passed: crate::attention::Report = serde_json::from_str(&fs::read_to_string(&status).unwrap()).unwrap();
-        assert_eq!(passed.agent(), Some(crate::attention::Agent::Waiting(crate::attention::Kind::Permission)));
-        assert_eq!(passed.seq, 7);
-
-        for (id, bad) in [
-            ("s2", json!({"kind": "status", "status": "idle", "session": "../../x", "seq": 8})),
-            ("s3", json!({"kind": "status", "status": "dancing", "session": "4242", "seq": 9})),
-        ] {
-            put(&mut worker, id, bad);
-        }
-        let again: crate::attention::Report = serde_json::from_str(&fs::read_to_string(&status).unwrap()).unwrap();
-        assert_eq!(again.seq, 7, "a bad report changes nothing");
-        assert_eq!(fs::read_dir(status.parent().unwrap()).unwrap().count(), 1);
-        assert_eq!(fs::read_dir(worker.inbox.clone()).unwrap().count(), 0, "taken");
-        assert_eq!(fs::read_dir(worker.dir.join("results")).unwrap().count(), 0, "no results");
+        let report = json!({"kind": "status", "status": "busy", "session": "4242", "seq": 7});
+        assert_eq!(file(&mut worker, "s1", report)["ok"], false);
+        assert_eq!(file(&mut worker, "s2", json!({"kind": "answer", "question": "q1", "said": "yes"}))["ok"], false);
         assert!(!worker.log.exists(), "not logged");
         assert!(asked.lock().unwrap().is_empty(), "nobody asked");
     }
 
     #[test]
-    fn the_mod_answers_the_question_asked_in_the_agents_ui() {
-        let tmp = tempfile::tempdir().unwrap();
-        let (mut worker, _) = worker(tmp.path(), Answer::Deny);
-        let inline = Inline::new(worker.dir.clone());
-        worker.inline = Some(inline.clone());
-        let question = worker.dir.join(QUESTION_FILE);
-
-        let asking = {
-            let inline = inline.clone();
-            thread::spawn(move || inline.ask("Restart sand on it now?", "Restart now", "Later"))
-        };
-        let start = Instant::now();
-        while !question.exists() {
-            assert!(start.elapsed() < Duration::from_secs(5), "the question was not put");
-            thread::sleep(Duration::from_millis(10));
-        }
-        let put: Value = serde_json::from_str(&fs::read_to_string(&question).unwrap()).unwrap();
-        assert_eq!(
-            (put["question"].as_str(), put["yes"].as_str(), put["no"].as_str()),
-            (Some("Restart sand on it now?"), Some("Restart now"), Some("Later"))
-        );
-        let id = put["id"].as_str().unwrap().to_string();
-
-        let stale = file(&mut worker, "a0", json!({"kind": "answer", "question": "q-old", "said": "yes"}));
-        assert_eq!(stale["ok"], false, "only the question asked now is answered");
-        let odd = file(&mut worker, "a1", json!({"kind": "answer", "question": id, "said": "maybe"}));
-        assert_eq!(odd["ok"], false);
-        let said = file(&mut worker, "a2", json!({"kind": "answer", "question": id, "said": "no"}));
-        assert_eq!(said["ok"], true);
-        assert_eq!(asking.join().unwrap(), Some(false));
-        assert!(!question.exists(), "an answered question is taken down");
-        let again = file(&mut worker, "a3", json!({"kind": "answer", "question": id, "said": "yes"}));
-        assert_eq!(again["ok"], false, "a question is answered once");
-    }
-
-    #[test]
     fn a_question_in_the_agents_ui_ends_with_the_session() {
         let tmp = tempfile::tempdir().unwrap();
-        let inline = Inline::new(tmp.path().join("policy"));
+        let dirs = Dirs { home: tmp.path().into(), data: tmp.path().join("data"), config_file: tmp.path().join("c") };
+        // No daemon answers: the question waits until the session ends.
+        let link = crate::daemon::client::Link::start(&dirs, crate::daemon::client::tests::info("claude-proj", "1"));
+        let inline = Inline::new(link.handle());
         let asking = {
             let inline = inline.clone();
             thread::spawn(move || inline.ask("Download it?", "Download", "Skip this build"))
@@ -2810,7 +2763,6 @@ mod tests {
         thread::sleep(Duration::from_millis(100));
         inline.close();
         assert_eq!(asking.join().unwrap(), None);
-        assert!(!tmp.path().join("policy").join(QUESTION_FILE).exists());
         assert_eq!(inline.ask("Again?", "Yes", "No"), None, "nothing is asked once the session ended");
     }
 
@@ -2912,12 +2864,11 @@ mod tests {
         let dir = dunce::canonicalize(tmp.path().join("home/proj")).unwrap();
 
         // Works without Tern on the host: runs in the background and waits up to `wait` seconds.
-        fs::write(
-            worker.inbox.join("b1.json"),
-            json!({"kind": "host_run", "command": "echo hello-from-host", "path": "~/proj", "reason": "check host", "wait": 5}).to_string(),
-        )
-        .unwrap();
-        let result_path = worker.dir.join("results/b1.json");
+        worker.take(
+            "b1",
+            json!({"kind": "host_run", "command": "echo hello-from-host", "path": "~/proj", "reason": "check host", "wait": 5}),
+        );
+        let result_path = tmp.path().join("policy/results/b1.json");
         let start = Instant::now();
         while !result_path.exists() {
             assert!(start.elapsed() < Duration::from_secs(5), "background command did not finish in time");
@@ -3059,15 +3010,6 @@ mod tests {
 
         fs::write(&output, "short\n").unwrap();
         assert_eq!(job.read_tail(), ("short\n".to_string(), false));
-
-        // Earlier sessions' output is removed when the next one starts.
-        let (worker, _) = worker(tmp.path(), Answer::Deny);
-        let runs = worker.dirs.sandbox_dir(&worker.sandbox).join("runs");
-        fs::create_dir_all(&runs).unwrap();
-        fs::write(runs.join("1-1.out"), "old").unwrap();
-        fs::write(runs.join("1-2.done"), "0").unwrap();
-        worker.reset();
-        assert!(!runs.join("1-1.out").exists() && runs.join("1-2.done").exists());
     }
 
     #[test]
@@ -3079,12 +3021,8 @@ mod tests {
         worker.auto.store(true, Ordering::Relaxed);
         fs::create_dir_all(tmp.path().join("home/proj")).unwrap();
 
-        fs::write(
-            worker.inbox.join("a1.json"),
-            json!({"kind": "host_run", "command": "echo auto-ran", "path": "~/proj", "wait": 5}).to_string(),
-        )
-        .unwrap();
-        let result_path = worker.dir.join("results/a1.json");
+        worker.take("a1", json!({"kind": "host_run", "command": "echo auto-ran", "path": "~/proj", "wait": 5}));
+        let result_path = tmp.path().join("policy/results/a1.json");
         let start = Instant::now();
         while !result_path.exists() {
             assert!(start.elapsed() < Duration::from_secs(5), "background command did not finish in time");
@@ -3108,51 +3046,26 @@ mod tests {
     }
 
     #[test]
-    fn a_question_for_another_session_is_asked_in_its_pane() {
+    fn a_request_of_a_session_that_is_gone_is_asked_here_never_approved_unasked() {
         let tmp = tempfile::tempdir().unwrap();
         let (mut worker, asked) = worker(tmp.path(), Answer::Allow);
         worker.auto.store(true, Ordering::Relaxed);
         let (tern, calls) = fake_tern("pane text");
         worker.tern = Some(tern);
-        let there = Arc::new(Mutex::new(Vec::new()));
-        let seen = there.clone();
-        let sandbox_dir = worker.dirs.sandbox_dir("claude-proj");
-        let relay = crate::relay::Relay::start(
-            &sandbox_dir,
-            "99",
-            None,
-            Box::new(move |q| {
-                seen.lock().unwrap().push(q.to_string());
-                Answer::Allow
-            }),
-        );
-        let start = Instant::now();
-        while !crate::relay::alive(&sandbox_dir, "99") {
-            assert!(start.elapsed() < Duration::from_secs(3));
-            thread::sleep(Duration::from_millis(20));
-        }
+        worker.own_pane = Some("11".into());
 
         // This session approves its own agent's host actions without asking, not another's.
         let read = file(&mut worker, "s1", json!({"kind": "host_capture", "id": "42", "session": "99"}));
         assert_eq!(read["ok"], true, "{read}");
+        assert_eq!(asked.lock().unwrap().len(), 1, "asked here");
         assert!(calls.lock().unwrap().iter().any(|c| c.starts_with("capture 42")));
-        assert_eq!(there.lock().unwrap().len(), 1, "asked in session 99's pane");
-        assert!(asked.lock().unwrap().is_empty(), "not here");
         let own = file(&mut worker, "s2", json!({"kind": "host_capture", "id": "42", "session": "1"}));
         assert_eq!(own["ok"], true, "{own}");
-        assert_eq!(there.lock().unwrap().len(), 1);
-        assert!(asked.lock().unwrap().is_empty(), "its own: approved without asking");
-
-        // A session that is gone: asked here instead.
-        relay.finish();
-        let start = Instant::now();
-        while crate::relay::alive(&sandbox_dir, "99") {
-            assert!(start.elapsed() < Duration::from_secs(3));
-            thread::sleep(Duration::from_millis(20));
-        }
-        worker.auto.store(false, Ordering::Relaxed);
-        file(&mut worker, "s3", json!({"host": "pypi.org", "session": "99"}));
-        assert_eq!(asked.lock().unwrap().len(), 1, "{:?}", asked.lock().unwrap());
+        assert_eq!(asked.lock().unwrap().len(), 1, "its own: approved without asking");
+        // Its command would not open beside this session's pane.
+        assert_eq!(worker.asker_pane(), Some("11".into()));
+        worker.asker = Some("99".into());
+        assert_eq!(worker.asker_pane(), None);
     }
 
     #[test]
@@ -3514,10 +3427,14 @@ mod tests {
             heard.lock().unwrap().push((asked.clone(), outcome.allowed));
         }));
         let request = json!({"kind": "mount", "path": tmp.path().to_string_lossy(), "mode": "ro"});
-        fs::write(tmp.path().join("requests/r1.json"), request.to_string()).unwrap();
-        worker.round(&AtomicBool::new(false));
+        file(&mut worker, "r1", request.clone());
         assert_eq!(*told.lock().unwrap(), [(Asked::Mount(tmp.path().to_string_lossy().into_owned()), false)]);
         assert!(tmp.path().join("policy/results/r1.json").exists(), "the result is written as for the mod");
+        // Another session's agent asked: that session is told, not this one.
+        let mut theirs = request;
+        theirs["session"] = json!("99");
+        file(&mut worker, "r2", theirs);
+        assert_eq!(told.lock().unwrap().len(), 1);
     }
 
     #[test]
@@ -3636,18 +3553,19 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let (mut worker, _) = worker(tmp.path(), Answer::Deny);
         let requests = tmp.path().join("requests");
-        fs::write(requests.join("one.json"), r#"{"host": "a.com"}"#).unwrap();
+        fs::create_dir_all(&requests).unwrap();
+        fs::write(requests.join("one.json"), r#"{"host": "a.com", "extra": "dropped"}"#).unwrap();
         fs::write(requests.join("not-json.txt"), "x").unwrap();
         fs::write(requests.join("half.json"), r#"{"host": "#).unwrap();
-        let found: Vec<String> = worker.requests().into_iter().map(|(id, _)| id).collect();
+        let found: Vec<String> = inbox_entries(&requests).into_iter().map(|(id, _)| id).collect();
         assert_eq!(found.len(), 2);
         assert!(!requests.join("not-json.txt").exists());
-        // A request that does not parse yet is left for the next round.
-        assert_eq!(worker.take("half", &requests.join("half.json")), None);
-        assert!(requests.join("half.json").exists());
-        let outcome = worker.take("one", &requests.join("one.json")).unwrap();
-        assert_eq!(outcome.message, "a.com: declined on the host");
-        assert!(!requests.join("one.json").exists());
+        // A request that does not parse yet is left for the next look.
+        assert_eq!(read_request_file(&requests.join("half.json")), Intake::NotYet);
+        let Intake::Request(one) = read_request_file(&requests.join("one.json")) else { panic!("unread") };
+        assert!(one.get("extra").is_none(), "only what sand knows is passed on");
+        let outcome = file(&mut worker, "one", one);
+        assert_eq!(outcome["message"], "a.com: declined on the host");
         assert!(fs::read_to_string(tmp.path().join("log")).unwrap().contains(r#""host":"a.com""#));
     }
 
@@ -3770,16 +3688,17 @@ mod tests {
         fs::write(precious.join("notes.txt"), "keep").unwrap();
         fs::write(precious.join("secret.json"), r#"{"host": "leaked.example"}"#).unwrap();
 
-        let (mut worker, _) = worker(tmp.path(), Answer::Deny);
         let requests = tmp.path().join("requests");
+        fs::create_dir_all(&requests).unwrap();
         symlink(&precious, requests.join("dir")).unwrap();
         symlink(precious.join("secret.json"), requests.join("swapped.json")).unwrap();
         fs::write(requests.join("r1.json"), r#"{"host": "bad host"}"#).unwrap();
-        worker.round(&AtomicBool::new(false));
+        let found = inbox_entries(&requests);
+        assert_eq!(found.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(), ["r1"]);
 
         assert!(precious.join("docs").is_dir() && precious.join("secret.json").exists());
         assert_eq!(fs::read_to_string(precious.join("notes.txt")).unwrap(), "keep");
-        assert!(fs::read_dir(&requests).unwrap().next().is_none(), "links and answered requests are gone");
+        assert!(!requests.join("dir").exists() && !requests.join("swapped.json").exists(), "links are gone");
         assert_eq!(read_plain_file(&precious.join("notes.txt")).as_deref(), Some("keep"));
         symlink(precious.join("secret.json"), requests.join("late.json")).unwrap();
         assert_eq!(read_plain_file(&requests.join("late.json")), None);

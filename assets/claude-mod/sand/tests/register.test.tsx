@@ -330,6 +330,24 @@ test("sand's question about a newer image is asked above the prompt, and the ans
   await ui.unmount()
 })
 
+test("a question another session asks is not shown in this one", async ($, on) => {
+  const clock = mock.clock(on)
+  const toasts: string[] = []
+  const notes: string[] = []
+  const asked = { id: 'q2', question: 'Restart sand on it now?', yes: 'Restart now', no: 'Later', session: '99' }
+  bridge(on, { [`${DIR}/question.json`]: JSON.stringify(asked) }, toasts, notes, { SAND_SESSION: '4242' })
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await clock.advance(1600)
+  await clock.settle()
+
+  expect(toasts.some(t => /sand asks/.test(t))).toBe(false)
+  expect(notes).toEqual([])
+  const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  expect(await ui.find({ type: 'Text', text: /Restart sand/ })).toBeUndefined()
+  await ui.unmount()
+})
+
 test('when sand cannot ask on the host, the row stays with what to run there', async ($, on) => {
   const clock = mock.clock(on)
   const files = bridge(on, {})
