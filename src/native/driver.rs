@@ -351,6 +351,12 @@ impl Driver {
     }
 
     pub fn command(&mut self, command: Command) {
+        self.apply_command(command);
+        // A refusal goes once what it was about changed.
+        self.composer.settle_alert();
+    }
+
+    fn apply_command(&mut self, command: Command) {
         let now = Instant::now();
         match command {
             Command::Log(line) if self.t.turn == Turn::Setup => self.t.setup.log(line, now),
@@ -758,7 +764,7 @@ impl Driver {
         }
         if !self.composer.images.is_empty() && !self.can_image && self.session.is_some() {
             let product = &self.info.product;
-            self.t.error(format!("{product} does not take images over ACP; remove them to send"), None);
+            self.composer.refuse(format!("{product} does not take images over ACP; remove them to send"), "error");
             return;
         }
         let draft = self.composer.take();
@@ -874,15 +880,15 @@ impl Driver {
             }
             Builtin::Fork => self.fork(),
             Builtin::Mount(None) => {
-                self.t.error("Say which directory: /mount <dir>, or <dir>:ro for read-only".to_string(), None);
+                self.composer.refuse("Say which directory: /mount <dir>, or <dir>:ro for read-only", "error");
             }
             Builtin::Mount(Some(dir)) => match &self.approvals {
                 Some(answers) if answers.send(Answered::Mount(dir.clone())).is_ok() => {
                     self.t.entries.push(Entry::Notice(format!("Mounting {dir}…")));
                 }
-                _ => {
-                    self.t.error(format!("sand cannot mount from here; run `sand mount {dir}` on this computer"), None)
-                }
+                _ => self
+                    .composer
+                    .refuse(format!("sand cannot mount from here; run `sand mount {dir}` on this computer"), "error"),
             },
             Builtin::Help => {
                 let agent = self.t.commands.iter().map(|c| format!("/{}", c.name)).collect::<Vec<_>>().join(" ");
@@ -903,7 +909,7 @@ impl Driver {
         self.t.picker = None;
         if !self.can_load && !self.can_resume {
             let product = &self.info.product;
-            self.t.error(format!("{product} cannot resume sessions over ACP"), None);
+            self.composer.refuse(format!("{product} cannot resume sessions over ACP"), "error");
             return;
         }
         self.previous = self.session.replace(session.id.clone());
@@ -919,11 +925,11 @@ impl Driver {
     fn fork(&mut self) {
         let product = &self.info.product;
         if !self.can_fork {
-            self.t.error(format!("{product} cannot fork sessions over ACP"), None);
+            self.composer.refuse(format!("{product} cannot fork sessions over ACP"), "error");
             return;
         }
         let Some(session) = self.session.clone() else {
-            self.t.error("There is no session to fork yet".to_string(), None);
+            self.composer.refuse("There is no session to fork yet", "error");
             return;
         };
         self.previous = Some(session.clone());
@@ -974,7 +980,7 @@ impl Driver {
         }
         if !self.composer.images.is_empty() && !self.can_image && self.session.is_some() {
             let product = &self.info.product;
-            self.t.error(format!("{product} does not take images over ACP; remove them to send"), None);
+            self.composer.refuse(format!("{product} does not take images over ACP; remove them to send"), "error");
             return;
         }
         // Pastes' placeholders go as what was pasted; a draft kept keeps them.
@@ -1000,8 +1006,10 @@ impl Driver {
                 } else {
                     self.composer.set(&draft);
                     self.composer.images = prompt.images;
-                    self.t
-                        .error(format!("{QUEUE} follow-ups are waiting already; this one stays in the composer"), None);
+                    self.composer.refuse(
+                        format!("{QUEUE} follow-ups are waiting already; this one stays in the composer"),
+                        "warning",
+                    );
                 }
             }
         }
@@ -1035,7 +1043,7 @@ impl Driver {
         match clip {
             Ok(Clip::Text(text)) => self.composer.paste(&text),
             Ok(Clip::Image(..)) if self.composer.images.len() >= MAX_IMAGES => {
-                self.t.error(format!("{MAX_IMAGES} images is as many as one message takes"), None);
+                self.composer.refuse(format!("{MAX_IMAGES} images is as many as one message takes"), "warning");
             }
             Ok(Clip::Image(data, mime)) => {
                 let dims = super::clipboard::png_size(&data);
@@ -1054,7 +1062,7 @@ impl Driver {
                     blob: None,
                 });
             }
-            Err(why) => self.t.entries.push(Entry::Notice(format!("Nothing pasted: {why}"))),
+            Err(why) => self.composer.refuse(format!("Nothing pasted: {why}"), "warning"),
         }
     }
 
@@ -1258,6 +1266,12 @@ impl Driver {
     }
 
     pub fn msg(&mut self, msg: Msg) {
+        self.apply_msg(msg);
+        // A refusal goes once what it was about changed.
+        self.composer.settle_alert();
+    }
+
+    fn apply_msg(&mut self, msg: Msg) {
         match msg {
             // Tern's own send runs what the composer would: a command, or a prompt.
             Msg::Send(text) => {
@@ -1326,6 +1340,7 @@ impl Driver {
                 self.t.queue_paused = false;
             }
             Msg::DismissNotes => self.t.notes.clear(),
+            Msg::DismissAlert => self.composer.dismiss_alert(),
             Msg::OfferImage => crate::update::offer_again(),
             Msg::SeenNotices(seen) => {
                 for key in seen {
@@ -1347,11 +1362,11 @@ impl Driver {
                         blocked.sent = true;
                     }
                 }
-                _ => self.t.error(
+                _ => self.composer.refuse(
                     format!(
                         "sand cannot change the network policy from here; allow {host} with `sbx policy allow network`"
                     ),
-                    None,
+                    "error",
                 ),
             },
             Msg::DismissHost(host) => self.t.blocked.retain(|b| b.host != host),
@@ -1411,6 +1426,12 @@ impl Driver {
     }
 
     pub fn key(&mut self, key: &Key) {
+        self.apply_key(key);
+        // A refusal goes once what it was about changed.
+        self.composer.settle_alert();
+    }
+
+    fn apply_key(&mut self, key: &Key) {
         // Any other key takes back a first press of the exit keys.
         if !is_interrupt(key) && !key.is("ctrl+d") {
             self.t.exit_armed = None;
@@ -1986,7 +2007,8 @@ mod tests {
         assert!(matches!(d.t.entries.last(), Some(Entry::Notice(t)) if t == "Mounting ~/notes:ro…"));
         d.composer.set("/mount");
         d.key(&Key::named("enter"));
-        assert!(matches!(d.t.entries.last(), Some(Entry::Error { .. })));
+        assert!(d.composer.alert().is_some_and(|a| a.text.starts_with("Say which directory")), "said in the composer");
+        assert!(matches!(d.t.entries.last(), Some(Entry::Notice(_))), "not in the chat");
         assert_eq!(d.agent_notes[2], "[sand] The directory ~/x was not mounted: mounting /h/x: declined on the host.");
     }
 
@@ -1999,7 +2021,7 @@ mod tests {
         assert_eq!(d.composer.images.len(), 1);
         assert_eq!((d.composer.images[0].name.as_str(), d.composer.images[0].dims), ("Image 1", Some((640, 480))));
         d.command(Command::Pasted(Err("the clipboard is empty".into())));
-        assert!(matches!(d.t.entries.last(), Some(Entry::Notice(t)) if t.contains("empty")));
+        assert!(d.composer.alert().is_some_and(|a| a.text.contains("empty") && a.tone == "warning"));
         // Text on the clipboard pastes as text, beside the image.
         d.command(Command::Pasted(Ok(Clip::Text("hi\r\n".into()))));
         assert_eq!((d.composer.draft.as_str(), d.composer.images.len()), ("hi\n", 1));
@@ -2095,10 +2117,36 @@ mod tests {
     }
 
     #[test]
+    fn a_refusal_shows_in_the_composer_until_what_it_was_about_changes() {
+        let mut d = working();
+        d.can_image = true;
+        for _ in 0..=MAX_IMAGES {
+            d.command(Command::Pasted(Ok(Clip::Image(b"png!".to_vec(), "image/png"))));
+        }
+        let entries = d.t.entries.len();
+        assert!(d.composer.alert().is_some_and(|a| a.text.contains("as many as one message takes")));
+        // The same refusal again stays one; nothing goes into the chat.
+        d.command(Command::Pasted(Ok(Clip::Image(b"png!".to_vec(), "image/png"))));
+        assert_eq!(d.t.entries.len(), entries);
+        // Taking out an image answers it.
+        let id = d.composer.images[0].id;
+        d.msg(Msg::RemoveImage(id));
+        assert!(d.composer.alert().is_none());
+
+        // Typing puts it away too, and so does its ✕.
+        d.command(Command::Pasted(Err("the clipboard is empty".into())));
+        d.msg(Msg::Edit { from: 0, to: 0, text: "x".into(), cursor: 1, len: 0 });
+        assert!(d.composer.alert().is_none());
+        d.command(Command::Pasted(Err("the clipboard is empty".into())));
+        d.msg(Msg::DismissAlert);
+        assert!(d.composer.alert().is_none());
+    }
+
+    #[test]
     fn fork_goes_on_in_a_copy_and_keeps_the_conversation() {
         let mut d = working();
         type_and_send(&mut d, "/fork");
-        assert!(matches!(d.t.entries.last(), Some(Entry::Error { .. })), "only an agent that can fork");
+        assert!(d.composer.alert().is_some_and(|a| a.text.contains("cannot fork")), "only an agent that can fork");
         assert_eq!(d.session.as_deref(), Some("S"));
 
         d.can_fork = true;

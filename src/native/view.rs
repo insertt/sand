@@ -19,7 +19,7 @@ use tern_sdk::ui::{
 };
 
 use super::commands::{self, SlashCommand};
-use super::composer::Composer;
+use super::composer::{Alert, Composer};
 use super::files;
 use super::git::{DiffBody, FileDiff, Git};
 use super::model::{
@@ -346,6 +346,20 @@ pub const STYLE: &str = r#"
 	padding: 0 4px !important;
 	box-sizing: border-box;
 }
+/* A refusal of what was just tried, at the composer's top in its tone. */
+.sf-row[data-role='sand.composer.alert'] {
+	margin-bottom: 8px;
+	padding: 4px 4px 4px 10px;
+	border-radius: 8px;
+	background: color-mix(in srgb, var(--tc) 12%, transparent);
+	box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--tc) 30%, transparent);
+	font: 12.5px/1.4 var(--sans);
+	animation: sand-alert-in 160ms ease-out;
+}
+.sf-row[data-role='sand.composer.alert'] > .sf-text { color: var(--t1); }
+@keyframes sand-alert-in {
+	from { opacity: 0; transform: translateY(4px); }
+}
 /* A tool waiting for permission, over the editor as omp asks: set apart from it by a hairline. */
 .sf-col[data-role='sand.approval'] {
 	padding: 2px 0 10px;
@@ -442,6 +456,8 @@ pub enum Msg {
     QueueContinue,
     QueueDiscard,
     DismissNotes,
+    /// The refusal at the composer's top put away.
+    DismissAlert,
     /// A pasted image taken out of the next message, by its id.
     RemoveImage(u64),
     /// An image shown full size over the session, and that closed.
@@ -2118,6 +2134,9 @@ fn composer_node(t: &Transcript, composer: &Composer, info: &Info) -> Node<Msg> 
         _ => editor,
     };
     let mut col = ui::col().key("composer").role("sand.composer");
+    if let Some(alert) = composer.alert() {
+        col = col.child(composer_alert(alert));
+    }
     if let Some(node) = t.permission.as_ref().and_then(|p| approval(t, p)) {
         col = col.child(node);
     }
@@ -2125,6 +2144,22 @@ fn composer_node(t: &Transcript, composer: &Composer, info: &Info) -> Node<Msg> 
         col = col.child(attachments("images", &composer.images, true));
     }
     col.child(editor).child(bar(t, info)).child(facts(t, info)).into()
+}
+
+/// What was just tried in the composer and refused, at its top where the
+/// eye already is: a tinted line in the refusal's tone, and its ✕.
+fn composer_alert(alert: &Alert) -> Node<Msg> {
+    let icon = if alert.tone == "error" { "x-circle" } else { "warn" };
+    ui::row()
+        .key("alert")
+        .role("sand.composer.alert")
+        .tone(alert.tone)
+        .gap("sm")
+        .align("center")
+        .child(ui::icon(icon).tone(alert.tone).key("i"))
+        .child(ui::text(alert.text.clone()).key("t").prop("wrap", "word").grow(1.0))
+        .child(ui::button("✕").key("dismiss").variant("quiet").size("sm").title("Dismiss").on_click(Msg::DismissAlert))
+        .into()
 }
 
 /// The tool waiting for permission, asked as omp asks it: over the editor,
