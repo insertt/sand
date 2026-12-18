@@ -77,18 +77,16 @@ impl Sbx {
         Self { bin: OsString::from(bin), interactive: false }
     }
 
-    /// The wrapper every command starts from: it makes sure sbx is signed in
-    /// first, so that a missing or expired login is dealt with up front rather
-    /// than by whichever sbx call happens to run into it.
+    /// Handle pending sbx restarts and expired logins before running a command.
     pub fn connect(interactive: bool) -> Result<Self> {
         Ok(Self::connect_listing(interactive)?.0)
     }
 
-    /// Like `connect`, also returning the sandboxes the login probe listed
+    /// Like `connect`, also returning the sandboxes the initial probe listed
     /// (`None` when it did not succeed), which saves a second `sbx ls`.
     pub fn connect_listing(interactive: bool) -> Result<(Self, Option<Vec<String>>)> {
         let sbx = Self::new(interactive);
-        let listed = sbx.ensure_signed_in()?;
+        let listed = sbx.ensure_ready()?;
         Ok((sbx, listed))
     }
 
@@ -99,21 +97,29 @@ impl Sbx {
     }
 
     /// For a session whose sandbox another sand session has just set up, and
-    /// so signed in for: it skips the login probe.
+    /// so signed in for: it skips the initial probe.
     pub fn prepared(interactive: bool) -> Self {
         Self::new(interactive)
     }
 
-    /// Runs `sbx login` when sbx reports that the user is not signed in or that
-    /// the login expired. `sbx ls` is the probe: cheap, and it needs a login.
-    /// Any other failure is left to the command that runs into it. Returns the
-    /// sandboxes `sbx ls` listed when it succeeded.
-    fn ensure_signed_in(&self) -> Result<Option<Vec<String>>> {
-        let output = Command::new(&self.bin)
-            .args(["ls", "-q"])
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|e| self.spawn_error(e))?;
+    /// Probe with `sbx ls` and reuse its listing. Leave unrelated failures to
+    /// the command that runs into them.
+    fn ensure_ready(&self) -> Result<Option<Vec<String>>> {
+        let mut output = self.output(args!["ls", "-q"])?;
+        if needs_restart(&output) {
+            // Let sbx warn about stopping all sandboxes and ask for consent.
+            // Recheck once in case declining the prompt returned success.
+            let hint = "Docker Sandboxes was updated and needs a daemon restart. \
+                        Restarting stops all running sandboxes. \
+                        Run `sbx` in a terminal to confirm the restart, then retry sand.";
+            if !self.can_prompt() || !self.interact(args![])?.success() {
+                bail!("{hint}");
+            }
+            output = self.output(args!["ls", "-q"])?;
+            if needs_restart(&output) {
+                bail!("{hint}");
+            }
+        }
         if output.status.success() {
             return Ok(Some(parse_list(&String::from_utf8_lossy(&output.stdout))));
         }
@@ -135,7 +141,7 @@ impl Sbx {
         Ok(None)
     }
 
-    /// Whether a command may prompt the user: sbx login opens a browser and waits on the terminal.
+    /// Whether a setup command may prompt the user.
     fn can_prompt(&self) -> bool {
         self.interactive && io::stdin().is_terminal() && io::stderr().is_terminal()
     }
@@ -377,6 +383,16 @@ impl Drop for KeepAlive {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+/// With stdin closed, sbx can report the declined prompt as the error.
+fn needs_restart(output: &Output) -> bool {
+    [&output.stdout, &output.stderr].iter().any(|stream| {
+        let text = String::from_utf8_lossy(stream).to_ascii_lowercase();
+        text.contains("docker sandboxes has been updated and needs to restart")
+            || text.contains("daemon restart declined by user")
+            || (!output.status.success() && text.contains("sbx daemon restart"))
+    })
 }
 
 /// Whether a failed sbx command failed because the user is not signed in. sbx

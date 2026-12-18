@@ -51,6 +51,10 @@ itself.
 Requires the `sbx` CLI (signed in with `sbx login`; when the login is missing or
 expired, `sand` runs `sbx login` for you if it has a terminal).
 
+After an `sbx` update, `sand` shows the Docker Sandboxes restart prompt if
+required. Restarting stops **all running sandboxes**. For noninteractive
+sessions, run `sbx` in a terminal to confirm the restart, then retry `sand`.
+
 Prebuilt executables for Linux, macOS and Windows are attached to every
 [release](https://github.com/insertt/sand/releases). The install scripts
 download the one for your platform and verify its checksum.
