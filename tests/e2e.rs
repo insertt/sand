@@ -786,7 +786,7 @@ fn sbx_update_requires_explicit_restart_without_a_terminal() {
     for args in [&["codex", ".", "--native"][..], &["status"]] {
         let err = env.fails(args);
         assert!(err.contains("daemon restart") && err.contains("stops all running sandboxes"), "{err}");
-        assert!(err.contains("Run `sbx`") && !err.contains("sbx login"), "{err}");
+        assert!(err.contains("Run `sbx daemon restart`") && !err.contains("sbx login"), "{err}");
         assert_eq!(env.take_log(), ["ls -q"]);
         // Also recognize a noninteractive CLI that only prints the restart command.
         fs::write(env.fake.join("restart-hint"), "").unwrap();

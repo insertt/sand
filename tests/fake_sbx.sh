@@ -9,19 +9,17 @@ printf '%s\n' "$*" >> "$root/log"
 cmd="${1:-}"
 [ $# -gt 0 ] && shift
 
+if [ "$cmd" = daemon ] && [ "${1:-}" = restart ]; then
+  rm -f "$root/restart-needed"
+  exit 0
+fi
 if [ -e "$root/restart-needed" ]; then
   if [ -e "$root/restart-hint" ]; then
     echo "CLI v0.57.0 ≠ daemon v0.55.2; run sbx daemon restart"
     exit 1
   fi
   echo "warning: Docker Sandboxes has been updated and needs to restart; all running sandboxes will be stopped" >&2
-  printf 'Restart now? (y/N) ' >&2
-  if read -r answer && [ "$answer" = y ]; then
-    rm "$root/restart-needed"
-  else
-    exit 1
-  fi
-  [ -n "$cmd" ] || exit 0
+  exit 1
 fi
 
 case "$cmd" in
