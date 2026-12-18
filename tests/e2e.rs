@@ -780,6 +780,20 @@ fn mcp_servers_needing_auth_are_not_authorized_without_a_terminal() {
 }
 
 #[test]
+fn sbx_update_requires_explicit_restart_without_a_terminal() {
+    let env = Env::new();
+    fs::write(env.fake.join("restart-needed"), "").unwrap();
+    for args in [&["codex", ".", "--native"][..], &["status"]] {
+        let err = env.fails(args);
+        assert!(err.contains("daemon restart") && err.contains("stops all running sandboxes"), "{err}");
+        assert!(err.contains("Run `sbx`") && !err.contains("sbx login"), "{err}");
+        assert_eq!(env.take_log(), ["ls -q"]);
+        // Also recognize a noninteractive CLI that only prints the restart command.
+        fs::write(env.fake.join("restart-hint"), "").unwrap();
+    }
+}
+
+#[test]
 fn expired_sbx_login_is_reported_without_a_terminal() {
     let env = Env::new();
     fs::write(env.fake.join("logged-out"), "").unwrap();
