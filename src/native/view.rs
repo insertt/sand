@@ -271,9 +271,9 @@ pub const STYLE: &str = r#"
 }
 /* Its panel: the agent's modes and host access side by side, each a column
    under a small head, its choices 28px rows with a dot at the one in force. */
-.sf-overlay.sf[data-role='sand.access'] { width: auto !important; min-width: 0 !important; max-width: none !important; }
-.sf-row[data-role='sand.access.columns'] { gap: 6px; padding: 2px; }
-.sf-col[data-role='sand.access.column'] { flex: none; gap: 1px; min-width: 170px; }
+/* Tern sizes the card (`md`): the columns share its width, never past it. */
+.sf-row[data-role='sand.access.columns'] { gap: 6px; padding: 2px; min-width: 0; box-sizing: border-box; }
+.sf-col[data-role='sand.access.column'] { flex: 1 1 0; gap: 1px; min-width: 0; }
 .sf-col[data-role='sand.access.column'] + .sf-col[data-role='sand.access.column'] {
 	padding-left: 6px;
 	box-shadow: inset 1px 0 0 var(--l1);
@@ -285,12 +285,15 @@ pub const STYLE: &str = r#"
 	height: 28px;
 	padding: 0 10px 0 8px;
 	border-radius: 6px;
+	min-width: 0;
 	font: 13px/1 var(--sans);
 	white-space: pre;
 	color: var(--t2);
 	cursor: pointer;
 	transition: background-color 0.15s var(--ease), color 0.15s var(--ease);
 }
+/* A label too long for its column ends in an ellipsis, inside the card. */
+.sf-row.sf[data-role='sand.access.choice'] > .sf-text.sf { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .sf-row.sf[data-role='sand.access.choice']:hover { background: var(--fill-2); color: var(--t1); transition-duration: 0s; }
 .sf-row.sf[data-role='sand.access.choice'][data-tone] { color: var(--t1); }
 .sf[data-role='sand.access.dot'] { flex: none; width: 8px; font-size: 8px; color: var(--accent); }
@@ -843,7 +846,8 @@ fn access_button(t: &Transcript) -> Node<Msg> {
 
 /// The permissions' panel, over the shield: the agent's modes at the left,
 /// host access at the right, each a column of choices with a dot at the
-/// one in force. It stays open to set both; a click outside or Esc closes it.
+/// one in force. It stays open to set both; a click outside, Esc, or any
+/// other control of the composer closes it.
 fn access_panel(t: &Transcript) -> Node<Msg> {
     let choice = |key: String, label: &str, on: bool, title: Option<&str>, msg: Msg| -> Node<Msg> {
         let dot = ui::text(if on { "●" } else { "" }).key("dot").role("sand.access.dot");
@@ -874,7 +878,7 @@ fn access_panel(t: &Transcript) -> Node<Msg> {
         .into_iter()
         .map(|(value, name)| {
             let on = current.as_deref() == Some(value.as_str());
-            choice(format!("m-{value}"), &name, on, None, Msg::Pick(Setting::Mode, value))
+            choice(format!("m-{value}"), &name, on, Some(&name), Msg::Pick(Setting::Mode, value))
         })
         .collect();
     if modes.is_empty() {
@@ -892,7 +896,8 @@ fn access_panel(t: &Transcript) -> Node<Msg> {
         .key("access")
         .role("sand.access")
         .anchor(ui::Anchor::Node { id: ACCESS.to_string(), above: true })
-        .size("sm")
+        // Wide enough for both columns side by side: `sm` cut the host's.
+        .size("md")
         .actions(ui::Actions::new().outside("close"))
         .on_action("close", Msg::AccessMenu(false))
         .child(
@@ -2671,6 +2676,9 @@ fn chip(t: &Transcript, key: &str, role: &str, harness: &str, text: &str, label:
             if let Some(active) = active {
                 select = select.active(active);
             }
+        } else {
+            // Opened, it closes the permissions' panel, as every chip of the bar does.
+            select = select.on_toggle(|_| Msg::AccessMenu(false));
         }
         if tone == "warning" { select.tone(tone).into() } else { select.into() }
     } else {
@@ -2851,7 +2859,9 @@ fn sandbox_menu(t: &Transcript, info: &Info) -> Node<Msg> {
             Some(host) => format!("{api} · {host}"),
             None => api.to_string(),
         }))
-        .item(ui::MenuEntry::header("Mounts"));
+        .item(ui::MenuEntry::header("Mounts"))
+        // Opened, it closes the permissions' panel, as every chip of the bar does.
+        .on_toggle(|_| Msg::AccessMenu(false));
     if let Some((text, _)) = state {
         menu = menu.text(text.to_string());
     }
@@ -3120,9 +3130,12 @@ fn notices_menu(notices: &[Notice]) -> Node<Msg> {
         menu = menu.text(notices.len().to_string());
     }
     let unseen: Vec<String> = notices.iter().filter(|n| n.pressing).map(|n| n.seen.to_string()).collect();
-    if !unseen.is_empty() {
-        menu = menu.on_toggle(move |_| Msg::SeenNotices(unseen.clone()));
-    }
+    // Opened, it closes the permissions' panel too (see `Driver::apply_msg`).
+    menu = if unseen.is_empty() {
+        menu.on_toggle(|_| Msg::AccessMenu(false))
+    } else {
+        menu.on_toggle(move |_| Msg::SeenNotices(unseen.clone()))
+    };
     if notices.is_empty() {
         menu = menu.item(ui::MenuItem::new("none", "Nothing new").icon("check").disabled(true));
     }
@@ -3185,6 +3198,8 @@ fn mcp_menu(mcp: &[McpStatus]) -> Node<Msg> {
         .prop("size", "sm")
         .prop("caret", true)
         .prop("items", items)
+        // Opened, it closes the permissions' panel, as every chip of the bar does.
+        .on_toggle(|_| Msg::AccessMenu(false))
 }
 
 /// The composer's bar, as omp's: the model, effort and mode pickers and the

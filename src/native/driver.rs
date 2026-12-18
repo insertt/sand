@@ -1289,6 +1289,18 @@ impl Driver {
     }
 
     fn apply_msg(&mut self, msg: Msg) {
+        // Tern runs the panel's `outside` only for presses outside the
+        // composer: any other control the person uses, a chip of the bar
+        // included, closes it here, so what that control opens shows. The
+        // panel's own choices, and typing, leave it open.
+        if self.t.access
+            && !matches!(
+                msg,
+                Msg::AccessMenu(_) | Msg::HostAccess(_) | Msg::Pick(Setting::Mode, _) | Msg::Edit { .. } | Msg::Focus
+            )
+        {
+            self.t.access = false;
+        }
         match msg {
             // Tern's own send runs what the composer would: a command, or a prompt.
             Msg::Send(text) => {
@@ -2124,6 +2136,25 @@ mod tests {
         d.key(&Key::named("escape"));
         assert!(!d.t.access);
         d.msg(Msg::HostAccess(None));
+    }
+
+    #[test]
+    fn another_control_of_the_composer_closes_the_permissions_panel() {
+        let mut d = working();
+        d.msg(Msg::AccessMenu(true));
+        d.msg(Msg::Pick(Setting::Mode, "default".into()));
+        assert!(d.t.access, "its own choices keep it open");
+        // A chip of the bar: Tern sends no `outside` for it, but what it opens shows.
+        d.msg(Msg::ShowUsage);
+        assert!(!d.t.access && d.t.usage);
+        d.msg(Msg::CloseUsage);
+        d.msg(Msg::AccessMenu(true));
+        d.msg(Msg::ModelMenu(true));
+        assert!(!d.t.access);
+        // A menu of the bar opening says so with its toggle.
+        d.msg(Msg::AccessMenu(true));
+        d.msg(Msg::AccessMenu(false));
+        assert!(!d.t.access);
     }
 
     #[test]
