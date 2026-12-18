@@ -223,8 +223,14 @@ pub const STYLE: &str = r#"
 .sf-row.sf[data-role='sand.composer.effort'] > .sf-effort.sf { flex: none; width: 13px; height: 13px; pointer-events: none; }
 /* Its panel: a row per level, led by that level's ring as the chip's, the
    one in force highlighted. */
+/* The role is on the node that covers the layer; Tern sizes its card
+   (`.sf-overlay.sz-sm .sf-ov-card`, 320px). Here the card is as wide as
+   its widest level. */
+.sf-overlay.sf[data-role='sand.effort'] > .sf-ov-card { width: max-content; }
 .sf-col[data-role='sand.effort.levels'] { gap: 1px; padding: 2px; }
+/* Every row as wide as the widest, so each highlight spans the card. */
 .sf-row.sf[data-role='sand.effort.choice'] {
+	align-self: stretch;
 	gap: 10px;
 	height: 30px;
 	padding: 0 12px 0 10px;
@@ -273,9 +279,13 @@ pub const STYLE: &str = r#"
 }
 /* Its panel: the agent's modes and host access side by side, each a column
    under a small head, its choices 28px rows with a dot at the one in force. */
-/* Tern sizes the card (`md`): the columns share its width, never past it. */
+/* The card (Tern's `.sf-ov-card`, inside the node with the role) as wide as
+   the two columns, not Tern's `md` 480px; Tern keeps it inside the pane. */
+.sf-overlay.sf[data-role='sand.access'] > .sf-ov-card { width: max-content; }
 .sf-row[data-role='sand.access.columns'] { gap: 6px; padding: 2px; min-width: 0; box-sizing: border-box; }
-.sf-col[data-role='sand.access.column'] { flex: 1 1 0; gap: 1px; min-width: 0; }
+/* Each column as wide as its longest choice (narrower only in a narrow pane),
+   both as tall as the taller, so the rule between them runs the card's height. */
+.sf-col[data-role='sand.access.column'] { flex: 0 1 auto; gap: 1px; min-width: 0; }
 .sf-col[data-role='sand.access.column'] + .sf-col[data-role='sand.access.column'] {
 	padding-left: 6px;
 	box-shadow: inset 1px 0 0 var(--l1);
@@ -912,7 +922,7 @@ fn access_panel(t: &Transcript) -> Node<Msg> {
             ui::row()
                 .key("columns")
                 .role("sand.access.columns")
-                .align("start")
+                .align("stretch")
                 .child(column("agent", "Agent permissions", modes))
                 .child(column("host", "Host access", hosts)),
         )
