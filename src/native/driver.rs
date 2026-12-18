@@ -1301,6 +1301,10 @@ impl Driver {
         {
             self.t.access = false;
         }
+        // So does the efforts' panel; a pick in it closes it too.
+        if self.t.effort_menu && !matches!(msg, Msg::EffortMenu(_) | Msg::Edit { .. } | Msg::Focus) {
+            self.t.effort_menu = false;
+        }
         match msg {
             // Tern's own send runs what the composer would: a command, or a prompt.
             Msg::Send(text) => {
@@ -1454,6 +1458,7 @@ impl Driver {
             Msg::ShowChanges => self.show_changes(),
             Msg::CloseChanges => self.t.changes = None,
             Msg::AccessMenu(open) => self.t.access = open,
+            Msg::EffortMenu(open) => self.t.effort_menu = open,
             Msg::ShowUsage => self.t.usage = true,
             Msg::CloseUsage => self.t.usage = false,
             Msg::Suggest(prompt) => {
@@ -1492,6 +1497,11 @@ impl Driver {
         // The permissions' panel takes only Esc: the keys still type.
         if self.t.access && key.is("escape") {
             self.t.access = false;
+            return;
+        }
+        // So does the efforts' panel.
+        if self.t.effort_menu && key.is("escape") {
+            self.t.effort_menu = false;
             return;
         }
         // So is the usage panel.
@@ -2136,6 +2146,22 @@ mod tests {
         d.key(&Key::named("escape"));
         assert!(!d.t.access);
         d.msg(Msg::HostAccess(None));
+    }
+
+    #[test]
+    fn the_efforts_panel_closes_on_a_pick_esc_or_another_control() {
+        let mut d = working();
+        d.msg(Msg::EffortMenu(true));
+        d.msg(Msg::Pick(Setting::Effort, "high".into()));
+        assert!(!d.t.effort_menu, "a pick closes it");
+        d.msg(Msg::EffortMenu(true));
+        d.key(&Key::named("escape"));
+        assert!(!d.t.effort_menu);
+        d.msg(Msg::EffortMenu(true));
+        d.msg(Msg::AccessMenu(true));
+        assert!(!d.t.effort_menu && d.t.access, "one panel at a time");
+        d.msg(Msg::EffortMenu(true));
+        assert!(d.t.effort_menu && !d.t.access);
     }
 
     #[test]

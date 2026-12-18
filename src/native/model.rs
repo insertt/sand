@@ -616,6 +616,8 @@ pub struct Transcript {
     pub usage: bool,
     /// The permissions' panel the shield opens, while open.
     pub access: bool,
+    /// The efforts' panel the effort's ring opens, while open.
+    pub effort_menu: bool,
     /// A session being resumed: the working line says so until the agent answers.
     pub resuming: Option<String>,
     /// A first press of an exit key (when, and which), waiting for the second.
@@ -672,6 +674,7 @@ impl Default for Transcript {
             changes: None,
             usage: false,
             access: false,
+            effort_menu: false,
             resuming: None,
             exit_armed: None,
             model: None,

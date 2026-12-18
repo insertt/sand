@@ -205,9 +205,8 @@ pub const STYLE: &str = r#"
 	margin-left: -1px;
 	color: var(--t3);
 }
-/* The effort: Tern's ring, 13px, leading the model's pill; its picker's
-   button lies over it, unseen, so a click on the ring opens the efforts.
-   Hovered, a --l2 halo as omp's. */
+/* The effort: Tern's ring, 13px, leading the model's pill; a click on it
+   opens the efforts' panel. Hovered or open, a --l2 halo as omp's. */
 .sf-row.sf[data-role='sand.composer.effort'] {
 	position: relative;
 	flex: none;
@@ -219,23 +218,26 @@ pub const STYLE: &str = r#"
 	cursor: pointer;
 	transition: box-shadow 0.15s var(--ease);
 }
-.sf-row.sf[data-role='sand.composer.effort']:hover { box-shadow: 0 0 0 3px var(--l2); transition-duration: 0s; }
+.sf-row.sf[data-role='sand.composer.effort']:is(:hover, [data-tone]) { box-shadow: 0 0 0 3px var(--l2); transition-duration: 0s; }
 .sf-row.sf[data-role='sand.composer.effort']:hover .sf-eff .track { stroke: var(--l4); }
 .sf-row.sf[data-role='sand.composer.effort'] > .sf-effort.sf { flex: none; width: 13px; height: 13px; pointer-events: none; }
-.sf-row.sf[data-role='sand.composer.effort'] > :not(.sf-effort) {
-	position: absolute !important;
-	inset: -4px;
-	height: auto !important;
-	margin: 0;
-}
-.sf-row.sf[data-role='sand.composer.effort'] > :not(.sf-effort) > .sf-select-btn,
-.sf-row.sf[data-role='sand.composer.effort'] > .sf-row.sf:not(.sf-effort) {
-	width: 100%;
-	height: 100%;
-	padding: 0;
-	opacity: 0;
+/* Its panel: a row per level, led by that level's ring as the chip's, the
+   one in force highlighted. */
+.sf-col[data-role='sand.effort.levels'] { gap: 1px; padding: 2px; }
+.sf-row.sf[data-role='sand.effort.choice'] {
+	gap: 10px;
+	height: 30px;
+	padding: 0 12px 0 10px;
+	border-radius: 6px;
+	font: 13px/1 var(--sans);
+	white-space: pre;
+	color: var(--t2);
 	cursor: pointer;
+	transition: background-color 0.15s var(--ease), color 0.15s var(--ease);
 }
+.sf-row.sf[data-role='sand.effort.choice'] > .sf-effort.sf { flex: none; width: 14px; height: 14px; }
+.sf-row.sf[data-role='sand.effort.choice']:hover { background: var(--fill-2); color: var(--t1); transition-duration: 0s; }
+.sf-row.sf[data-role='sand.effort.choice'][data-tone] { background: var(--fill-3); color: var(--t1); }
 /* The permissions: a shield, a 24px ringed disc centred on the bar; amber,
    tinted, while the agent or host actions ask less. */
 .sf-button.sf[data-role='sand.composer.access'] {
@@ -541,6 +543,8 @@ pub const EDITOR: &str = "dock.composer.input";
 const COMPOSER: &str = "dock.composer";
 /// The permissions' shield, which its panel floats over.
 const ACCESS: &str = "dock.composer.bar.access";
+/// The effort's ring in the model's pill, which its panel floats over.
+const EFFORT: &str = "dock.composer.bar.model.effort";
 
 /// Lines of context around a change in a diff.
 const CONTEXT: usize = 3;
@@ -617,6 +621,8 @@ pub enum Msg {
     Confirm(usize, super::ConfirmAnswer),
     /// The permissions' panel opened (`true`) or closed.
     AccessMenu(bool),
+    /// The effort's panel opened (`true`) or closed.
+    EffortMenu(bool),
     /// Host access picked in the permissions' panel: ask first (`None`), or
     /// approve without asking, commands in a Tern pane or not.
     HostAccess(Option<bool>),
@@ -754,6 +760,9 @@ fn floating(t: &Transcript, composer: &Composer, info: &Info) -> Vec<Node<Msg>> 
     if t.access {
         return vec![access_panel(t)];
     }
+    if t.effort_menu {
+        return vec![effort_panel(t)];
+    }
     if t.usage {
         return vec![usage_panel(t, info)];
     }
@@ -808,8 +817,7 @@ fn floating(t: &Transcript, composer: &Composer, info: &Info) -> Vec<Node<Msg>> 
 fn model_chip(t: &Transcript, info: &Info) -> Node<Msg> {
     let mut pill = ui::row().key("model").role("sand.composer.model").prop("composerPart", "model").align("center");
     if let Some(effort) = info.effort(t) {
-        let effort = chip(t, "effort", "sand.composer.effort", &info.harness, effort, "Effort", Setting::Effort);
-        pill = pill.child(effort.prop("composerPart", "effort"));
+        pill = pill.child(effort_chip(t, effort).prop("composerPart", "effort"));
     }
     let model = chip(t, "pick", "sand.composer.model.pick", &info.harness, info.model(t), "Model", Setting::Model);
     pill.child(model).into()
@@ -2636,12 +2644,9 @@ fn chip(t: &Transcript, key: &str, role: &str, harness: &str, text: &str, label:
         (Setting::Mode, Some(mode)) if mode != "default" => "warning",
         _ => "accent",
     };
-    // The model leads with its maker's logo; the effort with Tern's ring, below.
-    let effort = setting == Setting::Effort;
+    // The model leads with its maker's logo.
     let is_model = setting == Setting::Model;
-    let (outer_key, outer_role) = (key, role);
-    let (key, role) = if effort { ("v", "sand.composer.effort.pick") } else { (key, role) };
-    let inner: Node<Msg> = if choices.len() > 1 {
+    if choices.len() > 1 {
         // The model's menu searches: Tern draws the search line, sand filters.
         let search = setting == Setting::Model;
         let total = choices.len();
@@ -2689,25 +2694,76 @@ fn chip(t: &Transcript, key: &str, role: &str, harness: &str, text: &str, label:
         }
         let row = row.child(ui::text(text.to_string()).key("t"));
         if tone == "warning" { row.tone(tone).into() } else { row.into() }
-    };
-    if !effort {
-        return inner;
     }
-    // A select's options take only named icons, so the ring is a node of its
-    // own: laid over the start of the picker's pill (see STYLE), which stays
-    // one button, hovered and clicked whole as the model's is.
-    let level = match text.to_lowercase().replace(['-', ' ', '_'], "").as_str() {
-        "extrahigh" | "veryhigh" => "xhigh".to_string(),
-        "none" => "off".to_string(),
-        level => level.to_string(),
-    };
-    ui::row()
-        .key(outer_key)
-        .role(outer_role)
-        .gap("sm")
+}
+
+/// Tern's effort level for an effort as the agent names it: `Xhigh`, `extra
+/// high` and `x-high` are `xhigh`, `none` is `off`; one Tern has no ring for
+/// (the agent's `default`) is `auto`.
+fn effort_level(name: &str) -> &'static str {
+    match name.to_lowercase().replace(['-', ' ', '_'], "").as_str() {
+        "off" | "none" => "off",
+        "minimal" => "minimal",
+        "low" => "low",
+        "medium" => "medium",
+        "high" => "high",
+        "xhigh" | "extrahigh" | "veryhigh" => "xhigh",
+        "max" | "maximum" => "max",
+        "persistent" => "persistent",
+        _ => "auto",
+    }
+}
+
+/// The effort: Tern's ring, filled as far as the level goes, leading the
+/// model's pill. With levels to pick, a click opens `effort_panel` over it,
+/// whose rows show each level's ring as this one does (a select's options
+/// take only named icons, and Tern has none for the ring).
+fn effort_chip(t: &Transcript, text: &str) -> Node<Msg> {
+    let (choices, _) = t.choices(Setting::Effort);
+    let ring = ui::row()
+        .key("effort")
+        .role("sand.composer.effort")
         .align("center")
-        .child(ui::effort(level.as_str()).key("ring"))
-        .child(inner)
+        .child(ui::effort(effort_level(text)).key("ring"));
+    if choices.len() > 1 {
+        let ring = ring.title(format!("Effort: {text} · click to change")).on_click(Msg::EffortMenu(!t.effort_menu));
+        if t.effort_menu { ring.tone("accent").into() } else { ring.into() }
+    } else {
+        ring.title(format!("Effort: {text}")).into()
+    }
+}
+
+/// The efforts the agent offers, over the ring: each a row led by its own
+/// ring, the one in force highlighted. A pick, a click outside or Esc closes it.
+fn effort_panel(t: &Transcript) -> Node<Msg> {
+    let (choices, current) = t.choices(Setting::Effort);
+    let rows: Vec<Node<Msg>> = choices
+        .into_iter()
+        .map(|(value, name)| {
+            // The agent's value names the level more surely than its label.
+            let level = match effort_level(&value) {
+                "auto" => effort_level(&name),
+                level => level,
+            };
+            let row = ui::row()
+                .key(format!("e-{value}"))
+                .role("sand.effort.choice")
+                .align("center")
+                .title(name.clone())
+                .child(ui::effort(level).key("ring"))
+                .child(ui::text(name).key("t").prop("wrap", "none"))
+                .on_click(Msg::Pick(Setting::Effort, value.clone()));
+            if current.as_deref() == Some(value.as_str()) { row.tone("accent").into() } else { row.into() }
+        })
+        .collect();
+    ui::overlay()
+        .key("effort")
+        .role("sand.effort")
+        .anchor(ui::Anchor::Node { id: EFFORT.to_string(), above: true })
+        .size("sm")
+        .actions(ui::Actions::new().outside("close"))
+        .on_action("close", Msg::EffortMenu(false))
+        .child(ui::col().key("levels").role("sand.effort.levels").children(rows))
         .into()
 }
 
@@ -3829,16 +3885,59 @@ mod tests {
         assert_eq!((model["options"].as_array().map(Vec::len), model["active"].as_str()), (Some(1), Some("opus")));
         t.model_menu = None;
         let v = view(&t, &Composer::default(), &info());
-        let picker = |role: &str| find(region(&v, 1), role).unwrap().props().clone();
-        // The effort is a picker as the model is, under Tern's ring; it does not search.
+        // The effort is Tern's ring alone; with levels to pick, a click opens their panel.
         let effort = find(region(&v, 1), "sand.composer.effort").unwrap();
+        assert_eq!(effort.child_nodes().len(), 1);
         assert_eq!(effort.child_nodes()[0].props()["level"], "low");
-        let pick = picker("sand.composer.effort.pick");
-        assert_eq!((pick["value"].as_str(), pick["variant"].as_str()), (Some("low"), Some("quiet")));
-        assert_eq!(pick["options"][1], json!({"value": "max", "label": "max"}));
-        assert!(pick.get("search").is_none());
+        assert!(find(region(&v, 1), "sand.composer.effort.pick").is_none(), "no select of its own");
         let composer = find(region(&v, 1), "sand.composer").unwrap();
         assert!(composer.child_nodes()[0].props().get("readonly").is_none());
+    }
+
+    #[test]
+    fn the_efforts_panel_leads_each_level_with_its_ring() {
+        let mut t = Transcript::default();
+        t.turn = Turn::Idle;
+        t.set_options(&json!([
+            {"id": "effort", "category": "thought_level", "currentValue": "medium",
+             "options": [{"value": "default", "name": "Default"}, {"value": "low", "name": "Low"},
+                         {"value": "medium", "name": "Medium"}, {"value": "xhigh", "name": "Xhigh"},
+                         {"value": "max", "name": "Max"}]}]));
+        let v = view(&t, &Composer::default(), &info());
+        assert!(region(&v, 2).iter().all(|n| n.props()["role"] != "sand.effort"), "closed at first");
+
+        t.effort_menu = true;
+        let v = view(&t, &Composer::default(), &info());
+        let panel = &region(&v, 2)[0];
+        assert_eq!(panel.props()["role"], "sand.effort");
+        assert_eq!(panel.props()["anchor"], json!({"node": EFFORT, "side": "above"}));
+        assert_eq!(panel.props()["actions"]["outside"], "close");
+        let rows = find(panel.child_nodes(), "sand.effort.levels").unwrap().child_nodes();
+        let shown: Vec<(&str, &str, bool)> = rows
+            .iter()
+            .map(|r| {
+                let c = r.child_nodes();
+                assert_eq!(c[0].kind(), "effort");
+                (
+                    c[0].props()["level"].as_str().unwrap(),
+                    c[1].props()["text"].as_str().unwrap(),
+                    r.props().get("tone").is_some(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                ("auto", "Default", false),
+                ("low", "Low", false),
+                ("medium", "Medium", true),
+                ("xhigh", "Xhigh", false),
+                ("max", "Max", false)
+            ]
+        );
+        // The ring in the pill says it is open.
+        assert_eq!(find(region(&v, 1), "sand.composer.effort").unwrap().props()["tone"], "accent");
+        assert_eq!(effort_level("Extra High"), "xhigh");
     }
 
     #[test]
