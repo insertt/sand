@@ -107,17 +107,23 @@ impl Sbx {
     fn ensure_ready(&self) -> Result<Option<Vec<String>>> {
         let mut output = self.output(args!["ls", "-q"])?;
         if needs_restart(&output) {
-            // Let sbx warn about stopping all sandboxes and ask for consent.
-            // Recheck once in case declining the prompt returned success.
-            let hint = "Docker Sandboxes was updated and needs a daemon restart. \
-                        Restarting stops all running sandboxes. \
-                        Run `sbx` in a terminal to confirm the restart, then retry sand.";
-            if !self.can_prompt() || !self.interact(args![])?.success() {
-                bail!("{hint}");
+            // Bare sbx opens its dashboard after a restart. Ask here so we can
+            // restart just the daemon and return to the original sand command.
+            let warning = "Docker Sandboxes needs a daemon restart. Restarting stops all running sandboxes.";
+            if !self.can_prompt() {
+                bail!("{warning} Run `sbx daemon restart` in a terminal, then retry sand.");
             }
+            eprint!("{warning} Restart now? (y/N) ");
+            io::stderr().flush()?;
+            let mut answer = String::new();
+            io::stdin().read_line(&mut answer)?;
+            if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+                bail!("Docker Sandboxes restart cancelled");
+            }
+            self.run_slow(args!["daemon", "restart"], "Restarting Docker Sandboxes")?;
             output = self.output(args!["ls", "-q"])?;
             if needs_restart(&output) {
-                bail!("{hint}");
+                bail!("Docker Sandboxes still requires a restart after `sbx daemon restart`");
             }
         }
         if output.status.success() {
