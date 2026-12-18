@@ -51,6 +51,11 @@ itself.
 Requires the `sbx` CLI (signed in with `sbx login`; when the login is missing or
 expired, `sand` runs `sbx login` for you if it has a terminal).
 
+If an `sbx` update requires a daemon restart, `sand` asks before running
+`sbx daemon restart`, then continues your command. Restarting stops **all
+running sandboxes**. For noninteractive sessions, run `sbx daemon restart`
+in a terminal when ready, then retry `sand`.
+
 Prebuilt executables for Linux, macOS and Windows are attached to every
 [release](https://github.com/insertt/sand/releases). The install scripts
 download the one for your platform and verify its checksum.
