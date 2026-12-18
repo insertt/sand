@@ -114,6 +114,9 @@ pub struct Driver {
     commands: Sender<Command>,
     waker: Option<Waker>,
     stop_probes: Arc<AtomicBool>,
+    /// Tern reads and shows the workspace's checkout itself: the probes stop
+    /// reading it, as Tern's `checkout` event asks.
+    tern_checkout: Arc<AtomicBool>,
     /// Tells sandd a turn ended, for the limits to be asked for again.
     usage_poke: Option<Box<dyn Fn() + Send>>,
     /// Where the answers to the person's questions go, oldest first.
@@ -173,6 +176,7 @@ impl Driver {
             commands,
             waker,
             stop_probes: Arc::new(AtomicBool::new(false)),
+            tern_checkout: Arc::new(AtomicBool::new(false)),
             usage_poke: None,
             confirm_replies: Vec::new(),
             approvals: None,
@@ -346,6 +350,14 @@ impl Driver {
                 self.t.entries.push(Entry::Notice(format!("Tern: {}", error.msg)));
                 true
             }
+            // Tern shows the pane's branch, changes and pull request in the
+            // bar (or stopped): sand's branch chip stands down, and the probes
+            // stop reading what Tern reads, while that is the workspace's.
+            Event::Checkout(checkout) => {
+                self.info.checkout_shown = checkout.shown;
+                self.tern_checkout.store(checkout.shown && self.info.tern_chips, Ordering::Relaxed);
+                true
+            }
             _ => false,
         }
     }
@@ -493,6 +505,7 @@ impl Driver {
         workspace: Option<PathBuf>,
     ) {
         let (tx, waker, stop) = (self.commands.clone(), self.waker.clone(), Arc::clone(&self.stop_probes));
+        let tern_checkout = Arc::clone(&self.tern_checkout);
         thread::spawn(move || {
             let send = |update: Update| {
                 let sent = tx.send(Command::Update(update)).is_ok();
@@ -510,7 +523,7 @@ impl Driver {
             }
             let mut probed = Instant::now();
             loop {
-                if let Some(dir) = &workspace
+                if let Some(dir) = workspace.as_ref().filter(|_| !tern_checkout.load(Ordering::Relaxed))
                     && !send(Update::Git(git::status(dir)))
                 {
                     return;
@@ -1374,14 +1387,21 @@ impl Driver {
                 ),
             },
             Msg::DismissHost(host) => self.t.blocked.retain(|b| b.host != host),
-            Msg::AutoApprove => {
-                let on = !self.t.auto_approve;
-                crate::network::set_auto_approve(on);
-                self.t.auto_approve = on;
-                let said = match (on, self.t.auto_in_pane) {
-                    (true, true) => AUTO_ON_PANE,
-                    (true, false) => AUTO_ON,
-                    (false, _) => "Host actions ask first again",
+            Msg::HostAccess(access) => {
+                if self.t.auto_approve.then_some(self.t.auto_in_pane) == access {
+                    return;
+                }
+                // Kept in the sandbox's record, for its next sessions too.
+                match access {
+                    Some(in_pane) => crate::network::approve_all(in_pane),
+                    None => crate::network::set_auto_approve(false),
+                }
+                self.t.auto_approve = access.is_some();
+                self.t.auto_in_pane = access.unwrap_or(self.t.auto_in_pane);
+                let said = match access {
+                    Some(true) => AUTO_ON_PANE,
+                    Some(false) => AUTO_ON,
+                    None => "Host actions ask first again",
                 };
                 self.t.entries.push(Entry::Notice(said.to_string()));
             }
@@ -1421,6 +1441,9 @@ impl Driver {
             Msg::ClosePreview => self.t.preview = None,
             Msg::ShowChanges => self.show_changes(),
             Msg::CloseChanges => self.t.changes = None,
+            Msg::AccessMenu(open) => self.t.access = open,
+            Msg::ShowUsage => self.t.usage = true,
+            Msg::CloseUsage => self.t.usage = false,
             Msg::Suggest(prompt) => {
                 self.composer.set(&prompt);
                 self.submit();
@@ -1451,6 +1474,18 @@ impl Driver {
         if self.t.changes.is_some() && !is_interrupt(key) && !key.is("ctrl+d") {
             if key.is("escape") {
                 self.t.changes = None;
+            }
+            return;
+        }
+        // The permissions' panel takes only Esc: the keys still type.
+        if self.t.access && key.is("escape") {
+            self.t.access = false;
+            return;
+        }
+        // So is the usage panel.
+        if self.t.usage && !is_interrupt(key) && !key.is("ctrl+d") {
+            if key.is("escape") {
+                self.t.usage = false;
             }
             return;
         }
@@ -1897,11 +1932,14 @@ mod tests {
     fn allow_all_approves_waiting_host_actions_and_the_toggle_flips_it() {
         let mut d = idle();
         assert!(!d.t.auto_approve, "off at first");
-        // The toggle is there from the start: it turns approving on, and off again.
-        d.msg(Msg::AutoApprove);
-        assert!(d.t.auto_approve && crate::network::auto_approve());
-        d.msg(Msg::AutoApprove);
+        // The permissions' menu is there from the start: it turns approving on, and off again.
+        d.msg(Msg::HostAccess(Some(false)));
+        assert!(d.t.auto_approve && !d.t.auto_in_pane && crate::network::auto_approve());
+        d.msg(Msg::HostAccess(None));
         assert!(!d.t.auto_approve && !crate::network::auto_approve());
+        let notices = d.t.entries.len();
+        d.msg(Msg::HostAccess(None));
+        assert_eq!(d.t.entries.len(), notices, "picking what it is says nothing");
         let mut replies = Vec::new();
         for ask in [
             "Sandbox 'x' asks to mount a directory:\n\n/src/lib\n\nMount it?",
@@ -1921,8 +1959,8 @@ mod tests {
         assert_eq!(d.t.confirms.len(), 1);
         assert!(d.t.auto_approve);
         assert!(crate::network::auto_approve());
-        d.msg(Msg::AutoApprove);
-        assert!(!d.t.auto_approve, "the toggle turns it off");
+        d.msg(Msg::HostAccess(None));
+        assert!(!d.t.auto_approve, "the menu turns it off");
         assert!(!crate::network::auto_approve());
 
         // Allow all in pane: commands, and the reads waiting, answered "in pane".
@@ -1940,9 +1978,11 @@ mod tests {
         assert_eq!(replies[1].try_recv().unwrap(), ConfirmAnswer::AllowInPane, "the waiting host action too");
         assert!(d.t.auto_approve && d.t.auto_in_pane);
         assert!(crate::network::auto_approve() && crate::network::auto_in_pane());
-        d.msg(Msg::AutoApprove);
-        d.msg(Msg::AutoApprove);
-        assert!(crate::network::auto_approve() && crate::network::auto_in_pane(), "off and on again: still in pane");
+        d.msg(Msg::HostAccess(None));
+        d.msg(Msg::HostAccess(Some(false)));
+        assert!(crate::network::auto_approve() && !crate::network::auto_in_pane(), "in the background, as picked");
+        d.msg(Msg::HostAccess(Some(true)));
+        assert!(d.t.auto_in_pane && crate::network::auto_in_pane());
         crate::network::set_auto_approve(false);
     }
 
@@ -2071,6 +2111,49 @@ mod tests {
         d.msg(Msg::PreviewImage(Box::new(d.composer.images[0].clone())));
         d.key(&Key::named("escape"));
         assert!(d.t.preview.is_none());
+    }
+
+    #[test]
+    fn the_permissions_panel_closes_on_esc_and_leaves_the_typing_alone() {
+        let mut d = working();
+        d.msg(Msg::AccessMenu(true));
+        d.key(&Key { text: Some("x".into()), ..Key::named("x") });
+        assert_eq!((d.t.access, d.composer.draft.as_str()), (true, "x"), "the keys still type");
+        d.msg(Msg::HostAccess(Some(true)));
+        assert!(d.t.access && d.t.auto_approve, "open while both are set");
+        d.key(&Key::named("escape"));
+        assert!(!d.t.access);
+        d.msg(Msg::HostAccess(None));
+    }
+
+    #[test]
+    fn the_usage_panel_takes_the_keys_until_esc() {
+        let mut d = working();
+        d.composer.insert("x");
+        d.msg(Msg::ShowUsage);
+        assert!(d.t.usage);
+        d.key(&Key::named("enter"));
+        assert_eq!((d.t.usage, d.composer.draft.as_str()), (true, "x"), "Enter neither closes nor sends");
+        d.key(&Key::named("escape"));
+        assert_eq!((d.t.usage, d.composer.draft.as_str()), (false, "x"));
+        d.msg(Msg::ShowUsage);
+        d.msg(Msg::CloseUsage);
+        assert!(!d.t.usage);
+    }
+
+    #[test]
+    fn tern_showing_the_checkout_stops_the_probes_reading_it_only_for_the_workspace() {
+        let checkout =
+            |shown: bool| Event::Checkout(serde_json::from_value(serde_json::json!({"shown": shown})).unwrap());
+        let mut d = working();
+        assert!(d.event(&checkout(true), "s1"));
+        assert!(d.info.checkout_shown);
+        assert!(!d.tern_checkout.load(Ordering::Relaxed), "started elsewhere: Tern's checkout is not the workspace's");
+        d.info.tern_chips = true;
+        d.event(&checkout(true), "s1");
+        assert!(d.tern_checkout.load(Ordering::Relaxed));
+        d.event(&checkout(false), "s1");
+        assert!(!d.info.checkout_shown && !d.tern_checkout.load(Ordering::Relaxed));
     }
 
     #[test]

@@ -612,6 +612,10 @@ pub struct Transcript {
     /// The workspace's changes, in a sheet the branch chip opens; `None`
     /// inside while they are read.
     pub changes: Option<Option<Vec<super::git::FileDiff>>>,
+    /// The usage panel the cost in the bar opens, while open.
+    pub usage: bool,
+    /// The permissions' panel the shield opens, while open.
+    pub access: bool,
     /// A session being resumed: the working line says so until the agent answers.
     pub resuming: Option<String>,
     /// A first press of an exit key (when, and which), waiting for the second.
@@ -666,6 +670,8 @@ impl Default for Transcript {
             model_menu: None,
             preview: None,
             changes: None,
+            usage: false,
+            access: false,
             resuming: None,
             exit_armed: None,
             model: None,

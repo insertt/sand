@@ -41,35 +41,61 @@ use crate::runtime::ApiState;
 /// `.sf[data-role='…']`), a class more than Tern's, and sets every property
 /// it relies on rather than inheriting Tern's.
 pub const STYLE: &str = r#"
-/* The floating composer: a card at the bottom of the column, the editor over a bar of chips. */
+/* The floating composer: a card at the bottom of the column, the editor over a
+   bar of chips, measured as Tern measures omp's in the floating chat. */
 .sf-col[data-role='sand.composer'] {
 	width: calc(100% - 24px);
-	max-width: 760px;
-	margin: 0 auto 12px !important;
-	padding: 14px 14px 10px 18px;
+	max-width: var(--rd-composer, 736px);
+	margin: 0 auto 10px !important;
+	padding: 14px 12px 10px 18px;
 	box-sizing: border-box;
-	gap: 10px;
+	gap: 8px;
 	border-radius: 22px;
-	background: var(--card);
-	box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--t1) 12%, transparent), 0 12px 32px -20px rgba(0, 0, 0, 0.45);
-	/* One font for everything on the card: the pickers', the input's and the status line's. */
-	--sand-fs: 12.5px;
+	/* omp's face, as Tern draws omp's editor card: `--bg-6` at 88% over a
+	   frosted blur (solid under more contrast), Tern's rim and pop shadow. */
+	position: relative;
+	isolation: isolate;
+	background: var(--composer-face);
+	backdrop-filter: var(--composer-filter);
+	-stencil-rim: var(--rim);
+	-stencil-backdrop-sense: auto;
+	--composer-shadow: var(--pop-shadow);
+	box-shadow: var(--composer-shadow);
+	transition: box-shadow 0.3s var(--ease);
+	/* One font for the chips and the status line, as omp's: the input's is larger. */
+	--sand-fs: 12px;
 	font-family: var(--sans);
 	font-size: var(--sand-fs);
 }
-/* The input: in the pickers' font, on the card itself. */
+/* Busy content under the card: Tern's deeper shadow, as for omp's. */
+.sf-col[data-role='sand.composer']:-stencil-backdrop-busy { --composer-shadow: var(--pop-shadow-busy); }
+/* omp's light-theme sheen at the top left. */
+.sf-col[data-role='sand.composer']::before {
+	content: '';
+	position: absolute;
+	inset: 0;
+	border-radius: inherit;
+	pointer-events: none;
+	z-index: -1;
+	background: light-dark(radial-gradient(120% 90% at 22% -30%, var(--composer-specular), transparent 55%), none);
+}
+/* An empty chat: a roomier card, as omp's while its welcome shows. */
+.sf-fresh .sf-col[data-role='sand.composer'] { padding: 18px 14px 12px 22px; border-radius: 26px; }
+.sf-fresh .sf-col[data-role='sand.composer'] > .sf-editor.sf { min-height: 66px; }
+/* The input: on the card itself, 14px on 22px lines as omp's. */
 .sf-col[data-role='sand.composer'] > .sf-editor.sf {
-	min-height: calc(2 * 20px);
+	min-height: 22px;
 	padding: 0 !important;
 	border-radius: 0;
 	font-family: var(--sans) !important;
-	font-size: var(--sand-fs) !important;
-	line-height: 20px !important;
-	--sf-lh: 20px;
+	font-size: 14px !important;
+	line-height: 22px !important;
+	letter-spacing: -0.006em;
+	--sf-lh: 22px;
 	background: transparent !important;
 	box-shadow: none !important;
 }
-.sf-col[data-role='sand.composer'] > .sf-editor.sf .sf-ed-ph { color: var(--t4); }
+.sf-col[data-role='sand.composer'] > .sf-editor.sf .sf-ed-ph { color: var(--t3); }
 
 /* The context bar, as Tern's own chat draws it: over the card, the share
    used at the left and the window at the right, on a hairline that fills. */
@@ -90,13 +116,20 @@ pub const STYLE: &str = r#"
 .sf[data-role='sand.context.fill'][data-tone] { background: var(--tc); }
 .sf[data-role='sand.context.rest'] { flex-basis: 0 !important; min-width: 0; }
 
-/* The bar: the model, effort and mode chips, the auto-approve toggle, the cost and send. */
+/* The bar: the model, effort and mode chips, the auto-approve toggle, the cost
+   and send, as omp's: flat 24px chips on the card's own fill. */
 .sf-row[data-role='sand.composer.bar'] {
 	gap: 6px;
 	min-width: 0;
+	min-height: 32px;
+	margin: 2px -2px 0 -8px;
 	align-items: center;
 	font: var(--sand-fs)/1.3 var(--sans);
 }
+/* What the bar's folding cut, gone, as from omp's. */
+.sf-row[data-role='sand.composer.bar'] .sf-cut { display: none !important; }
+/* Tern's own chips, 28px as the floating chat draws omp's. */
+.sf-row[data-role='sand.composer.bar'] > :is(.sf-place, .sf-tags) { height: 28px; font-size: 12px; }
 /* Every chip on one centre line: a select keeps align-self: flex-start of its own. */
 .sf-row[data-role='sand.composer.bar'] > .sf {
 	flex: none;
@@ -111,45 +144,60 @@ pub const STYLE: &str = r#"
 	height: 28px;
 	margin: 0;
 }
-/* Model, effort and mode: pills with a hairline ring, a picker's button or, with
-   nothing to pick, the row itself. */
-.sf-select.sf:is([data-role='sand.composer.model'], [data-role='sand.composer.effort.pick'], [data-role='sand.composer.mode']) > .sf-select-btn,
-.sf-row.sf:is([data-role='sand.composer.model'], [data-role='sand.composer.effort'], [data-role='sand.composer.mode']) {
+/* The model, as omp's: one 28px pill ringed in --l2, Tern's effort ring
+   leading it, then the model's name and chevron, the picker's button flat
+   inside. Hovered, it fills and its ring darkens. */
+.sf-row.sf[data-role='sand.composer.model'] {
+	flex: 0 1 auto;
+	min-width: 0;
 	height: 28px;
 	box-sizing: border-box;
-	display: inline-flex;
-	align-items: center;
 	gap: 6px;
 	padding: 0 9px 0 10px;
 	border-radius: 999px;
-	background: transparent;
-	box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--t1) 13%, transparent);
-	font: 500 var(--sand-fs)/1 var(--sans);
+	background: none;
+	box-shadow: inset 0 0 0 1px var(--l2);
+	font: 500 13px/1 var(--sans);
 	letter-spacing: -0.003em;
-	white-space: nowrap;
+	white-space: pre;
 	color: var(--t1);
-	transition: background-color 0.15s var(--ease);
+	transition: background-color 0.15s var(--ease), box-shadow 0.15s var(--ease), scale 0.3s var(--out);
 }
-.sf-select.sf:is([data-role='sand.composer.model'], [data-role='sand.composer.effort.pick'], [data-role='sand.composer.mode']) > .sf-select-btn:hover,
-.sf-select.sf:is([data-role='sand.composer.model'], [data-role='sand.composer.effort.pick'], [data-role='sand.composer.mode']) > .sf-select-btn[aria-expanded='true'] {
+.sf-row.sf[data-role='sand.composer.model']:hover {
 	background: var(--fill-2);
+	box-shadow: inset 0 0 0 1px var(--l3);
 	transition-duration: 0s;
 }
-.sf-select.sf:is([data-role='sand.composer.model'], [data-role='sand.composer.effort.pick'], [data-role='sand.composer.mode']) > .sf-select-btn:active {
-	background: var(--fill-3);
+.sf-row.sf[data-role='sand.composer.model']:active { scale: 0.97; }
+.sf-row.sf[data-role='sand.composer.model'] .sf-select.sf { height: 28px; min-width: 0; }
+.sf-select.sf[data-role='sand.composer.model.pick'] > .sf-select-btn,
+.sf-row.sf[data-role='sand.composer.model.pick'] {
+	height: 28px;
+	min-width: 0;
+	display: inline-flex;
+	align-items: center;
+	gap: 5px;
+	padding: 0;
+	border-radius: 0;
+	background: none !important;
+	box-shadow: none !important;
+	font: inherit;
+	letter-spacing: inherit;
+	white-space: nowrap;
+	color: inherit;
 }
 .sf-row[data-role='sand.composer.bar'] .sf-select.sf .sf-select-label { display: none; }
 .sf-row[data-role='sand.composer.bar'] .sf-select.sf .sf-select-v { font-weight: 500; color: inherit; }
-/* The chips' icons: the lead 14px in --t2, the chevron 12px in --t3. */
+/* The model's maker's logo 13px in --t3, its chevron 12px in --t3. */
 .sf-row[data-role='sand.composer.bar'] .sf-select.sf .sf-select-ic,
 .sf-row[data-role='sand.composer.bar'] .sf-select.sf .sf-select-ic > .ico,
-.sf-row.sf[data-role='sand.composer.model'] > .sf-icon,
-.sf-row.sf[data-role='sand.composer.model'] > .sf-icon .ico {
+.sf-row.sf[data-role='sand.composer.model.pick'] > .sf-icon,
+.sf-row.sf[data-role='sand.composer.model.pick'] > .sf-icon .ico {
 	flex: none;
-	width: 14px;
-	height: 14px;
+	width: 13px;
+	height: 13px;
 }
-.sf-row[data-role='sand.composer.bar'] .sf-select.sf .sf-select-ic { color: var(--t2); }
+.sf-row[data-role='sand.composer.bar'] .sf-select.sf .sf-select-ic { color: var(--t3); }
 .sf-row[data-role='sand.composer.bar'] .sf-select.sf .sf-select-btn > .sf-select-chev {
 	flex: none;
 	width: 12px;
@@ -157,71 +205,138 @@ pub const STYLE: &str = r#"
 	margin-left: -1px;
 	color: var(--t3);
 }
-/* The effort: Tern's ring over the start of its picker's pill, which stays
-   one button; with nothing to pick, the row itself is the pill. */
-.sf-row.sf[data-role='sand.composer.effort'] { position: relative; }
-.sf-row.sf[data-role='sand.composer.effort'] > .sf-effort.sf { flex: none; width: 14px; height: 14px; }
-.sf-row.sf[data-role='sand.composer.effort']:has(.sf-select) {
+/* The effort: Tern's ring, 13px, leading the model's pill; its picker's
+   button lies over it, unseen, so a click on the ring opens the efforts.
+   Hovered, a --l2 halo as omp's. */
+.sf-row.sf[data-role='sand.composer.effort'] {
+	position: relative;
+	flex: none;
+	width: 13px;
+	height: 13px;
 	gap: 0;
 	padding: 0;
-	box-shadow: none;
-	background: transparent;
+	border-radius: 50%;
+	cursor: pointer;
+	transition: box-shadow 0.15s var(--ease);
 }
-.sf-row.sf[data-role='sand.composer.effort']:has(.sf-select) > .sf-effort.sf {
-	position: absolute;
-	left: 10px;
-	top: 50%;
-	transform: translateY(-50%);
-	pointer-events: none;
-	z-index: 1;
+.sf-row.sf[data-role='sand.composer.effort']:hover { box-shadow: 0 0 0 3px var(--l2); transition-duration: 0s; }
+.sf-row.sf[data-role='sand.composer.effort']:hover .sf-eff .track { stroke: var(--l4); }
+.sf-row.sf[data-role='sand.composer.effort'] > .sf-effort.sf { flex: none; width: 13px; height: 13px; pointer-events: none; }
+.sf-row.sf[data-role='sand.composer.effort'] > :not(.sf-effort) {
+	position: absolute !important;
+	inset: -4px;
+	height: auto !important;
+	margin: 0;
 }
-.sf-select.sf[data-role='sand.composer.effort.pick'] > .sf-select-btn { padding-left: 30px; }
-/* A mode other than the default: a pill tinted in its tone. */
-.sf-select.sf[data-role='sand.composer.mode'][data-tone] > .sf-select-btn,
-.sf-row.sf[data-role='sand.composer.mode'][data-tone] {
-	background: color-mix(in srgb, var(--tc) 14%, transparent);
-	box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--tc) 35%, transparent);
-	color: var(--tc);
+.sf-row.sf[data-role='sand.composer.effort'] > :not(.sf-effort) > .sf-select-btn,
+.sf-row.sf[data-role='sand.composer.effort'] > .sf-row.sf:not(.sf-effort) {
+	width: 100%;
+	height: 100%;
+	padding: 0;
+	opacity: 0;
+	cursor: pointer;
 }
-.sf-select.sf[data-role='sand.composer.mode'][data-tone] > .sf-select-btn:hover {
-	background: color-mix(in srgb, var(--tc) 22%, transparent);
-}
-.sf-select.sf[data-role='sand.composer.mode'][data-tone] .sf-select-chev { color: inherit; }
-/* The auto-approve toggle: beside the mode, a round pill ringed as the chips
-   are; amber while it is on. */
-.sf-button.sf[data-role='sand.auto'] {
-	width: 28px !important;
-	height: 28px !important;
+/* The permissions: a shield, a 24px ringed disc centred on the bar; amber,
+   tinted, while the agent or host actions ask less. */
+.sf-button.sf[data-role='sand.composer.access'] {
+	flex: none;
+	align-self: center !important;
+	width: 24px !important;
+	height: 24px !important;
+	min-width: 0 !important;
 	padding: 0 !important;
+	margin: 0 !important;
 	justify-content: center;
 	border-radius: 999px !important;
+	background: none;
+	box-shadow: inset 0 0 0 1px var(--l2) !important;
+	color: var(--t3);
+	transition: background-color 0.15s var(--ease), box-shadow 0.15s var(--ease), color 0.15s var(--ease);
+}
+.sf-button.sf[data-role='sand.composer.access'] :is(.ico, .sf-btn-ic) { width: 13px !important; height: 13px !important; margin: 0 !important; }
+.sf-button.sf[data-role='sand.composer.access']:is(:hover, [aria-pressed='true'], .on) {
+	background: var(--fill-2);
+	box-shadow: inset 0 0 0 1px var(--l3) !important;
+	color: var(--t1);
+	transition-duration: 0s;
+}
+.sf-button.sf[data-role='sand.composer.access'][data-tone] {
+	background: color-mix(in srgb, var(--tc) 14%, transparent);
+	box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--tc) 35%, transparent) !important;
+	color: var(--tc);
+}
+.sf-button.sf[data-role='sand.composer.access'][data-tone]:is(:hover, [aria-pressed='true'], .on) {
+	background: color-mix(in srgb, var(--tc) 22%, transparent);
+	color: var(--tc);
+}
+/* Its panel: the agent's modes and host access side by side, each a column
+   under a small head, its choices 28px rows with a dot at the one in force. */
+.sf-overlay.sf[data-role='sand.access'] { width: auto !important; min-width: 0 !important; max-width: none !important; }
+.sf-row[data-role='sand.access.columns'] { gap: 6px; padding: 2px; }
+.sf-col[data-role='sand.access.column'] { flex: none; gap: 1px; min-width: 170px; }
+.sf-col[data-role='sand.access.column'] + .sf-col[data-role='sand.access.column'] {
+	padding-left: 6px;
+	box-shadow: inset 1px 0 0 var(--l1);
+}
+.sf[data-role='sand.access.head'] { padding: 4px 8px 6px; font: 500 11.5px/1 var(--sans); color: var(--t3); }
+.sf[data-role='sand.access.only'] { padding: 6px 8px; font: 13px/1.3 var(--sans); }
+.sf-row.sf[data-role='sand.access.choice'] {
+	gap: 8px;
+	height: 28px;
+	padding: 0 10px 0 8px;
+	border-radius: 6px;
+	font: 13px/1 var(--sans);
+	white-space: pre;
 	color: var(--t2);
-	background: transparent;
-	box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--t1) 13%, transparent) !important;
+	cursor: pointer;
+	transition: background-color 0.15s var(--ease), color 0.15s var(--ease);
 }
-.sf-button.sf[data-role='sand.auto'] .ico { width: 14px !important; height: 14px !important; margin: 0 !important; }
-.sf-button.sf[data-role='sand.auto']:hover { color: var(--t1); background: var(--fill-2); }
-.sf-button.sf[data-role='sand.auto']:is([aria-pressed='true'], .on) {
-	color: var(--warn) !important;
-	background: color-mix(in srgb, var(--warn) 14%, transparent) !important;
-	box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--warn) 35%, transparent) !important;
+.sf-row.sf[data-role='sand.access.choice']:hover { background: var(--fill-2); color: var(--t1); transition-duration: 0s; }
+.sf-row.sf[data-role='sand.access.choice'][data-tone] { color: var(--t1); }
+.sf[data-role='sand.access.dot'] { flex: none; width: 8px; font-size: 8px; color: var(--accent); }
+
+/* The cost, as omp's: 12px in --t4; a click opens the usage panel. Before
+   any cost, a gauge in its place. */
+.sf[data-role='sand.composer.usage'] {
+	flex: none;
+	height: 28px;
+	display: inline-flex;
+	align-items: center;
+	padding: 0 6px 0 4px;
+	border-radius: 999px;
+	font: 12px/1 var(--sans);
+	font-variant-numeric: tabular-nums;
+	white-space: pre;
+	color: var(--t4);
+	cursor: pointer;
+	transition: background-color 0.15s var(--ease), color 0.15s var(--ease);
 }
-.sf[data-role='sand.composer.usage'] { font: var(--sand-fs)/1 var(--sans); font-variant-numeric: tabular-nums; color: var(--t3); }
-/* Send and stop: a round button at the bar's end. */
+.sf[data-role='sand.composer.usage']:hover { background: var(--fill-2); color: var(--t1); transition-duration: 0s; }
+.sf[data-role='sand.composer.usage'] > .sf-icon.sf,
+.sf[data-role='sand.composer.usage'] > .sf-icon.sf .ico { width: 13px; height: 13px; }
+/* Send and stop: a round button at the bar's end, on the chips' fill and ring. */
 .sf-row.sf:is([data-role='sand.composer.send'], [data-role='sand.composer.stop']) {
-	width: 34px;
-	height: 34px;
+	width: 32px;
+	height: 32px;
 	flex: none !important;
 	gap: 0;
 	justify-content: center !important;
 	align-items: center !important;
 	padding: 0 !important;
+	margin-left: auto !important;
 	border-radius: 50% !important;
-	background: var(--fill-2);
+	background: var(--fill-3);
+	box-shadow: none;
 	font: 600 13px/1 var(--sans);
 	color: var(--t1);
+	transition: background-color 0.15s var(--ease), color 0.15s var(--ease), scale 0.3s var(--out);
 }
-.sf-row.sf:is([data-role='sand.composer.send'], [data-role='sand.composer.stop']):hover { background: var(--fill-3); }
+.sf-row.sf:is([data-role='sand.composer.send'], [data-role='sand.composer.stop']):hover {
+	background: var(--fill-4);
+	color: var(--t1);
+	transition-duration: 0s;
+}
+.sf-row.sf:is([data-role='sand.composer.send'], [data-role='sand.composer.stop']):active { scale: 0.95; }
 .sf-row.sf[data-role='sand.composer.send'] .sf-kbd.sf,
 .sf-row.sf[data-role='sand.composer.send'] .sf-kbd.sf .kbd {
 	min-width: 0;
@@ -233,28 +348,30 @@ pub const STYLE: &str = r#"
 	font: 500 15px/1 var(--sans);
 	color: inherit;
 }
-.sf-row.sf[data-role='sand.composer.stop'] { color: var(--bad); }
+.sf-row.sf[data-role='sand.composer.stop'] {
+	color: var(--bad-ink, var(--bad));
+	background: var(--bad-tint, color-mix(in srgb, var(--bad) 14%, transparent));
+	box-shadow: inset 0 0 0 1px var(--bad-border, color-mix(in srgb, var(--bad) 35%, transparent));
+}
+.sf-row.sf[data-role='sand.composer.stop']:hover {
+	color: var(--bad-ink, var(--bad));
+	background: var(--bad-tint-strong, color-mix(in srgb, var(--bad) 22%, transparent));
+}
 .sf-row.sf[data-role='sand.composer.loading'] { height: 28px; padding: 0 6px; }
 
-/* The status line under the bar: where the session runs, then the API, its
-   limits and the MCP servers, each fact a 22px segment as Tern's status
-   segments are, with its icon at 12px. */
-.sf-col.sf[data-role='sand.composer.facts'] {
-	gap: 0;
-	margin: 0 -5px;
-	padding: 6px 0 0;
-	border-top: 1px solid color-mix(in srgb, var(--t1) 8%, transparent);
-	font: var(--sand-fs)/1 var(--sans);
-	color: var(--t3);
-}
-.sf-row.sf[data-role='sand.composer.facts.line'] { gap: 0 2px; }
-.sf-row.sf[data-role='sand.composer.place'] { gap: 2px; }
+/* Where it runs, in the bar as omp's place and git chips are: the sandbox and
+   the MCP servers (menus), and, when Tern's chips do not say it, the
+   directory and the branch; each a 22px chip in --t3, its icon 12px. */
 .sf-row.sf:is([data-role='sand.composer.fact'], [data-role='sand.composer.branch']) {
-	flex: none;
+	flex: 0 1 auto;
+	min-width: 0;
 	gap: 4px;
-	height: 22px;
+	height: 28px;
 	padding: 0 5px;
+	border-radius: 6px;
 	white-space: pre;
+	font: 12px/1 var(--sans);
+	color: var(--t3);
 }
 .sf-row.sf:is([data-role='sand.composer.fact'], [data-role='sand.composer.branch']) > .sf-icon.sf,
 .sf-row.sf:is([data-role='sand.composer.fact'], [data-role='sand.composer.branch']) > .sf-icon.sf .ico {
@@ -263,25 +380,36 @@ pub const STYLE: &str = r#"
 	height: 12px;
 }
 .sf-row.sf[data-role='sand.composer.fact'] > .sf-icon.sf:not([data-tone]) { color: var(--t4); }
-.sf-row.sf:is([data-role='sand.composer.fact'], [data-role='sand.composer.branch']) > .sf-text.sf { font: inherit; }
-/* The branch: a button, as Tern's own branch chip, that opens the changes. */
+.sf-row.sf:is([data-role='sand.composer.fact'], [data-role='sand.composer.branch']) > .sf-text.sf {
+	min-width: 0;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	font: inherit;
+}
+/* The branch: a button, as Tern's own git chip, that opens the changes: its
+   icon in --t4, its name in --t2, the count of changes in the warning's ink. */
 .sf-row.sf[data-role='sand.composer.branch'] {
-	border-radius: 6px;
 	cursor: pointer;
-	transition: background-color 0.15s var(--ease);
+	transition: background-color 0.15s var(--ease), color 0.15s var(--ease);
 }
+.sf-row.sf[data-role='sand.composer.branch'] > .sf-icon.sf { color: var(--t4); }
+.sf-row.sf[data-role='sand.composer.branch'] > .sf-text.sf:not([data-tone]) { max-width: 20ch; color: var(--t2); }
 .sf-row.sf[data-role='sand.composer.branch']:hover { background: var(--fill-2); transition-duration: 0s; }
+.sf-row.sf[data-role='sand.composer.branch']:active { background: var(--fill-3); }
 .sf-row.sf[data-role='sand.composer.branch'] > .sf-text.sf[data-role='sand.composer.branch.count'] {
+	margin-left: 1px;
 	font-variant-numeric: tabular-nums;
+	color: var(--warn-ink, var(--tc));
 }
-/* The MCP servers and the notifications: menus whose triggers sit in the line as its facts do. */
-.sf-menu.sf:is([data-role='sand.composer.mcp'], [data-role='sand.notices']) > .sf-menu-trigger {
+/* The sandbox, the MCP servers and the bell: menus whose triggers sit in the
+   bar as its chips do. */
+.sf-menu.sf:is([data-role='sand.composer.sandbox'], [data-role='sand.composer.mcp'], [data-role='sand.notices']) > .sf-menu-trigger {
 	display: inline-flex;
 	align-items: center;
 	gap: 4px;
 	width: auto;
 	min-width: 0;
-	height: 22px;
+	height: 28px;
 	padding: 0 5px;
 	border-radius: 6px;
 	background: transparent;
@@ -290,24 +418,25 @@ pub const STYLE: &str = r#"
 	color: var(--tc, var(--t3));
 	transition: background-color 0.15s var(--ease);
 }
-.sf-menu.sf:is([data-role='sand.composer.mcp'], [data-role='sand.notices']) > .sf-menu-trigger:hover,
-.sf-menu.sf:is([data-role='sand.composer.mcp'], [data-role='sand.notices']).open > .sf-menu-trigger {
+.sf-menu.sf:is([data-role='sand.composer.sandbox'], [data-role='sand.composer.mcp'], [data-role='sand.notices']) > .sf-menu-trigger:hover,
+.sf-menu.sf:is([data-role='sand.composer.sandbox'], [data-role='sand.composer.mcp'], [data-role='sand.notices']).open > .sf-menu-trigger {
 	background: var(--fill-2);
 	transition-duration: 0s;
 }
-.sf-menu.sf[data-role='sand.composer.mcp'] > .sf-menu-trigger :is(.ico, .sf-btn-ic) { flex: none; width: 12px; height: 12px; margin: 0; }
-.sf-menu.sf[data-role='sand.composer.mcp'] > .sf-menu-trigger .sf-btn-label { font: inherit; color: inherit; }
+.sf-menu.sf:is([data-role='sand.composer.sandbox'], [data-role='sand.composer.mcp']) > .sf-menu-trigger :is(.ico, .sf-btn-ic) { flex: none; width: 12px; height: 12px; margin: 0; }
+.sf-menu.sf:is([data-role='sand.composer.sandbox'], [data-role='sand.composer.mcp']) > .sf-menu-trigger .sf-btn-label { font: inherit; color: inherit; }
 .sf-menu.sf[data-role='sand.composer.mcp'] > .sf-menu-trigger .sf-menu-caret { width: 10px; height: 10px; color: var(--t4); }
-/* sand's notifications: a bell at the status line's right end, in the tone of
-   the most pressing one; one waiting on you pulses until it is seen to. */
-.sf-menu.sf[data-role='sand.notices'] { margin-left: auto !important; }
+/* The sandbox alone is its icon; while it is not ready, what it is doing too. */
+.sf-menu.sf[data-role='sand.composer.sandbox'] > .sf-menu-trigger.only-ic { justify-content: center; gap: 0; width: 28px; padding: 0; }
+/* sand's notifications: a bell just left of the cost, in the tone of the most
+   pressing one; one waiting on you pulses until it is seen to. */
 .sf-menu.sf[data-role='sand.notices'] > .sf-menu-trigger {
 	padding: 0 6px;
 	border-radius: 11px;
 	font: 500 11px/1 var(--sans);
 	font-variant-numeric: tabular-nums;
 }
-.sf-menu.sf[data-role='sand.notices'] > .sf-menu-trigger.only-ic { justify-content: center; gap: 0; width: 25px; padding: 0; }
+.sf-menu.sf[data-role='sand.notices'] > .sf-menu-trigger.only-ic { justify-content: center; gap: 0; width: 28px; padding: 0; }
 .sf-menu.sf[data-role='sand.notices'] > .sf-menu-trigger :is(.ico, .sf-btn-ic) { flex: none; width: 13px; height: 13px; margin: 0; }
 .sf-menu.sf[data-role='sand.notices'] > .sf-menu-trigger .sf-btn-label { font: inherit; color: inherit; }
 .sf-menu.sf[data-role='sand.notices'][data-tone='warning'] > .sf-menu-trigger {
@@ -319,6 +448,7 @@ pub const STYLE: &str = r#"
 	0%, 100% { box-shadow: 0 0 0 1px color-mix(in srgb, var(--tc) 55%, transparent); }
 	50% { box-shadow: 0 0 0 4px color-mix(in srgb, var(--tc) 25%, transparent); }
 }
+
 /* The composer sits at the pane's bottom: its menus open upward, over the chip. */
 .sf-col[data-role='sand.composer'] .sf-menu > .sf-menu-pop {
 	top: auto !important;
@@ -406,6 +536,8 @@ pub const EDITOR: &str = "dock.composer.input";
 
 /// The composer's id, which the nodes in it are named under.
 const COMPOSER: &str = "dock.composer";
+/// The permissions' shield, which its panel floats over.
+const ACCESS: &str = "dock.composer.bar.access";
 
 /// Lines of context around a change in a diff.
 const CONTEXT: usize = 3;
@@ -467,6 +599,9 @@ pub enum Msg {
     /// Refresh), and that closed.
     ShowChanges,
     CloseChanges,
+    /// The cost in the bar: the usage panel, and that closed.
+    ShowUsage,
+    CloseUsage,
     /// The welcome card's Continue, and its suggested prompts.
     ContinueLast,
     Suggest(String),
@@ -477,8 +612,11 @@ pub enum Msg {
     DismissHost(String),
     /// The person's answer to question `index` (a mount, a host, a command).
     Confirm(usize, super::ConfirmAnswer),
-    /// The toggle beside the mode: approve host actions without asking, or ask again.
-    AutoApprove,
+    /// The permissions' panel opened (`true`) or closed.
+    AccessMenu(bool),
+    /// Host access picked in the permissions' panel: ask first (`None`), or
+    /// approve without asking, commands in a Tern pane or not.
+    HostAccess(Option<bool>),
     /// The status's "new image ready": offer the restart on it again.
     OfferImage,
     /// The bell opened: its notifications that waited on the person are read.
@@ -494,6 +632,9 @@ pub struct Info {
     pub sandbox: String,
     /// The primary workspace as the person knows it (`~/src/app`).
     pub workspace: Option<String>,
+    /// The primary workspace's directory on this computer, which sand tells
+    /// Tern the pane works in (OSC 7).
+    pub workspace_dir: Option<std::path::PathBuf>,
     /// The mounts, one line each.
     pub mounts: Vec<String>,
     pub mcp: Vec<McpStatus>,
@@ -512,6 +653,13 @@ pub struct Info {
     /// The link with which the branch chip opens Tern's git block beside
     /// sand's pane (else sand's sheet).
     pub tern_review: Option<String>,
+    /// sand told Tern the pane works in the workspace (OSC 7): Tern's own
+    /// chips in the bar, the directory, the branch and its pull request, are
+    /// the workspace's. Else sand shows the directory and branch itself.
+    pub tern_chips: bool,
+    /// Tern draws the pane's checkout in the bar (its `checkout` event):
+    /// sand's probes stop reading it.
+    pub checkout_shown: bool,
     /// What the agent calls itself and its version (ACP's `agentInfo`), once it starts.
     pub agent: Option<(String, String)>,
     /// `--verbose`: setup's log stays in the transcript.
@@ -600,6 +748,12 @@ fn floating(t: &Transcript, composer: &Composer, info: &Info) -> Vec<Node<Msg>> 
     if let Some(changes) = &t.changes {
         return vec![changes_sheet(changes.as_deref(), info)];
     }
+    if t.access {
+        return vec![access_panel(t)];
+    }
+    if t.usage {
+        return vec![usage_panel(t, info)];
+    }
     if let Some(picker) = &t.picker {
         return vec![session_picker(picker, info)];
     }
@@ -645,24 +799,110 @@ fn floating(t: &Transcript, composer: &Composer, info: &Info) -> Vec<Node<Msg>> 
 }
 
 /// The toggle in the composer's bar, beside the mode: whether host actions
-/// (commands run on the host, Tern panes read) are approved without asking.
-fn auto_approve(on: bool, in_pane: bool) -> Node<Msg> {
-    let (icon, title) = if on && in_pane {
-        ("bolt", "Host actions are approved without asking, commands in a pane (click to ask first again)")
-    } else if on {
-        ("bolt", "Host actions are approved without asking (click to ask first again)")
-    } else {
-        ("shield", "Host actions ask first (click to approve them without asking)")
-    };
-    ui::button("")
-        .key("auto-approve")
-        .role("sand.auto")
-        .icon(icon)
+/// The model, as omp's: one pill, Tern's effort ring leading it (a click on
+/// the ring picks the effort, as Tern reads an effort part inside the model's),
+/// then the model's picker.
+fn model_chip(t: &Transcript, info: &Info) -> Node<Msg> {
+    let mut pill = ui::row().key("model").role("sand.composer.model").prop("composerPart", "model").align("center");
+    if let Some(effort) = info.effort(t) {
+        let effort = chip(t, "effort", "sand.composer.effort", &info.harness, effort, "Effort", Setting::Effort);
+        pill = pill.child(effort.prop("composerPart", "effort"));
+    }
+    let model = chip(t, "pick", "sand.composer.model.pick", &info.harness, info.model(t), "Model", Setting::Model);
+    pill.child(model).into()
+}
+
+/// What host actions do: ask first, or go ahead without asking, commands in
+/// the background or each in a Tern pane (`None`, `Some(false)`, `Some(true)`).
+const HOST_ACCESS: [(&str, &str, &str, Option<bool>); 3] = [
+    ("host.ask", "Ask first", "each command on this computer and each pane read asks", None),
+    ("host.auto", "Approve without asking", "commands run in the background", Some(false)),
+    ("host.pane", "Approve, commands in a pane", "each command opens a Tern pane", Some(true)),
+];
+
+/// The permissions, as one shield: a click opens the panel that picks what
+/// the agent may do without asking and what host actions do. Amber while
+/// either asks less.
+fn access_button(t: &Transcript) -> Node<Msg> {
+    let (_, current) = t.choices(Setting::Mode);
+    let lax = current.as_deref().is_some_and(|mode| mode != "default") || t.auto_approve;
+    let host = t.auto_approve.then_some(t.auto_in_pane);
+    let host_label = HOST_ACCESS.iter().find(|(.., access)| *access == host).map_or("", |(_, label, ..)| *label);
+    let mode = t.mode_name().unwrap_or("set by the agent");
+    let button = ui::button("")
+        .key("access")
+        .role("sand.composer.access")
+        .icon(if lax { "shield-alert" } else { "shield" })
         .variant("quiet")
         .size("sm")
-        .on(on)
-        .title(title)
-        .on_click(Msg::AutoApprove)
+        .on(t.access)
+        .title(format!("Permissions: {mode} · host actions: {}", host_label.to_lowercase()))
+        .on_click(Msg::AccessMenu(!t.access));
+    if lax { button.tone("warning").into() } else { button.into() }
+}
+
+/// The permissions' panel, over the shield: the agent's modes at the left,
+/// host access at the right, each a column of choices with a dot at the
+/// one in force. It stays open to set both; a click outside or Esc closes it.
+fn access_panel(t: &Transcript) -> Node<Msg> {
+    let choice = |key: String, label: &str, on: bool, title: Option<&str>, msg: Msg| -> Node<Msg> {
+        let dot = ui::text(if on { "●" } else { "" }).key("dot").role("sand.access.dot");
+        let mut row = ui::row()
+            .key(key)
+            .role("sand.access.choice")
+            .align("center")
+            .child(dot)
+            .child(ui::text(label.to_string()).key("t").prop("wrap", "none"))
+            .on_click(msg);
+        if on {
+            row = row.tone("accent");
+        }
+        if let Some(title) = title {
+            row = row.title(title.to_string());
+        }
+        row.into()
+    };
+    let column = |key: &str, head: &str, rows: Vec<Node<Msg>>| {
+        ui::col()
+            .key(key)
+            .role("sand.access.column")
+            .child(ui::text(head.to_string()).key("head").role("sand.access.head"))
+            .children(rows)
+    };
+    let (choices, current) = t.choices(Setting::Mode);
+    let mut modes: Vec<Node<Msg>> = choices
+        .into_iter()
+        .map(|(value, name)| {
+            let on = current.as_deref() == Some(value.as_str());
+            choice(format!("m-{value}"), &name, on, None, Msg::Pick(Setting::Mode, value))
+        })
+        .collect();
+    if modes.is_empty() {
+        let mode = t.mode_name().unwrap_or("Set by the agent");
+        modes.push(ui::text(spans(&[(mode, "muted")])).key("only").role("sand.access.only").into());
+    }
+    let host = t.auto_approve.then_some(t.auto_in_pane);
+    let hosts = HOST_ACCESS
+        .iter()
+        .map(|(id, label, detail, access)| {
+            choice(id.replace('.', "-"), label, *access == host, Some(detail), Msg::HostAccess(*access))
+        })
+        .collect();
+    ui::overlay()
+        .key("access")
+        .role("sand.access")
+        .anchor(ui::Anchor::Node { id: ACCESS.to_string(), above: true })
+        .size("sm")
+        .actions(ui::Actions::new().outside("close"))
+        .on_action("close", Msg::AccessMenu(false))
+        .child(
+            ui::row()
+                .key("columns")
+                .role("sand.access.columns")
+                .align("start")
+                .child(column("agent", "Agent permissions", modes))
+                .child(column("host", "Host access", hosts)),
+        )
         .into()
 }
 
@@ -2086,9 +2326,10 @@ fn working(t: &Transcript, info: &Info) -> Option<Node<Msg>> {
 }
 
 /// The floating composer: the editor and a bar of the
-/// session's facts. Its roles are sand's own: Tern folds a composer with omp's
-/// roles to one row whenever the pane is not typed in, and this one stays put
-/// (`STYLE` draws it).
+/// session's facts. Its roles are sand's own, but it is Tern's composer by its
+/// `composerPart`s (Tern's "Composer capabilities"), with `foldUnfocused` off
+/// so it stays put when the pane is not typed in. `STYLE` draws it with the
+/// face Tern gives omp's.
 fn composer_node(t: &Transcript, composer: &Composer, info: &Info) -> Node<Msg> {
     let placeholder = match t.turn {
         _ if t.question.is_some() => "Answer the question above".to_string(),
@@ -2105,8 +2346,8 @@ fn composer_node(t: &Transcript, composer: &Composer, info: &Info) -> Node<Msg> 
         .cursor(composer.cursor_utf16())
         .placeholder(placeholder)
         .sendable(t.turn == Turn::Idle)
-        // Always a box of its own, however empty, at the bottom of the pane.
-        .min(Bound::h(Extent::Lines(2.0)))
+        // Always a line of its own, however empty, as omp's.
+        .min(Bound::h(Extent::Lines(1.0)))
         .max_lines(12u32)
         .on_send(|text| Msg::Send(text.to_owned()))
         .on_edit(|e| Msg::Edit { from: e.from, to: e.to, text: e.text.clone(), cursor: e.cursor, len: e.len })
@@ -2133,7 +2374,10 @@ fn composer_node(t: &Transcript, composer: &Composer, info: &Info) -> Node<Msg> 
         }
         _ => editor,
     };
-    let mut col = ui::col().key("composer").role("sand.composer");
+    // Tern's composer (its documented parts, not omp's roles): it folds, fits
+    // and answers as Tern's own. It stays open when the pane is not typed in.
+    let mut col =
+        ui::col().key("composer").role("sand.composer").prop("composerPart", "composer").prop("foldUnfocused", false);
     if let Some(alert) = composer.alert() {
         col = col.child(composer_alert(alert));
     }
@@ -2141,9 +2385,9 @@ fn composer_node(t: &Transcript, composer: &Composer, info: &Info) -> Node<Msg> 
         col = col.child(node);
     }
     if !composer.images.is_empty() {
-        col = col.child(attachments("images", &composer.images, true));
+        col = col.child(attachments("images", &composer.images, true).prop("composerPart", "attachments"));
     }
-    col.child(editor).child(bar(t, info)).child(facts(t, info)).into()
+    col.child(editor).child(bar(t, info)).into()
 }
 
 /// What was just tried in the composer and refused, at its top where the
@@ -2462,7 +2706,7 @@ fn chip(t: &Transcript, key: &str, role: &str, harness: &str, text: &str, label:
 /// One fact of the status line: an icon and its text, both in `tone`.
 fn fact(key: &str, icon: &str, text: String, tone: &str, title: String) -> Node<Msg> {
     let icon = ui::icon(icon).key("i");
-    let text = ui::text(text).key("t");
+    let text = ui::text(text).key("t").prop("wrap", "none");
     let (icon, text) = if tone.is_empty() { (icon, text) } else { (icon.tone(tone), text.tone(tone)) };
     ui::row().key(key).role("sand.composer.fact").align("center").title(title).child(icon).child(text).into()
 }
@@ -2478,8 +2722,8 @@ fn branch_chip(git: &Git, tern_review: Option<&str>) -> Node<Msg> {
         .role("sand.composer.branch")
         .align("center")
         .title(format!("{} ({what})", git.summary()))
-        .child(ui::icon("branch").key("i").tone("success"))
-        .child(ui::text(git.branch.clone()).key("t").tone("success"));
+        .child(ui::icon("branch").key("i"))
+        .child(ui::text(git.branch.clone()).key("t").prop("wrap", "none"));
     if !git.changes.is_empty() {
         chip = chip.child(
             ui::text(format!("●{}", git.changes.len())).key("n").role("sand.composer.branch.count").tone("warning"),
@@ -2557,36 +2801,22 @@ fn changes_sheet(files: Option<&[FileDiff]>, info: &Info) -> Node<Msg> {
     sheet.into()
 }
 
-/// The status line under the bar, on two lines that wrap rather than give
-/// way, however long the chips: where the session runs, its API and MCP
-/// servers, then the subscription's limits and sand's notifications.
-fn facts(t: &Transcript, info: &Info) -> Node<Msg> {
-    let mut facts = Vec::new();
-    let state = match t.turn {
-        Turn::Setup if t.setup.failed() => Some(("setup failed", "error", "x-circle")),
-        Turn::Setup => Some(("setting up", "pending", "box")),
-        Turn::Starting => Some(("starting", "pending", "play")),
-        Turn::Exited => Some(("exited", "error", "x-circle")),
+/// What the sandbox is doing while it is not ready for the agent, and its tone.
+fn sandbox_state(t: &Transcript) -> Option<(&'static str, &'static str)> {
+    match t.turn {
+        Turn::Setup if t.setup.failed() => Some(("setup failed", "error")),
+        Turn::Setup => Some(("setting up", "pending")),
+        Turn::Starting => Some(("starting", "pending")),
+        Turn::Exited => Some(("exited", "error")),
         _ => None,
-    };
-    if let Some((text, tone, icon)) = state {
-        facts.push(fact("state", icon, text.to_string(), tone, "Session".to_string()));
     }
-    // Where it runs: the sandbox, the directory in full, then its branch, kept together.
-    let mut place = ui::row().key("place").role("sand.composer.place").align("center").child(fact(
-        "sandbox",
-        "box",
-        info.sandbox.clone(),
-        "accent",
-        "Sandbox".to_string(),
-    ));
-    if let Some(workspace) = &info.workspace {
-        place = place.child(fact("workspace", "folder", workspace.clone(), "", workspace.clone()));
-    }
-    if let Some(git) = &info.git {
-        place = place.child(branch_chip(git, info.tern_review.as_deref()));
-    }
-    facts.push(place.into());
+}
+
+/// The sandbox: its icon, with what it is doing while it is not ready; its
+/// menu names it, says how the agent signs in and whether the API answers,
+/// and lists what it mounts.
+fn sandbox_menu(t: &Transcript, info: &Info) -> Node<Msg> {
+    let state = sandbox_state(t);
     // Subscription limits are reported only to Pro and Max plans, which names the sign-in.
     let kind = if info.vertex {
         "API (Vertex)"
@@ -2595,55 +2825,219 @@ fn facts(t: &Transcript, info: &Info) -> Node<Msg> {
     } else {
         "API"
     };
-    let api = match info.api {
-        Some(ApiState::Ok) => Some((format!("{kind} ✓"), "success")),
-        Some(ApiState::Blocked) => Some((format!("{kind} blocked"), "error")),
-        Some(ApiState::Unreachable) => Some((format!("{kind} ✗"), "error")),
-        _ => None,
+    let (api, api_tone) = match info.api {
+        Some(ApiState::Ok) => ("reachable", "success"),
+        Some(ApiState::Blocked) => ("blocked by the network policy", "error"),
+        Some(ApiState::Unreachable) => ("unreachable", "error"),
+        _ => ("not checked yet", "muted"),
     };
-    if let Some((text, tone)) = api {
-        let title = info.api_host.clone().unwrap_or_else(|| "The agent's API".to_string());
-        facts.push(fact("api", "globe", text, tone, title));
+    let tone = match (state, api_tone) {
+        (Some((_, tone)), _) => tone,
+        (None, "error") => "error",
+        _ => "accent",
+    };
+    let status = state.map_or("running", |(text, _)| text);
+    let mut menu = ui::menu()
+        .key("sandbox")
+        .role("sand.composer.sandbox")
+        .tone(tone)
+        .icon("box")
+        .trigger("quiet")
+        .size("sm")
+        .title(format!("Sandbox {} · {status} · {kind} {api}", info.sandbox))
+        .item(ui::MenuEntry::header("Sandbox"))
+        .item(ui::MenuItem::new("sandbox.name", info.sandbox.clone()).icon("box").detail(status))
+        .item(ui::MenuItem::new("sandbox.api", kind).icon("globe").detail(match &info.api_host {
+            Some(host) => format!("{api} · {host}"),
+            None => api.to_string(),
+        }))
+        .item(ui::MenuEntry::header("Mounts"));
+    if let Some((text, _)) = state {
+        menu = menu.text(text.to_string());
     }
-    facts.push(mcp_menu(&info.mcp));
-    let mut limits_line = Vec::new();
-    if let Some(limits) = &t.limits {
-        for (key, label, used, title) in [
-            ("limit5h", "5h", limits.five_hour, "Share of the 5-hour subscription limit used"),
-            ("limit7d", "7d", limits.seven_day, "Share of the weekly subscription limit used"),
-        ] {
-            let Some(used) = used else { continue };
-            let title = if limits.stale {
-                format!(
-                    "{title}. May be out of date: sand could not read the limits lately \
-                     (running `claude` on this computer renews an expired login)"
-                )
-            } else {
-                title.to_string()
-            };
-            let tone = if limits.stale {
-                ""
-            } else if used >= 90.0 {
-                "error"
-            } else if used >= 70.0 {
-                "warning"
-            } else {
-                "success"
-            };
-            let text =
-                if limits.stale { format!("{label} ~{}%", used.round()) } else { format!("{label} {}%", used.round()) };
-            limits_line.push(fact(key, "history", text, tone, title));
+    if info.mounts.is_empty() {
+        menu = menu.item(ui::MenuItem::new("mount.none", "No mounts").icon("folder").disabled(true));
+    }
+    for (i, mount) in info.mounts.iter().enumerate() {
+        menu = menu.item(ui::MenuItem::new(format!("mount.{i}"), mount.clone()).icon("folder"));
+    }
+    menu.into()
+}
+
+/// How a subscription limit's share reads: red from 90%, amber from 70%;
+/// none while the figures may be out of date.
+fn limit_tone(used: f64, stale: bool) -> &'static str {
+    if stale {
+        ""
+    } else if used >= 90.0 {
+        "error"
+    } else if used >= 70.0 {
+        "warning"
+    } else {
+        "success"
+    }
+}
+
+/// The subscription's limits, as the windows and their shares used.
+fn limit_windows(t: &Transcript) -> Vec<(&'static str, &'static str, &'static str, f64)> {
+    let Some(limits) = &t.limits else { return Vec::new() };
+    [("limit5h", "5h", "5-hour", limits.five_hour), ("limit7d", "7d", "Weekly", limits.seven_day)]
+        .into_iter()
+        .filter_map(|(key, short, long, used)| used.map(|used| (key, short, long, used)))
+        .collect()
+}
+
+/// The session's cost, as omp's: what it bills (`spend`), and a click opens
+/// the usage panel; before any cost, a gauge in its place.
+fn usage_chip(t: &Transcript, info: &Info) -> Node<Msg> {
+    let Some(usd) = t.cost else {
+        return ui::row()
+            .key("usage")
+            .role("sand.composer.usage")
+            .prop("composerPart", "usage")
+            .align("center")
+            .title("Usage")
+            .child(ui::icon("gauge").key("i"))
+            .on_click(Msg::ShowUsage)
+            .into();
+    };
+    let subscription = t.limits.is_some() && !info.vertex;
+    let spend = if subscription {
+        json!({"paid": 0.0, "subscription": usd})
+    } else {
+        json!({"paid": usd, "subscription": 0.0})
+    };
+    ui::text(spans(&[(&cost(usd), "muted")]))
+        .key("usage")
+        .role("sand.composer.usage")
+        .prop("composerPart", "usage")
+        .prop("spend", spend)
+        .prop("wrap", "none")
+        .title(format!("Session cost {} · click for usage", cost(usd)))
+        .on_click(Msg::ShowUsage)
+        .into()
+}
+
+/// The usage panel the cost opens, laid out as omp's own (Tern draws its
+/// roles): the session's figures, then the subscription's quotas.
+fn usage_panel(t: &Transcript, info: &Info) -> Node<Msg> {
+    let stat = |key: &str, label: &str, value: String, sub: String| -> Node<Msg> {
+        ui::col()
+            .key(key)
+            .role("omp.usage.stat")
+            .gap("xs")
+            .child(ui::text(label.to_string()).key("label").role("omp.usage.stat.label").prop("truncate", "end"))
+            .child(
+                ui::row()
+                    .key("figure")
+                    .gap("md")
+                    .align("end")
+                    .child(ui::text(value).key("value").role("omp.usage.stat.value").prop("truncate", "end")),
+            )
+            .child(ui::text(spans(&[(&sub, "muted")])).key("sub").role("omp.usage.stat.sub").prop("truncate", "end"))
+            .into()
+    };
+    let subscription = t.limits.is_some() && !info.vertex;
+    let (spent, billed) = match t.cost {
+        Some(usd) if subscription => (cost(usd), "covered by the subscription".to_string()),
+        Some(usd) if info.vertex => (cost(usd), "billed through Vertex AI".to_string()),
+        Some(usd) => (cost(usd), "paid through the API".to_string()),
+        None => ("—".to_string(), "no cost reported yet".to_string()),
+    };
+    let (context, window) = match t.context.filter(|(_, size)| *size > 0) {
+        Some((used, size)) => {
+            (format!("{:.0}%", (used as f64 / size as f64).min(1.0) * 100.0), format!("of {} tokens", compact(size)))
         }
-    }
-    limits_line.push(notices_menu(&notices(t, info)));
-    let line = |key: &str, children: Vec<Node<Msg>>| {
-        ui::row().key(key).role("sand.composer.facts.line").align("center").wrap(true).children(children)
+        None => ("—".to_string(), "not reported yet".to_string()),
     };
-    ui::col()
-        .key("facts")
-        .role("sand.composer.facts")
-        .child(line("where", facts))
-        .child(line("limits", limits_line))
+    let turns = t.entries.iter().filter(|e| matches!(e, Entry::User(..))).count();
+    let stats = ui::row()
+        .key("stats")
+        .role("omp.usage.stats")
+        .wrap(true)
+        .child(stat("session", "This session", spent, billed))
+        .child(stat("context", "Context", context, window))
+        .child(stat("turns", "Prompts", turns.to_string(), "sent this session".to_string()));
+
+    let stale = t.limits.as_ref().is_some_and(|l| l.stale);
+    let meta = if stale {
+        "may be out of date"
+    } else if subscription {
+        "Claude subscription"
+    } else {
+        ""
+    };
+    let head = ui::row()
+        .key("head")
+        .role("omp.usage.section")
+        .gap("sm")
+        .align("center")
+        .child(ui::text("Quotas").key("title").role("omp.usage.section.title"))
+        .child(ui::spacer().key("gap").grow(1.0))
+        .child(ui::text(spans(&[(meta, "muted")])).key("meta").role("omp.usage.section.meta"));
+    let windows = limit_windows(t);
+    let quotas: Node<Msg> = if windows.is_empty() {
+        let why = if info.vertex {
+            "Vertex AI reports no quotas."
+        } else {
+            "No quotas reported: they show for a Claude Pro or Max sign-in, once sand reads them."
+        };
+        ui::text(spans(&[(why, "muted")])).key("none").role("omp.usage.none").prop("wrap", "word").into()
+    } else {
+        let worst = windows.iter().map(|(.., used)| *used).fold(0.0, f64::max);
+        let dot = match limit_tone(worst, stale) {
+            "" => "muted",
+            tone => tone,
+        };
+        let rows = windows.iter().map(|(key, _, long, used)| {
+            let tone = match limit_tone(*used, stale) {
+                "" => "muted",
+                tone => tone,
+            };
+            let pct = format!("{}{}%", if stale { "~" } else { "" }, used.round());
+            ui::row()
+                .key(*key)
+                .role("omp.usage.window")
+                .gap("md")
+                .align("center")
+                .child(ui::text(*long).key("label").role("omp.usage.label").prop("truncate", "end"))
+                .child(
+                    ui::meter().key("meter").value((used / 100.0).clamp(0.0, 1.0)).style("bar").size("md").tone(tone),
+                )
+                .child(ui::text(spans(&[(&pct, tone)])).key("pct").role("omp.usage.pct"))
+                .into()
+        });
+        ui::row()
+            .key("claude")
+            .role("omp.usage.provider")
+            .gap("lg")
+            .align("start")
+            .child(
+                ui::col().key("who").role("omp.usage.provider.head").gap("xs").child(
+                    ui::row()
+                        .key("name")
+                        .gap("sm")
+                        .align("center")
+                        .child(ui::text(spans(&[("●", dot)])).key("dot").role("omp.usage.dot"))
+                        .child(ui::text(info.product.clone()).key("n").role("omp.usage.provider.name")),
+                ),
+            )
+            .child(
+                ui::col().key("windows").role("omp.usage.windows").grow(1.0).children(rows.collect::<Vec<Node<Msg>>>()),
+            )
+            .into()
+    };
+    let quotas = ui::col().key("quotas").role("omp.usage.quotas").child(head).child(quotas);
+    ui::overlay()
+        .key("usage")
+        .role("omp.overlay.usage")
+        .anchor(ui::Anchor::Center)
+        .size("lg")
+        .modal(true)
+        .head("Usage")
+        .end(ui::button("Close").key("close").variant("quiet").size("sm").keys(["esc"]).on_click(Msg::CloseUsage))
+        .child(stats)
+        .child(quotas)
         .into()
 }
 
@@ -2793,9 +3187,18 @@ fn mcp_menu(mcp: &[McpStatus]) -> Node<Msg> {
         .prop("items", items)
 }
 
-/// The composer's bar: the model, effort and mode pickers, the cost and send.
+/// The composer's bar, as omp's: the model, effort and mode pickers and the
+/// auto-approve toggle; where the session runs (Tern's own chips for the
+/// directory, the branch and its pull request, then sand's sandbox and MCP
+/// servers); and at the right the subscription's limits, sand's bell, the
+/// cost, which opens the usage panel, and send.
 fn bar(t: &Transcript, info: &Info) -> Node<Msg> {
-    let mut row = ui::row().key("bar").role("sand.composer.bar").align("center");
+    let mut row = ui::row().key("bar").role("sand.composer.bar").prop("composerPart", "bar").align("center");
+    // Tern's chips read the pane's directory, the workspace's only when sand
+    // started there; else sand says where it runs itself, below.
+    if !info.tern_chips {
+        row = row.prop("hostChips", Vec::<&str>::new());
+    }
     // Until the agent names its model, a spinner holds the chips' place: the
     // host's settings are only a guess, and the agent may pick otherwise.
     if matches!(t.turn, Turn::Setup | Turn::Starting) && t.model_name().is_none() {
@@ -2808,26 +3211,39 @@ fn bar(t: &Transcript, info: &Info) -> Node<Msg> {
                 .child(ui::spinner().tone("muted").key("spin")),
         );
     } else {
-        row = row.child(chip(t, "model", "sand.composer.model", &info.harness, info.model(t), "Model", Setting::Model));
-        if let Some(effort) = info.effort(t) {
-            row =
-                row.child(chip(t, "effort", "sand.composer.effort", &info.harness, effort, "Effort", Setting::Effort));
+        row = row.child(model_chip(t, info));
+    }
+    // What the agent, and the host's actions, may do without asking: one shield.
+    row = row.child(access_button(t));
+
+    // Where it runs, when Tern's chips do not say: the directory, then the branch.
+    if !info.tern_chips {
+        if let Some(workspace) = &info.workspace {
+            row = row.child(fact("workspace", "folder", workspace.clone(), "", workspace.clone()));
+        }
+        if let Some(git) = &info.git {
+            row = row.child(branch_chip(git, info.tern_review.as_deref()));
         }
     }
-    if let Some(mode) = t.mode_name() {
-        row = row.child(chip(t, "mode", "sand.composer.mode", &info.harness, mode, "Mode", Setting::Mode));
+    // sand's own chips, as omp's extras: Tern puts its chips just before
+    // this part, so the sandbox follows the pull request. It fills the bar,
+    // which leaves the rest at the right.
+    let mut extras =
+        ui::row().key("where").role("sand.composer.where").prop("composerPart", "extras").align("center").grow(1.0);
+    // Beside Tern's directory, until Tern says it shows the checkout itself
+    // (it may not, for a program it does not read it for): sand's branch.
+    if info.tern_chips
+        && !info.checkout_shown
+        && let Some(git) = &info.git
+    {
+        extras = extras.child(branch_chip(git, info.tern_review.as_deref()));
     }
-    // Host actions approved without asking: a permission setting too, so beside the mode.
-    row = row.child(auto_approve(t.auto_approve, t.auto_in_pane));
-
-    // The chips take what they need; cost and send sit at the right.
-    row = row.child(ui::row().key("fill").grow(1.0));
-
-    if let Some(usd) = t.cost {
-        row = row.child(
-            ui::text(spans(&[(&cost(usd), "muted")])).key("usage").role("sand.composer.usage").title("Session cost"),
-        );
+    extras = extras.child(sandbox_menu(t, info));
+    if !info.mcp.is_empty() {
+        extras = extras.child(mcp_menu(&info.mcp));
     }
+    row = row.child(extras);
+    row = row.child(notices_menu(&notices(t, info))).child(usage_chip(t, info));
     let action = if t.turn == Turn::Working {
         ui::row()
             .key("stop")
@@ -2863,6 +3279,7 @@ mod tests {
             product: "Claude Code".into(),
             sandbox: "claude-app".into(),
             workspace: Some("~/src/app".into()),
+            workspace_dir: None,
             mounts: vec!["/src/app (rw)  [primary workspace]".into()],
             mcp: vec![McpStatus { name: "github".into(), state: McpState::NeedsAuth }],
             api: Some(ApiState::Ok),
@@ -2873,6 +3290,8 @@ mod tests {
             effort: Some("high".into()),
             image: None,
             tern_review: None,
+            tern_chips: false,
+            checkout_shown: false,
             agent: Some(("Claude Agent".into(), "0.116.0".into())),
             verbose: true,
             prompts: None,
@@ -2896,6 +3315,93 @@ mod tests {
                 find(n.child_nodes(), role)
             }
         })
+    }
+
+    #[test]
+    fn tern_draws_the_directory_branch_and_pull_request_when_sand_started_in_the_workspace() {
+        let mut t = Transcript::default();
+        t.turn = Turn::Idle;
+        let t = t;
+        let roles = |info: &Info| -> (Vec<String>, Option<Value>) {
+            let v = view(&t, &Composer::default(), info);
+            let bar = find(region(&v, 1), "sand.composer.bar").unwrap();
+            let roles = bar
+                .child_nodes()
+                .iter()
+                .filter_map(|n| n.props().get("role").and_then(|r| r.as_str()).map(str::to_string))
+                .filter(|r| r.starts_with("sand.composer.") && !r.ends_with("model") && !r.ends_with("access"))
+                .collect();
+            (roles, bar.props().get("hostChips").cloned())
+        };
+        // sand told Tern the workspace: Tern's chips, then sand's extras, led by
+        // the branch until Tern says it shows the checkout.
+        let mut info = Info { tern_chips: true, ..info() };
+        let extras = |info: &Info| -> Vec<String> {
+            let v = view(&t, &Composer::default(), info);
+            let extras = find(region(&v, 1), "sand.composer.where").unwrap().clone();
+            extras.child_nodes().iter().map(|n| n.props()["role"].as_str().unwrap().to_string()).collect()
+        };
+        let (shown, chips) = roles(&info);
+        assert_eq!((chips, shown[0].as_str()), (None, "sand.composer.where"), "every chip of Tern's");
+        assert_eq!(extras(&info), ["sand.composer.branch", "sand.composer.sandbox", "sand.composer.mcp"]);
+        info.checkout_shown = true;
+        assert_eq!(extras(&info), ["sand.composer.sandbox", "sand.composer.mcp"]);
+        // Started elsewhere, Tern's chips would name the pane's directory: sand's own, however Tern shows the checkout.
+        info.tern_chips = false;
+        let (shown, chips) = roles(&info);
+        assert_eq!(chips, Some(json!([])));
+        assert_eq!(shown[..2], ["sand.composer.fact", "sand.composer.branch"]);
+    }
+
+    #[test]
+    fn the_cost_opens_a_usage_panel_of_the_session_and_the_subscriptions_quotas() {
+        let mut t = Transcript::default();
+        (t.turn, t.cost, t.context) = (Turn::Idle, Some(2.79), Some((80_000, 200_000)));
+        t.limits = Some(super::super::model::Limits { five_hour: Some(23.4), seven_day: Some(91.0), stale: false });
+        let v = view(&t, &Composer::default(), &info());
+        let bar = find(region(&v, 1), "sand.composer.bar").unwrap();
+        let usage = find(bar.child_nodes(), "sand.composer.usage").unwrap();
+        assert_eq!(usage.props()["spend"], json!({"paid": 0.0, "subscription": 2.79}), "a subscription pays");
+        assert!(find(bar.child_nodes(), "sand.composer.rate").is_none(), "the limits are in the panel");
+        // The sandbox's menu names the sign-in.
+        let sandbox = find(bar.child_nodes(), "sand.composer.sandbox").unwrap();
+        assert_eq!(sandbox.props()["items"][2]["label"], "Subscription");
+
+        t.usage = true;
+        let v = view(&t, &Composer::default(), &info());
+        let panel = &region(&v, 2)[0];
+        assert_eq!(
+            (panel.props()["role"].as_str(), panel.props()["head"].as_str(), panel.props()["modal"].as_bool()),
+            (Some("omp.overlay.usage"), Some("Usage"), Some(true))
+        );
+        let stats = find(panel.child_nodes(), "omp.usage.stats").unwrap();
+        let values: Vec<&str> = stats
+            .child_nodes()
+            .iter()
+            .map(|s| s.child_nodes()[1].child_nodes()[0].props()["text"].as_str().unwrap())
+            .collect();
+        assert_eq!(values, ["$2.79", "40%", "0"]);
+        let quotas = find(panel.child_nodes(), "omp.usage.quotas").unwrap();
+        let provider = find(quotas.child_nodes(), "omp.usage.provider").unwrap();
+        let windows = &provider.child_nodes()[1].child_nodes();
+        let rows: Vec<(&str, f64, &str)> = windows
+            .iter()
+            .map(|w| {
+                let c = w.child_nodes();
+                (
+                    c[0].props()["text"].as_str().unwrap(),
+                    c[1].props()["value"].as_f64().unwrap(),
+                    c[2].props()["spans"][0]["t"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(rows, [("5-hour", 23.4 / 100.0, "23%"), ("Weekly", 0.91, "91%")]);
+
+        // Without limits, it says why there are no quotas.
+        t.limits = None;
+        let v = view(&t, &Composer::default(), &info());
+        let quotas = find(region(&v, 2)[0].child_nodes(), "omp.usage.quotas").unwrap();
+        assert!(find(quotas.child_nodes(), "omp.usage.none").is_some());
     }
 
     #[test]
@@ -2994,8 +3500,11 @@ mod tests {
         assert_eq!(setup.props()["lines"][0]["status"], "running");
         let working = find(region(&v, 1), "omp.working").expect("a working line");
         assert_eq!(find(working.child_nodes(), "omp.working.label").unwrap().props()["text"], "Starting the sandbox");
-        let facts = find(region(&v, 1), "sand.composer.facts").unwrap();
-        assert_eq!(facts.child_nodes()[0].child_nodes()[0].child_nodes()[1].props()["text"], "setting up");
+        let sandbox = find(region(&v, 1), "sand.composer.sandbox").unwrap();
+        assert_eq!(
+            (sandbox.props()["text"].as_str(), sandbox.props()["tone"].as_str()),
+            (Some("setting up"), Some("pending"))
+        );
 
         t.setup.finish(now + Duration::from_secs(12));
         t.turn = Turn::Idle;
@@ -3069,34 +3578,22 @@ mod tests {
     }
 
     #[test]
-    fn subscription_limits_are_shown_beside_the_api_state() {
+    fn the_sandbox_names_the_sign_in() {
         let mut t = Transcript::default();
+        t.turn = Turn::Idle;
         let mut info = info();
-        let kind = |t: &Transcript, info: &Info| {
-            // Line by line: the API on the first, the limits on the second.
-            let tree = facts(t, info);
-            tree.child_nodes()
-                .iter()
-                .map(|line| {
-                    let shown = line.child_nodes().iter().map(|n| {
-                        format!("{:?}", n.child_nodes().iter().map(|c| c.props().clone()).collect::<Vec<_>>())
-                    });
-                    shown.collect::<String>() + "\n"
-                })
-                .collect::<String>()
+        let api = |t: &Transcript, info: &Info| {
+            let v = view(t, &Composer::default(), info);
+            let sandbox = find(region(&v, 1), "sand.composer.sandbox").unwrap().clone();
+            sandbox.props()["items"][2]["label"].as_str().unwrap().to_string()
         };
-        let shown = kind(&t, &info);
-        let (first, second) = shown.split_once('\n').unwrap();
-        assert!(first.contains("API ✓") && !shown.contains("5h"));
-        assert!(!second.contains("API"), "the API stays on the first line");
+        assert_eq!(api(&t, &info), "API");
+        // Subscription limits are reported only to Pro and Max plans, which names the sign-in.
         let meta = json!({"_claude/rateLimit": {"rateLimitType": "five_hour", "utilization": 0.8}});
         t.apply(&json!({"sessionUpdate": "usage_update", "used": 1, "size": 2, "_meta": meta}), Instant::now());
-        let shown = kind(&t, &info);
-        let (first, second) = shown.split_once('\n').unwrap();
-        assert!(first.contains("Subscription ✓") && !first.contains("5h"));
-        assert!(second.contains("5h 80%") && !shown.contains("7d"), "the limits alone on the second line");
+        assert_eq!(api(&t, &info), "Subscription");
         info.vertex = true;
-        assert!(kind(&t, &info).contains("API (Vertex) ✓"));
+        assert_eq!(api(&t, &info), "API (Vertex)");
     }
 
     #[test]
@@ -3211,27 +3708,54 @@ mod tests {
         assert_eq!(find(context.child_nodes(), "sand.context.used").unwrap().props()["text"], "40%");
         assert_eq!(find(context.child_nodes(), "sand.context.size").unwrap().props()["text"], "200k");
         assert_eq!(find(context.child_nodes(), "sand.context.fill").unwrap().props()["grow"], 0.4);
-        let lines = find(dock, "sand.composer.facts").unwrap().child_nodes();
-        assert_eq!(lines.len(), 2, "where it runs with its API and MCP servers, then limits and notifications");
-        let (facts, second) = (&lines[0], &lines[1]);
-        assert_eq!((facts.props()["wrap"].clone(), second.props()["wrap"].clone()), (json!(true), json!(true)));
-        assert_eq!(second.child_nodes().len(), 1, "no limits: the bell alone");
-        let place = &facts.child_nodes()[0];
-        let texts: Vec<&str> =
-            place.child_nodes().iter().map(|f| f.child_nodes()[1].props()["text"].as_str().unwrap()).collect();
-        assert_eq!(texts, ["claude-app", "~/src/app", "main"], "the sandbox, the full directory, then its branch");
-        assert_eq!(place.child_nodes()[2].child_nodes()[1].props()["tone"], "success");
-        assert_eq!(facts.child_nodes().len(), 3);
-        assert_eq!(facts.child_nodes()[1].child_nodes()[1].props()["tone"], "success");
-        let mcp = facts.child_nodes()[2].props();
-        assert_eq!(facts.child_nodes()[2].kind(), "menu");
+        // One row, as omp's: the chips, where it runs, then at the right the bell, the cost and send.
+        assert!(find(dock, "sand.composer.facts").is_none());
+        let bar = find(dock, "sand.composer.bar").unwrap();
+        let roles: Vec<&str> =
+            bar.child_nodes().iter().map(|n| n.props().get("role").and_then(|r| r.as_str()).unwrap_or("")).collect();
+        let at = roles.iter().position(|r| *r == "sand.composer.access").unwrap();
+        assert_eq!(roles[..at], ["sand.composer.model"], "the model's pill, then the shield");
+        assert_eq!(
+            roles[at + 1..],
+            [
+                "sand.composer.fact",
+                "sand.composer.branch",
+                "sand.composer.where",
+                "sand.notices",
+                "sand.composer.usage",
+                "sand.composer.send"
+            ],
+            "started elsewhere: sand's own directory and branch, then the sandbox and MCP"
+        );
+        assert_eq!(bar.props()["hostChips"], json!([]), "Tern's chips would name the pane's directory");
+        let at = |role: &str| find(bar.child_nodes(), role).unwrap();
+        let extras: Vec<&str> =
+            at("sand.composer.where").child_nodes().iter().map(|n| n.props()["role"].as_str().unwrap()).collect();
+        assert_eq!(extras, ["sand.composer.sandbox", "sand.composer.mcp"], "after Tern's chips, as omp's extras");
+        assert_eq!(at("sand.composer.where").props()["composerPart"], "extras");
+        assert_eq!(at("sand.composer.fact").child_nodes()[1].props()["text"], "~/src/app");
+        let branch = at("sand.composer.branch");
+        assert_eq!(branch.child_nodes()[1].props()["text"], "main");
+        assert!(branch.child_nodes()[1].props().get("tone").is_none(), "the branch is neutral, as omp's");
+        // The sandbox: its icon alone, and in its menu its name, the API and the mounts.
+        let sandbox = at("sand.composer.sandbox").props();
+        assert_eq!((sandbox["icon"].as_str(), sandbox.get("text")), (Some("box"), None));
+        assert_eq!(sandbox["tone"], "accent");
+        let labels: Vec<&str> =
+            sandbox["items"].as_array().unwrap().iter().filter_map(|i| i["label"].as_str()).collect();
+        assert_eq!(labels, ["claude-app", "API", "/src/app (rw)  [primary workspace]"]);
+        assert_eq!(sandbox["items"][2]["detail"], "reachable · api.anthropic.com");
+        let mcp = at("sand.composer.mcp").props();
         assert_eq!(
             (mcp["text"].as_str(), mcp["icon"].as_str(), mcp["tone"].as_str()),
             (Some("MCP 1 ⚠"), Some("plug"), Some("warning"))
         );
         assert_eq!(mcp["items"][1]["label"], "github");
         assert_eq!(mcp["items"][1]["detail"], "needs authorization: sbx mcp auth github");
-        assert_eq!(find(dock, "sand.composer.usage").unwrap().props()["spans"][0]["t"], "$0.04");
+        let usage = find(dock, "sand.composer.usage").unwrap().props();
+        assert_eq!(usage["spans"][0]["t"], "$0.04");
+        assert_eq!(usage["spend"], json!({"paid": 0.04, "subscription": 0.0}), "no limits: the API pays");
+        assert_eq!(usage["composerPart"], "usage");
         assert_eq!(main.last().unwrap().props()["role"], "sand.tail");
         assert_eq!(main.last().unwrap().kind(), "spacer");
     }
@@ -3250,19 +3774,24 @@ mod tests {
         let v = view(&t, &Composer::default(), &info());
         assert!(find(region(&v, 1), "sand.composer.loading").is_none());
         let composer = find(region(&v, 1), "sand.composer").unwrap();
-        assert_eq!(composer.child_nodes()[0].props()["min"], json!({"h": "2lines"}));
-        let text = |role: &str, v: &View<Msg>| {
-            let chip = find(region(v, 1), role).unwrap();
-            (chip.child_nodes()[1].props()["text"].as_str().unwrap().to_string(), chip.child_nodes().len())
-        };
-        assert_eq!(text("sand.composer.model", &v), ("opus".into(), 2));
-        // The effort: Tern's ring, filled to its level, then the level.
-        let effort = find(region(&v, 1), "sand.composer.effort").unwrap();
+        assert_eq!(composer.child_nodes()[0].props()["min"], json!({"h": "1lines"}));
+        // One pill, as omp's: Tern's effort ring, filled to its level, then the model.
+        let pill = find(region(&v, 1), "sand.composer.model").unwrap();
+        let roles: Vec<&str> = pill.child_nodes().iter().map(|n| n.props()["role"].as_str().unwrap()).collect();
+        assert_eq!(roles, ["sand.composer.effort", "sand.composer.model.pick"]);
+        let effort = &pill.child_nodes()[0];
         assert_eq!(
             (effort.child_nodes()[0].kind(), effort.child_nodes()[0].props()["level"].as_str()),
             ("effort", Some("high"))
         );
-        assert_eq!(effort.child_nodes()[1].child_nodes()[0].props()["text"], "high");
+        assert_eq!(pill.child_nodes()[1].child_nodes()[1].props()["text"], "opus");
+        // Tern's composer by its parts: kept open, without Tern's own chips; the effort is the model's own.
+        let part = |role: &str| find(region(&v, 1), role).unwrap().props()["composerPart"].clone();
+        assert_eq!(part("sand.composer"), "composer");
+        assert_eq!(composer.props()["foldUnfocused"], false);
+        assert_eq!(part("sand.composer.bar"), "bar");
+        assert_eq!(find(region(&v, 1), "sand.composer.bar").unwrap().props()["hostChips"], json!([]));
+        assert_eq!((part("sand.composer.model"), part("sand.composer.effort")), (json!("model"), json!("effort")));
 
         t.turn = Turn::Exited;
         t.set_options(&json!([
@@ -3272,7 +3801,7 @@ mod tests {
              "options": [{"value": "low", "name": "low"}, {"value": "max", "name": "max"}]}]));
         let v = view(&t, &Composer::default(), &info());
         let picker = |role: &str| find(region(&v, 1), role).unwrap().props().clone();
-        let model = picker("sand.composer.model");
+        let model = picker("sand.composer.model.pick");
         assert_eq!((model["value"].as_str(), model["variant"].as_str()), (Some("sonnet"), Some("quiet")));
         assert_eq!(model["options"][1], json!({"value": "opus", "label": "Opus 5.5", "icon": "provider:anthropic"}));
         // The model's menu is a combobox; open, it shows what its search matches.
@@ -3280,13 +3809,13 @@ mod tests {
         assert!(model.get("open").is_none_or(|o| o == false));
         t.model_menu = Some(super::super::model::ModelMenu { query: "op".into(), active: 0 });
         let v = view(&t, &Composer::default(), &info());
-        let model = find(region(&v, 1), "sand.composer.model").unwrap().props().clone();
+        let model = find(region(&v, 1), "sand.composer.model.pick").unwrap().props().clone();
         assert_eq!((model["open"].as_bool(), model["query"].as_str()), (Some(true), Some("op")));
         assert_eq!((model["options"].as_array().map(Vec::len), model["active"].as_str()), (Some(1), Some("opus")));
         t.model_menu = None;
         let v = view(&t, &Composer::default(), &info());
         let picker = |role: &str| find(region(&v, 1), role).unwrap().props().clone();
-        // The effort is a picker as the model is, behind Tern's ring; it does not search.
+        // The effort is a picker as the model is, under Tern's ring; it does not search.
         let effort = find(region(&v, 1), "sand.composer.effort").unwrap();
         assert_eq!(effort.child_nodes()[0].props()["level"], "low");
         let pick = picker("sand.composer.effort.pick");
@@ -3295,33 +3824,67 @@ mod tests {
         assert!(pick.get("search").is_none());
         let composer = find(region(&v, 1), "sand.composer").unwrap();
         assert!(composer.child_nodes()[0].props().get("readonly").is_none());
+    }
 
-        // The mode is a picker too, warning-toned when it drops the permission prompts.
+    #[test]
+    fn one_shield_picks_the_agents_permissions_and_host_access_side_by_side() {
+        let mut t = Transcript::default();
+        t.turn = Turn::Idle;
         t.modes = vec![
             super::super::model::Mode { id: "default".into(), name: "Default".into() },
             super::super::model::Mode { id: "bypassPermissions".into(), name: "Bypass Permissions".into() },
         ];
-        t.mode = Some("bypassPermissions".into());
-        let v = view(&t, &Composer::default(), &info());
-        let mode = find(region(&v, 1), "sand.composer.mode").unwrap().props().clone();
-        assert_eq!(mode["value"], "bypassPermissions");
-        assert_eq!((mode["variant"].as_str(), mode["tone"].as_str()), (Some("quiet"), Some("warning")));
-        assert_eq!(mode["options"][1]["label"], "Bypass Permissions");
-        // The auto-approve toggle is always there, off at first.
-        let toggle = find(region(&v, 1), "sand.auto").expect("the toggle, before any Allow all").props().clone();
-        assert_eq!((toggle["icon"].as_str(), toggle["on"].as_bool()), (Some("shield"), Some(false)));
+        t.mode = Some("default".into());
+        let shield = |t: &Transcript| {
+            find(region(&view(t, &Composer::default(), &info()), 1), "sand.composer.access").unwrap().props().clone()
+        };
+        let shown = shield(&t);
+        assert_eq!((shown["icon"].as_str(), shown.get("tone")), (Some("shield"), None), "nothing asks less: plain");
+        assert_eq!(shown["text"], "", "just the shield");
+        assert!(
+            find(region(&view(&t, &Composer::default(), &info()), 1), "sand.auto").is_none(),
+            "no toggle of its own"
+        );
 
-        // On, it sits right after the mode, not over the pane.
-        t.auto_approve = true;
+        // Open, a panel over it: the modes at the left, host access at the right, a dot at each one in force.
+        t.access = true;
         let v = view(&t, &Composer::default(), &info());
-        assert!(find(region(&v, 2), "sand.auto").is_none(), "nothing at the top right");
-        let bar = find(region(&v, 1), "sand.composer.bar").unwrap();
-        let roles: Vec<_> =
-            bar.child_nodes().iter().map(|n| n.props().get("role").and_then(|r| r.as_str()).unwrap_or("")).collect();
-        let at = roles.iter().position(|r| *r == "sand.composer.mode").unwrap();
-        assert_eq!(roles[at + 1], "sand.auto");
-        let toggle = bar.child_nodes()[at + 1].props();
-        assert_eq!((toggle["icon"].as_str(), toggle["on"].as_bool()), (Some("bolt"), Some(true)));
+        let panel = &region(&v, 2)[0];
+        assert_eq!(panel.props()["role"], "sand.access");
+        assert_eq!(panel.props()["anchor"], json!({"node": ACCESS, "side": "above"}));
+        assert_eq!(panel.props()["actions"]["outside"], "close");
+        let columns = find(panel.child_nodes(), "sand.access.columns").unwrap().child_nodes();
+        let column = |c: &Node<Msg>| -> Vec<(String, bool)> {
+            c.child_nodes()[1..]
+                .iter()
+                .map(|r| {
+                    (r.child_nodes()[1].props()["text"].as_str().unwrap().to_string(), r.props().get("tone").is_some())
+                })
+                .collect()
+        };
+        assert_eq!(columns[0].child_nodes()[0].props()["text"], "Agent permissions");
+        assert_eq!(column(&columns[0]), [("Default".to_string(), true), ("Bypass Permissions".into(), false)]);
+        assert_eq!(columns[1].child_nodes()[0].props()["text"], "Host access");
+        assert_eq!(
+            column(&columns[1]),
+            [
+                ("Ask first".to_string(), true),
+                ("Approve without asking".into(), false),
+                ("Approve, commands in a pane".into(), false)
+            ]
+        );
+        assert_eq!(columns[1].child_nodes()[2].props()["title"], "commands run in the background");
+
+        // Either asking less turns the shield amber.
+        t.mode = Some("bypassPermissions".into());
+        let shown = shield(&t);
+        assert_eq!((shown["icon"].as_str(), shown["tone"].as_str()), (Some("shield-alert"), Some("warning")));
+        t.mode = Some("default".into());
+        (t.auto_approve, t.auto_in_pane) = (true, true);
+        assert_eq!(shield(&t)["tone"], "warning");
+        let v = view(&t, &Composer::default(), &info());
+        let columns = find(region(&v, 2)[0].child_nodes(), "sand.access.columns").unwrap().child_nodes();
+        assert!(columns[1].child_nodes()[3].props().get("tone").is_some(), "in a pane, in force");
     }
 
     #[test]
@@ -3598,8 +4161,7 @@ mod tests {
             (Some("Download"), Some("Skip this build"))
         );
         // Its download is a notification in the bell, which nothing pulses for yet.
-        let lines = find(region(&v, 1), "sand.composer.facts").expect("the status facts").child_nodes();
-        let bell = lines[1].child_nodes().last().expect("the bell, last on the second line");
+        let bell = find(region(&v, 1), "sand.notices").expect("the bell");
         assert_eq!(
             (bell.props()["role"].as_str(), bell.props()["tone"].as_str()),
             (Some("sand.notices"), Some("accent"))

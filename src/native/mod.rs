@@ -212,6 +212,38 @@ pub fn start(info: Info) -> bool {
     true
 }
 
+/// Tells Tern the pane works in `dir`, as a shell does after a `cd` (OSC 7):
+/// the chips Tern adds to the composer's bar, the directory, the branch and
+/// its pull request, are then the workspace's wherever sand started. The
+/// shell says its own again at its next prompt.
+fn report_dir(dir: &std::path::Path) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut name = [0u8; 256];
+    // SAFETY: the buffer is writable for its whole length, which is passed.
+    let host = if unsafe { libc::gethostname(name.as_mut_ptr().cast(), name.len()) } == 0 {
+        let end = name.iter().position(|&b| b == 0).unwrap_or(name.len());
+        String::from_utf8_lossy(&name[..end]).into_owned()
+    } else {
+        String::new()
+    };
+    let mut out = std::io::stdout().lock();
+    write!(out, "\x1b]7;file://{host}{}\x1b\\", file_url_path(dir))?;
+    out.flush()
+}
+
+/// A path as a `file://` URL's: `/` kept, every byte but the unreserved ones percent-encoded.
+fn file_url_path(dir: &std::path::Path) -> String {
+    use std::os::unix::ffi::OsStrExt;
+    let mut path = String::new();
+    for &b in dir.as_os_str().as_bytes() {
+        match b {
+            b'/' | b'-' | b'.' | b'_' | b'~' | b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' => path.push(b as char),
+            _ => path.push_str(&format!("%{b:02X}")),
+        }
+    }
+    path
+}
+
 /// The surface thread: connects, then draws until the chat ends or setup closes it.
 fn surface(
     info: Info,
@@ -229,6 +261,10 @@ fn surface(
         let _ = ready.send(None);
         return Ok(0);
     };
+    let mut info = info;
+    if let Some(dir) = &info.workspace_dir {
+        info.tern_chips = report_dir(dir).is_ok();
+    }
     let sf = driver::open(&mut session, &info)?;
     let _ = ready.send(Some(waker.clone()));
     let mut driver = Driver::new(info, tx, Some(waker));
@@ -588,6 +624,12 @@ mod tests {
     }
 
     #[test]
+    fn the_workspace_goes_to_tern_as_a_file_url_path() {
+        assert_eq!(file_url_path(std::path::Path::new("/home/me/dev/sand")), "/home/me/dev/sand");
+        assert_eq!(file_url_path(std::path::Path::new("/home/me/my app/ü#1")), "/home/me/my%20app/%C3%BC%231");
+    }
+
+    #[test]
     fn the_command_line_forces_native_sessions_on_or_off() {
         let profile = Profile::resolve("claude", &crate::config::Config::default()).unwrap();
         assert!(eligible(false, false, &profile, &[], Some(true), false));
@@ -607,7 +649,7 @@ mod tests {
                 // The model chip is a picker of the agent's models.
                 after(
                     r#""sendable":true"#,
-                    event(json!({"ev": "change", "sf": "s1", "id": "dock.composer.bar.model", "value": "haiku"})),
+                    event(json!({"ev": "change", "sf": "s1", "id": "dock.composer.bar.model.pick", "value": "haiku"})),
                 ),
                 after(r#""value":"haiku""#, "hi\r"),
                 // The tool waits for permission: Approve, over the composer.
