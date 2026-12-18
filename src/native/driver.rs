@@ -429,6 +429,10 @@ impl Driver {
     fn start(&mut self, spec: ChatSpec, now: Instant) {
         self.t.setup.finish(now);
         self.t.turn = Turn::Starting;
+        // Host access as the person left it in this sandbox's last session,
+        // which sand reads from its record once set up, after this surface opened.
+        self.t.auto_approve = crate::network::auto_approve();
+        self.t.auto_in_pane = crate::network::auto_in_pane();
         let ChatSpec { sbx, launch, log, paths, cwd, profile, sandbox, mcp, servers, workspace, mounts, usage_poke } =
             spec;
         self.workspace = workspace.clone();
