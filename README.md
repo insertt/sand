@@ -714,6 +714,13 @@ sandbox, like `sand mount`, with no further question since you typed it; and
 `/help` lists them all. Resuming and forking need an agent that supports ACP's
 session listing, loading and forking.
 
+Click the gear in the composer or type `/settings` to change sand’s defaults
+for future runs. Choose the default harness, start in a shell, toggle the
+native interface and usage limits, or configure nightly images and updates.
+Save with Ctrl+S or Cmd+S, or press Esc to discard changes. Harness-specific
+overrides still take precedence. If you turn off native chat or choose a
+shell, run `sand --native --no-shell` in Tern to get back to settings.
+
 Typing `@` completes file names from the workspace, and `@../` reaches into the
 other directories the sandbox has mounted.
 

@@ -715,6 +715,7 @@ pub enum Msg {
     /// Refresh), and that closed.
     ShowChanges,
     CloseChanges,
+    Settings(super::settings::Action),
     /// The cost in the bar: the usage panel, and that closed.
     ShowUsage,
     CloseUsage,
@@ -858,6 +859,9 @@ fn floating(t: &Transcript, composer: &Composer, info: &Info) -> Vec<Node<Msg>> 
         let what = if t.turn == Turn::Setup { "stop setting up" } else { "exit" };
         // As long as the second press is awaited.
         return vec![ui::toast(format!("Press {key} again to {what}")).key("exit").ttl(2000u64).into()];
+    }
+    if let Some(settings) = &t.settings {
+        return vec![settings.view()];
     }
     if let Some(image) = &t.preview {
         return vec![preview(image)];
@@ -3972,7 +3976,16 @@ fn bar(t: &Transcript, info: &Info) -> Node<Msg> {
     if !info.mcp.is_empty() {
         extras = extras.child(mcp_menu(&info.mcp));
     }
-    row = row.child(extras);
+    row = row.child(extras).child(
+        ui::button("")
+            .key("settings")
+            .icon("gear")
+            .size("sm")
+            .variant("quiet")
+            .role("sand.composer.settings")
+            .title("Sand settings (/settings)")
+            .on_click(Msg::Settings(super::settings::Action::Open)),
+    );
     row = row.child(notices_menu(&notices(t, info))).child(usage_chip(t, info));
     let action = if t.turn == Turn::Working {
         ui::row()
@@ -4575,6 +4588,7 @@ mod tests {
                 "sand.composer.fact",
                 "sand.composer.branch",
                 "sand.composer.where",
+                "sand.composer.settings",
                 "sand.notices",
                 "sand.composer.usage",
                 "sand.composer.send"
