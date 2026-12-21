@@ -130,6 +130,9 @@ pub struct Client {
     pub servers: Value,
     /// Whether the agent takes a `systemPrompt` to append sand's instructions with.
     pub system_prompt: bool,
+    /// Whether the agent's own sand mod registers sand's tools and their guidance,
+    /// so that the `sand-acp` server would only repeat them.
+    pub mod_tools: bool,
 }
 
 /// What sand adds to the agent's system prompt: tool heads read the
@@ -145,7 +148,15 @@ Sand displays PNG, JPEG, GIF and WebP images up to 16 MiB inline. Leave the file
 
 impl Client {
     pub fn new(to: Box<dyn Write + Send>, paths: Option<PathMap>) -> Self {
-        Self { to, paths, next_id: 1, calls: HashMap::new(), servers: json!([]), system_prompt: false }
+        Self {
+            to,
+            paths,
+            next_id: 1,
+            calls: HashMap::new(),
+            servers: json!([]),
+            system_prompt: false,
+            mod_tools: false,
+        }
     }
 
     fn send(&mut self, message: &Value) -> io::Result<()> {
@@ -201,6 +212,14 @@ impl Client {
         if self.system_prompt {
             let text = format!("{INSTRUCTIONS}\n\n{IMAGE_INSTRUCTIONS}");
             params["systemPrompt"] = json!({"mode": "append", "content": [{"type": "text", "text": text}]});
+            // The mod already gives the agent these tools and their guidance; a
+            // second copy costs context on every turn. Without a system prompt
+            // the server stays, as the image guidance has no other way in.
+            if self.mod_tools
+                && let Some(servers) = params["mcpServers"].as_array_mut()
+            {
+                servers.retain(|s| s["name"] != "sand-acp");
+            }
         } else if let Some(servers) = params["mcpServers"].as_array_mut() {
             // Some agents take instructions only through MCP. Scope these to
             // native sessions, since the same server also runs in plain CLIs.
@@ -367,6 +386,19 @@ mod tests {
                 .any(|e| e["name"] == "SAND_IMAGE_INSTRUCTIONS" && e["value"].as_str().unwrap().contains("sandbox:/"))
         );
         client.system_prompt = true;
+        assert_eq!(client.session("/w", json!({}))["mcpServers"], client.servers);
+    }
+
+    #[test]
+    fn the_server_is_left_out_when_the_mod_gives_the_tools() {
+        let mut client = Client::new(Box::new(Shared::default()), None);
+        client.servers = json!([crate::network::mcp_server("/home/agent"), {"name": "other"}]);
+        client.mod_tools = true;
+        // Without a system prompt only the server carries the image guidance.
+        assert_eq!(client.session("/w", json!({}))["mcpServers"][0]["name"], "sand-acp");
+        client.system_prompt = true;
+        assert_eq!(client.session("/w", json!({}))["mcpServers"], json!([{"name": "other"}]));
+        client.mod_tools = false;
         assert_eq!(client.session("/w", json!({}))["mcpServers"], client.servers);
     }
 
