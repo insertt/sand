@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 use tern_sdk::ui::{
-    self, Bound, ChartCol, ChartKind, ChecklistItem, Extent, IconAction, Node, Phase, Point, Span,
+    self, Bound, ChartCol, ChartKind, ChecklistItem, CodeMark, Extent, IconAction, Node, Phase, Point, Span, Tone,
     ToolButton, ToolPreview, TraceLine, View,
 };
 
@@ -1767,6 +1767,10 @@ fn tool_node(key: String, tool: &ToolCall, permission: Option<&Permission>, t: &
                 }
             }
         }
+        None if let Some(description) = &tool.description => {
+            let title = if tool.title.is_empty() || tool.title == *description { tool_verb(tool) } else { &tool.title };
+            node.title(title.to_string()).target(description.clone()).target_kind("text")
+        }
         None if tool.title.is_empty() || tool.host.is_some() => node.title(tool_verb(tool)),
         None => node.title(tool.title.clone()),
     };
@@ -1793,6 +1797,7 @@ fn tool_node(key: String, tool: &ToolCall, permission: Option<&Permission>, t: &
     if let Some(stat) = &stat {
         node = node.meta(vec![stat.clone().into()]);
     }
+    let blocks = if execute { bash_blocks(tool) } else { None };
     let has_body = !tool.content.is_empty() || (execute && (tool.status != ToolStatus::Pending || shows_command(tool)));
     if has_body {
         // As omp: everything starts folded to its preview but an edit, which
@@ -1811,6 +1816,8 @@ fn tool_node(key: String, tool: &ToolCall, permission: Option<&Permission>, t: &
             move |collapsed| Msg::Toggle(key.clone(), collapsed)
         });
         node = match tool.kind.as_str() {
+            // Limit the entire excerpt even when grep spans many files.
+            "execute" if blocks.is_some() => node.preview(ToolPreview::Lines(16)),
             // The command and its output clamp themselves.
             "execute" => node.prop("preview", "children"),
             // A read's contents are the agent's business: the head says what it read.
@@ -1833,7 +1840,7 @@ fn tool_node(key: String, tool: &ToolCall, permission: Option<&Permission>, t: &
     }
     if execute {
         if has_body {
-            node = node.child(run(tool));
+            node = node.child(run(tool, blocks));
         }
         return node.into();
     }
@@ -1845,6 +1852,12 @@ fn tool_node(key: String, tool: &ToolCall, permission: Option<&Permission>, t: &
                 .role("omp.tool.bash.output")
                 .preview(10)
                 .into(),
+            ToolContent::Text(text) if tool.kind == "search" => {
+                for (part, block) in search_blocks(text).into_iter().enumerate() {
+                    node = node.child(block.key(format!("{i}-{part}")));
+                }
+                continue;
+            }
             ToolContent::Text(text) => ui::md(text.clone()).key(i).into(),
             ToolContent::Diff { path, old, new } => {
                 ui::diff().key(i).path(path.clone()).prop("hunks", hunks(old.as_deref(), new)).into()
@@ -1853,6 +1866,185 @@ fn tool_node(key: String, tool: &ToolCall, permission: Option<&Permission>, t: &
         node = node.child(child);
     }
     node.into()
+}
+
+/// Grep labels hits with path:line: and surrounding context with path-line-.
+fn grep_line(line: &str) -> Option<(&str, u64, bool, &str)> {
+    // A name like lib-2-dev can also look like a context prefix.
+    let mut context = None;
+    for (i, sep) in line.match_indices([':', '-']) {
+        let rest = &line[i + 1..];
+        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+        if i > 0
+            && digits > 0
+            && rest[digits..].starts_with(sep)
+            && let Ok(number @ 1..) = rest[..digits].parse()
+        {
+            let row = (&line[..i], number, sep == ":", &rest[digits + 1..]);
+            if sep == ":" || std::path::Path::new(row.0).extension().is_some() {
+                return Some(row);
+            }
+            context = Some(row);
+        }
+    }
+    context
+}
+
+/// Only interpret a completed, single output. Live streams, diagnostics and
+/// terminal styling stay in the ANSI view.
+fn bash_blocks(tool: &ToolCall) -> Option<Vec<ui::Code<Msg>>> {
+    if tool.status != ToolStatus::Done || tool.host.is_some() {
+        return None;
+    }
+    let (command, TargetKind::Command) = tool.target.as_ref()? else { return None };
+    let [ToolContent::Text(text)] = tool.content.as_slice() else { return None };
+    if text.contains(['\x1b', '\0']) || tool.description.as_deref() == Some(text.trim()) {
+        return None;
+    }
+    let script = super::model::shell_script(command);
+    let words = super::describe::single_command(script.as_deref().unwrap_or(command))?;
+    let (program, args) = words.split_first()?;
+    let args: Vec<_> = args.iter().map(String::as_str).collect();
+    let text = code_body(text);
+    if text.is_empty() {
+        return None;
+    }
+    let (path, start) = match program.rsplit('/').next()? {
+        "grep" | "rg" => {
+            return Some(match grep_file(&args) {
+                Some((path, false)) => vec![ui::code(text).path(path)],
+                Some((path, true)) => grep_blocks(text, Some(path)),
+                None => grep_blocks(text, None),
+            });
+        }
+        "tail" => match args.as_slice() {
+            [file] => (*file, None),
+            ["-n" | "--lines", count, file] => (*file, tail_start(count)?),
+            [flag, file] => {
+                let count = flag
+                    .strip_prefix("-n")
+                    .or_else(|| flag.strip_prefix("--lines="))
+                    .or_else(|| flag.strip_prefix('-'))?;
+                (*file, tail_start(count)?)
+            }
+            _ => return None,
+        },
+        "sed" => {
+            let ["-n", range, file] = args.as_slice() else { return None };
+            let range = range.strip_suffix('p')?;
+            let first = match range.split_once(',') {
+                Some((first, last)) if last == "$" || last.parse::<u64>().is_ok() => first,
+                None => range,
+                _ => return None,
+            };
+            (*file, Some(first.parse::<i64>().ok().filter(|n| *n > 0)?))
+        }
+        _ => return None,
+    };
+    if path.starts_with('-') || path.contains(['*', '?', '[', '$', '`']) {
+        return None;
+    }
+    let mut code = ui::code(text).path(path);
+    if let Some(start) = start {
+        code = code.numbers(true).start(start);
+    }
+    Some(vec![code])
+}
+
+fn tail_start(count: &str) -> Option<Option<i64>> {
+    let n = count.parse::<i64>().ok()?;
+    Some((count.starts_with('+') && n > 0).then_some(n))
+}
+
+/// With one input file grep usually omits the path. Only infer it when
+/// the arguments distinguish a file from a pattern or an option value.
+fn grep_file<'a>(args: &[&'a str]) -> Option<(&'a str, bool)> {
+    let mut numbered = false;
+    let mut args = args.iter().copied().peekable();
+    while let Some(flag) = args.next_if(|arg| arg.starts_with('-')) {
+        match flag {
+            "--" => break,
+            "-A" | "-B" | "-C" | "-m" | "--context" | "--after-context" | "--before-context" => {
+                args.next()?.parse::<u64>().ok()?;
+            }
+            "--line-number" => numbered = true,
+            "--ignore-case" | "--fixed-strings" => {}
+            _ if flag[1..].chars().all(|c| "niwEFvsh".contains(c)) => numbered |= flag.contains('n'),
+            _ if ["-A", "-B", "-C"].iter().any(|prefix| flag.starts_with(prefix)) => {
+                flag[2..].parse::<u64>().ok()?;
+            }
+            _ => return None,
+        }
+    }
+    let _pattern = args.next()?;
+    let path = args.next()?;
+    (args.next().is_none() && !path.starts_with('-') && !path.contains(['*', '?', '[', '$', '`']))
+        .then_some((path, numbered))
+}
+
+fn code_body(text: &str) -> &str {
+    let body = text
+        .strip_prefix("```")
+        .and_then(|s| s.split_once('\n'))
+        .and_then(|(_, body)| body.trim_end().strip_suffix("```"))
+        .unwrap_or(text);
+    body.strip_suffix('\n').unwrap_or(body)
+}
+
+fn search_blocks(text: &str) -> Vec<ui::Code<Msg>> {
+    grep_blocks(code_body(text), None)
+}
+
+/// Give Tern the original source and gutter for each file. Keep summaries,
+/// file lists and other formats literal, including Markdown punctuation.
+fn grep_blocks<'a>(text: &'a str, file: Option<&'a str>) -> Vec<ui::Code<Msg>> {
+    let parse = |line: &'a str| {
+        if let Some(path) = file {
+            let end = line.bytes().take_while(u8::is_ascii_digit).count();
+            if end > 0 && line[end..].starts_with([':', '-']) {
+                return Some((path, line[..end].parse().ok()?, line[end..].starts_with(':'), &line[end + 1..]));
+            }
+        }
+        grep_line(line)
+    };
+    if let Some(path) = file
+        && !text.lines().any(|line| parse(line).is_some())
+    {
+        return vec![ui::code(text).path(path)];
+    }
+    let mut blocks = Vec::new();
+    let mut lines = text.lines().peekable();
+    while let Some(line) = lines.peek() {
+        let Some((path, ..)) = parse(line) else {
+            let mut plain = Vec::new();
+            while let Some(next) = lines.next_if(|next| parse(next).is_none()) {
+                plain.push(next);
+            }
+            blocks.push(ui::code(plain.join("\n")).lang("text"));
+            continue;
+        };
+        let mut nums = Vec::new();
+        let mut code = Vec::new();
+        let mut marks = Vec::new();
+        while let Some(next) = lines.peek() {
+            if *next == "--" {
+                lines.next();
+                continue;
+            }
+            let Some((file, n, matched, body)) = parse(next) else { break };
+            if file != path || nums.last().is_some_and(|last| n <= *last) {
+                break;
+            }
+            nums.push(n);
+            code.push(body);
+            if matched {
+                marks.push(CodeMark { line: n, tone: Some(Tone::Accent), ..Default::default() });
+            }
+            lines.next();
+        }
+        blocks.push(ui::code(code.join("\n")).path(path).numbers(true).nums(nums).marks(marks));
+    }
+    blocks
 }
 
 /// A command's output without the Markdown fence agents wrap it in
@@ -1879,7 +2071,7 @@ fn shows_command(tool: &ToolCall) -> bool {
 
 /// A command's body as omp's run: the command (see `shows_command`), its
 /// output following the tail, and a foot with how it ended and its clock.
-fn run(tool: &ToolCall) -> Node<Msg> {
+fn run(tool: &ToolCall, blocks: Option<Vec<ui::Code<Msg>>>) -> Node<Msg> {
     let tone = match tool.status {
         ToolStatus::Failed => Some("error"),
         ToolStatus::Cancelled => Some("warning"),
@@ -1899,33 +2091,39 @@ fn run(tool: &ToolCall) -> Node<Msg> {
         );
     }
     let mut exit = None;
-    for (i, content) in tool.content.iter().enumerate() {
-        let child: Node<Msg> = match content {
-            // Claude Code sends the description as the content until output comes.
-            ToolContent::Text(text) if tool.description.as_deref() == Some(text.trim()) => continue,
-            // A command run on the host: its output, without what sand tells the agent.
-            ToolContent::Text(text) if tool.host.is_some() => {
-                let text = unfence(text);
-                let (status, output) = host_output(&text);
-                exit = exit.or(status);
-                ui::ansi(output.to_string())
+    if let Some(blocks) = blocks {
+        for (i, block) in blocks.into_iter().enumerate() {
+            col = col.child(block.key(i).role("omp.tool.bash.output"));
+        }
+    } else {
+        for (i, content) in tool.content.iter().enumerate() {
+            let child: Node<Msg> = match content {
+                // Claude Code sends the description as the content until output comes.
+                ToolContent::Text(text) if tool.description.as_deref() == Some(text.trim()) => continue,
+                // A command run on the host: its output, without what sand tells the agent.
+                ToolContent::Text(text) if tool.host.is_some() => {
+                    let text = unfence(text);
+                    let (status, output) = host_output(&text);
+                    exit = exit.or(status);
+                    ui::ansi(output.to_string())
+                        .key(i)
+                        .role("omp.tool.bash.output")
+                        .follow(!tool.status.settled())
+                        .preview(10)
+                        .into()
+                }
+                ToolContent::Text(text) => ui::ansi(unfence(text))
                     .key(i)
                     .role("omp.tool.bash.output")
                     .follow(!tool.status.settled())
                     .preview(10)
-                    .into()
-            }
-            ToolContent::Text(text) => ui::ansi(unfence(text))
-                .key(i)
-                .role("omp.tool.bash.output")
-                .follow(!tool.status.settled())
-                .preview(10)
-                .into(),
+                    .into(),
             ToolContent::Diff { path, old, new } => {
-                ui::diff().key(i).path(path.clone()).prop("hunks", hunks(old.as_deref(), new)).into()
-            }
-        };
-        col = col.child(child);
+                    ui::diff().key(i).path(path.clone()).prop("hunks", hunks(old.as_deref(), new)).into()
+                }
+            };
+            col = col.child(child);
+        }
     }
     let (state, tone) = match (tool.status, exit) {
         (ToolStatus::Pending | ToolStatus::Running, _) => ("Running".to_string(), "pending"),
@@ -2399,9 +2597,7 @@ fn working(t: &Transcript, info: &Info) -> Option<Node<Msg>> {
         Turn::Working if t.permission.is_none() => {
             let label = match (t.running_tool(), t.entries.last()) {
                 (Some(tool), _) => match &tool.target {
-                    Some(_) if tool.kind == "execute" && tool.summary().is_some() => {
-                        tool.summary().unwrap_or_default().to_string()
-                    }
+                    _ if let Some(summary) = tool.summary() => summary.to_string(),
                     Some((target, _)) => format!("{} {target}", tool_verb(tool)),
                     None => tool.title.clone(),
                 },
@@ -4924,6 +5120,181 @@ mod tests {
         let working = find(region(&v, 1), "omp.working").unwrap();
         let label = find(working.child_nodes(), "omp.working.label").unwrap();
         assert_eq!(label.props()["text"], "Run the tests");
+    }
+
+    #[test]
+    fn a_tool_reason_is_visible_in_the_header_and_while_working() {
+        let (mut t, now) = (Transcript::default(), Instant::now());
+        t.turn = Turn::Working;
+        t.apply(
+            &json!({"sessionUpdate": "tool_call", "toolCallId": "t1", "kind": "other",
+                "title": "docs: lookup", "status": "in_progress", "rawInput": {"reason": "Check the SDK version"}}),
+            now,
+        );
+        let v = view(&t, &Composer::default(), &info());
+        let tool = &region(&v, 0)[0];
+        assert_eq!(tool.props()["title"], "docs: lookup");
+        assert_eq!(tool.props()["target"], "Check the SDK version");
+        assert_eq!(tool.props()["intent"], "Check the SDK version");
+        assert_eq!(find(region(&v, 1), "omp.working.label").unwrap().props()["text"], "Check the SDK version");
+    }
+
+    #[test]
+    fn search_results_highlight_hits_in_their_source_files() {
+        let mut t = Transcript::default();
+        let text = "```console\nsrc/a.rs-81-    /// `tools`\nsrc/a.rs:82:    pub tools: bool,\n--\nsrc/a.rs:91:tools\nb.py:3:# tools\n```";
+        t.apply(
+            &json!({"sessionUpdate": "tool_call", "toolCallId": "s", "kind": "search",
+                "title": "Search", "status": "completed",
+                "content": [{"type": "content", "content": {"type": "text", "text": text}}]}),
+            Instant::now(),
+        );
+        let v = view(&t, &Composer::default(), &info());
+        let blocks = region(&v, 0)[0].child_nodes();
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0].kind(), "code");
+        let props = blocks[0].props();
+        assert_eq!(props["path"], "src/a.rs");
+        assert_eq!(props["text"], "    /// `tools`\n    pub tools: bool,\ntools");
+        assert_eq!(props["nums"], json!([81, 82, 91]));
+        assert_eq!(props["marks"], json!([{"line":82,"tone":"accent"},{"line":91,"tone":"accent"}]));
+        assert_eq!(blocks[1].props()["path"], "b.py");
+    }
+
+    #[test]
+    fn grep_keeps_numbers_in_paths_and_source() {
+        assert_eq!(grep_line("lib-2-dev/a.rs-8-// b:12:foo"), Some(("lib-2-dev/a.rs", 8, false, "// b:12:foo")));
+    }
+
+    #[test]
+    fn unnumbered_search_output_is_literal_code() {
+        let text = "  # heading\n- **literal** `name`";
+        let block: Node<Msg> = search_blocks(text).pop().unwrap().into();
+        assert_eq!(block.kind(), "code");
+        assert_eq!(block.props()["text"], text);
+        assert_eq!(block.props()["lang"], "text");
+    }
+
+    fn bash_output(command: &str, status: &str, text: &str) -> (String, Value) {
+        let mut t = Transcript::default();
+        t.apply(
+            &json!({"sessionUpdate": "tool_call", "toolCallId": "s", "kind": "execute",
+                "title": "Bash", "status": status, "rawInput": {"command": command},
+                "content": [{"type": "content", "content": {"type": "text", "text": text}}]}),
+            Instant::now(),
+        );
+        let v = view(&t, &Composer::default(), &info());
+        let output = find(region(&v, 0), "omp.tool.bash.output").unwrap();
+        (output.kind().into(), json!(output.props()))
+    }
+
+    #[test]
+    fn bash_grep_uses_the_source_gutter_with_or_without_filename_prefixes() {
+        let (_, plain) = bash_output("grep foo a.rs", "completed", "12:foo");
+        assert_eq!(plain["text"], "12:foo");
+        for (command, text) in [
+            ("grep -n -C 1 'foo|bar' a.rs", "8-    // context\n9:    foo();"),
+            ("rg -n 'foo|bar' src", "a.rs-8-    // context\na.rs:9:    foo();"),
+        ] {
+            let (kind, props) = bash_output(command, "completed", text);
+            assert_eq!(kind, "code");
+            assert_eq!(props["path"], "a.rs");
+            assert_eq!(props["text"], "    // context\n    foo();");
+            assert_eq!(props["nums"], json!([8, 9]));
+            assert_eq!(props["marks"], json!([{"line":9,"tone":"accent"}]));
+        }
+    }
+
+    #[test]
+    fn bash_excerpts_keep_indentation_and_only_number_known_ranges() {
+        for (command, start) in [
+            ("sed -n '12,30p' 'a b.rs'", Some(12)),
+            ("/bin/bash -lc \"tail -n +9 'a b.rs'\"", Some(9)),
+            ("tail -20 'a b.rs'", None),
+            ("tail -n 10 'a b.rs'", None),
+            ("grep foo 'a b.rs'", None),
+        ] {
+            let (kind, props) = bash_output(command, "completed", "```console\n    foo();\n```");
+            assert_eq!(kind, "code", "{command}");
+            assert_eq!(props["path"], "a b.rs");
+            assert_eq!(props["text"], "    foo();");
+            assert_eq!(props["start"].as_i64(), start);
+        }
+    }
+
+    #[test]
+    fn bash_keeps_terminal_output_for_streams_failures_and_ambiguous_commands() {
+        for (command, status, text) in [
+            ("tail a.rs", "in_progress", "partial"),
+            ("grep foo a.rs", "failed", "error"),
+            ("grep foo a.rs | wc -l", "completed", "3"),
+            ("sed -i 's/a/b/' a.rs", "completed", "changed"),
+            ("tail a.rs b.rs", "completed", "two files"),
+            ("tail a.rs; echo done", "completed", "done"),
+            ("rg foo", "completed", "\x1b[31mfoo\x1b[0m"),
+        ] {
+            let (kind, props) = bash_output(command, status, text);
+            assert_eq!(kind, "ansi", "{command}");
+            assert_eq!(props["text"], text);
+        }
+    }
+
+    #[test]
+    fn codex_terminal_shows_the_script_and_joins_output_chunks() {
+        let (mut t, now) = (Transcript::default(), Instant::now());
+        let script = r#"echo "hello"; cargo test"#;
+        t.apply(
+            &json!({"sessionUpdate": "tool_call", "toolCallId": "t1", "kind": "execute",
+                "title": "echo hello; cargo test", "status": "in_progress",
+                "rawInput": {"command": r#"/bin/bash -lc "echo \"hello\"; cargo test""#},
+                "_meta": {"terminal_info": {"terminal_id": "t1", "cwd": "/w"}}}),
+            now,
+        );
+        t.apply(
+            &json!({"sessionUpdate": "tool_call_update", "toolCallId": "t1",
+                "_meta": {"terminal_output_delta": {"terminal_id": "t1", "data": "hel"}}}),
+            now,
+        );
+        t.apply(
+            &json!({"sessionUpdate": "tool_call_update", "toolCallId": "t1", "status": "failed",
+                "_meta": {"terminal_output_delta": {"terminal_id": "t1", "data": "lo\nerror\n"},
+                          "terminal_exit": {"terminal_id": "t1", "exit_code": 1}}}),
+            now,
+        );
+        let v = view(&t, &Composer::default(), &info());
+        let tool = &region(&v, 0)[0];
+        assert_eq!(tool.props()["target"], "Run the tests");
+        assert_eq!(tool.props()["intent"], "Run the tests");
+        assert_eq!(tool.props()["command"], script);
+        assert_eq!(find(tool.child_nodes(), "omp.tool.bash.command").unwrap().props()["text"], script);
+        let output = find(tool.child_nodes(), "omp.tool.bash.output").unwrap();
+        assert_eq!(output.props()["text"], "hello\nerror");
+    }
+
+    #[test]
+    fn codex_commands_show_output_on_success_and_failure() {
+        for (status, raw, expected) in [
+            ("completed", json!({"aggregated_output": "ok\n", "stdout": "ok\n"}), "ok"),
+            (
+                "failed",
+                json!({"aggregated_output": "", "stdout": "starting\n", "stderr": "error\n"}),
+                "starting\nerror",
+            ),
+        ] {
+            let (mut t, now) = (Transcript::default(), Instant::now());
+            t.apply(
+                &json!({"sessionUpdate": "tool_call", "toolCallId": "t1", "kind": "execute",
+                    "status": "in_progress", "rawInput": {"command": "cargo test"}, "content": []}),
+                now,
+            );
+            t.apply(
+                &json!({"sessionUpdate": "tool_call_update", "toolCallId": "t1", "status": status, "rawOutput": raw}),
+                now,
+            );
+            let v = view(&t, &Composer::default(), &info());
+            let output = find(region(&v, 0), "omp.tool.bash.output").unwrap();
+            assert_eq!(output.props()["text"], expected);
+        }
     }
 
     #[test]

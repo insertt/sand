@@ -1,15 +1,15 @@
 //! A plain-words label for a shell command, for a command the agent gave no
 //! description: `cat README.md | head; git log` reads `Read README.md, show
-//! the git log`. Only commands it knows are named; `None` for any other, so
-//! that the head shows the command itself.
+//! the git log`. For an unfamiliar program, name it without its arguments.
 
-/// The label of `command`, or `None` when no part of it is a command it knows.
+/// The label of `command`, or `None` when there is no recognizable program.
 pub fn describe(command: &str) -> Option<String> {
     // A heredoc's text is the command's input, not more commands.
     let command = command.split("<<").next().unwrap_or_default().replace('\n', ";");
     let mut actions: Vec<Action> = Vec::new();
-    for words in segments(&command) {
-        let Some(action) = action(&words) else { continue };
+    let commands = segments(&command, false);
+    for words in &commands {
+        let Some(action) = action(words) else { continue };
         if actions.contains(&action) {
             continue;
         }
@@ -25,7 +25,15 @@ pub fn describe(command: &str) -> Option<String> {
         }
     }
     if actions.is_empty() {
-        return None;
+        let program = base(commands.first()?.first()?);
+        if matches!(program.as_str(), "echo" | "printf") {
+            return Some("Print text".to_string());
+        }
+        // Keep shell syntax and inline code out of the title.
+        return program
+            .chars()
+            .all(|c| c.is_alphanumeric() || "._+-".contains(c))
+            .then(|| format!("Run {}", clip(&program, 40)));
     }
     let more = actions.len().saturating_sub(3);
     let mut parts: Vec<String> = actions.iter().take(3).map(Action::phrase).collect();
@@ -71,9 +79,17 @@ impl Action {
     }
 }
 
+/// A single invocation whose output can be attributed to one program.
+pub(super) fn single_command(line: &str) -> Option<Vec<String>> {
+    if line.contains(['\n', '`']) || line.contains("$(") {
+        return None;
+    }
+    segments(line, true).pop()
+}
+
 /// The simple commands of `line`, as words, without what only shapes another
 /// command's output (`| head`), changes directory, or is an assignment.
-fn segments(line: &str) -> Vec<Vec<String>> {
+fn segments(line: &str, single: bool) -> Vec<Vec<String>> {
     let mut segments = Vec::new();
     let mut words: Vec<String> = Vec::new();
     let mut word = String::new();
@@ -133,6 +149,9 @@ fn segments(line: &str) -> Vec<Vec<String>> {
             // `2>&1`, `&>file`: a redirection, not a separator.
             '&' if word.ends_with(['>', '<']) || chars.peek() == Some(&'>') => word.push(c),
             ';' | '&' | '|' => {
+                if single {
+                    return Vec::new();
+                }
                 let pipe = c == '|' && chars.peek() != Some(&'|');
                 if matches!(chars.peek(), Some('&' | '|')) && chars.peek() == Some(&c) {
                     chars.next();
@@ -306,6 +325,7 @@ fn action(words: &[String]) -> Option<Action> {
                 None => Action::alone("find files"),
             }
         }
+        "rg" if words.iter().any(|w| w == "--files") => Action::alone("list files"),
         "grep" | "rg" | "ag" | "ack" | "git-grep" => {
             // The pattern follows `-e`, or is the first operand.
             let pattern = match words.iter().position(|w| w == "-e") {
@@ -326,9 +346,11 @@ fn action(words: &[String]) -> Option<Action> {
             }
         }
         "cargo" => match operands(words, 0).first().copied()? {
-            "build" | "b" | "check" | "c" => Action::alone("build"),
+            "build" | "b" => Action::alone("build the project"),
+            "check" | "c" => Action::alone("check the project for errors"),
             "test" | "t" | "nextest" => Action::alone("run the tests"),
             "clippy" => Action::alone("lint"),
+            "fmt" if words.iter().any(|w| w == "--check") => Action::alone("check formatting"),
             "fmt" => Action::alone("format the code"),
             "run" | "r" => Action::alone("run the program"),
             "add" => Action::new("add crate", files(1)),
@@ -372,6 +394,9 @@ fn action(words: &[String]) -> Option<Action> {
         },
         "pytest" | "jest" | "vitest" | "rspec" | "mocha" => Action::alone("run the tests"),
         "python" | "python3" | "node" | "ruby" | "deno" | "perl" => {
+            if words.iter().any(|w| matches!(w.as_str(), "-c" | "-e" | "--eval")) {
+                return Some(Action::alone(script_verb(&program)));
+            }
             if words.iter().any(|w| w == "-m") {
                 let module = words.iter().skip_while(|w| *w != "-m").nth(1)?;
                 if module == "pytest" {
@@ -514,6 +539,13 @@ mod tests {
     fn known_commands_read_in_plain_words() {
         let cases = [
             ("ls", "List files"),
+            ("rg --files src", "List files"),
+            ("cargo fmt --check", "Check formatting"),
+            ("cargo check", "Check the project for errors"),
+            ("python3 -c 'print(42)'", "Run a Python script"),
+            ("./scripts/release.sh --dry-run", "Run release.sh"),
+            ("frobnicate --all", "Run frobnicate"),
+            ("echo hi", "Print text"),
             ("cat README.md | head -150; cat Cargo.toml", "Read README.md and Cargo.toml"),
             (
                 "cd /w && cat README.md | head -150; cat Cargo.toml; find src -type f | head -80; git log --oneline | head -10",
@@ -548,8 +580,8 @@ mod tests {
     }
 
     #[test]
-    fn unknown_commands_have_no_label() {
-        for command in ["./scripts/release.sh", "echo hi", "frobnicate --all", "", "cd /tmp"] {
+    fn missing_programs_have_no_label() {
+        for command in ["", "cd /tmp", "$COMMAND --all"] {
             assert_eq!(describe(command), None, "{command}");
         }
     }

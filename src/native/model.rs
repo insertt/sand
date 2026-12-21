@@ -420,6 +420,8 @@ pub struct ToolCall {
     pub description: Option<String>,
     /// A label sand reads off the command, for one without a description.
     pub label: Option<String>,
+    /// Codex terminal titles are another rendering of the command.
+    terminal: bool,
     /// One of sand's own host tools (`host_run`, `host_capture`, …), by its
     /// MCP tool name: the head names it, and `host_run` draws as a command.
     pub host: Option<&'static str>,
@@ -787,6 +789,31 @@ fn tool_content(content: &Value) -> Vec<ToolContent> {
         .collect()
 }
 
+/// Codex reports the shell invocation as input and the script as its title.
+/// Only unwrap one launcher. Extra arguments can affect the script ($0, $1, ...).
+pub(super) fn shell_script(command: &str) -> Option<String> {
+    let words = shell_words::split(command).ok()?;
+    let [shell, flag, script] = words.as_slice() else { return None };
+    let name = shell.rsplit('/').next()?;
+    (matches!(name, "bash" | "sh" | "zsh") && matches!(flag.as_str(), "-lc" | "-c") && !script.is_empty())
+        .then(|| script.clone())
+}
+
+/// Older Codex ACP builds content from streamed chunks. Without chunks the
+/// command's captured output is only in the final rawOutput event.
+fn command_output(raw: &Value) -> Option<String> {
+    if let Some(output) = raw["aggregated_output"].as_str().filter(|s| !s.is_empty()) {
+        return Some(output.to_string());
+    }
+    let stdout = raw["stdout"].as_str().unwrap_or_default();
+    let stderr = raw["stderr"].as_str().unwrap_or_default();
+    if stdout.is_empty() && stderr.is_empty() {
+        return None;
+    }
+    let separator = if stdout.is_empty() || stdout.ends_with('\n') || stderr.is_empty() { "" } else { "\n" };
+    Some(format!("{stdout}{separator}{stderr}"))
+}
+
 impl ToolCall {
     fn new(id: &str, now: Instant) -> Self {
         Self {
@@ -797,6 +824,7 @@ impl ToolCall {
             target: None,
             description: None,
             label: None,
+            terminal: false,
             host: None,
             content: Vec::new(),
             started: now,
@@ -823,6 +851,7 @@ impl ToolCall {
         if let Some(status) = fields["status"].as_str().and_then(ToolStatus::parse) {
             self.set_status(status, now);
         }
+        self.terminal |= fields["_meta"]["terminal_info"].is_object();
         // Codex ACP wraps MCP arguments in its serialized McpInvocation.
         let raw = &fields["rawInput"];
         let input = if raw["server"].is_string() && raw["tool"].is_string() && raw["arguments"].is_object() {
@@ -831,8 +860,15 @@ impl ToolCall {
             raw
         };
         if (fields.get("rawInput").is_some() || fields.get("locations").is_some())
-            && let Some(target) = target(input, &fields["locations"])
+            && let Some(mut target) = target(input, &fields["locations"])
         {
+            if self.kind == "execute"
+                && fields["_meta"]["terminal_info"].is_object()
+                && let (command, TargetKind::Command) = &mut target
+                && let Some(script) = shell_script(command)
+            {
+                *command = script;
+            }
             self.label = match &target {
                 (command, TargetKind::Command) => super::describe::describe(command),
                 _ => None,
@@ -851,20 +887,40 @@ impl ToolCall {
         if fields.get("content").is_some_and(|c| !c.is_null()) {
             self.content = tool_content(&fields["content"]);
         }
+        // Codex ACP sends chunks even when the client offers no terminal.
+        // The last chunk can arrive with the exit status, including on replay.
+        let meta = &fields["_meta"];
+        if let Some(chunk) = meta["terminal_output_delta"]["data"]
+            .as_str()
+            .or_else(|| meta["terminal_output"]["data"].as_str())
+            .filter(|s| !s.is_empty())
+        {
+            match self.content.last_mut() {
+                Some(ToolContent::Text(text)) => text.push_str(chunk),
+                _ => self.content.push(ToolContent::Text(chunk.to_string())),
+            }
+        }
+        if self.kind == "execute"
+            && self.content.is_empty()
+            && let Some(output) = command_output(&fields["rawOutput"])
+        {
+            self.content.push(ToolContent::Text(output));
+        }
     }
 
-    /// A command's description for its head: the agent's, else a title that
-    /// says more than the command itself, else what sand reads off the command.
+    /// Prefer the agent's explanation. For commands, fall back to a
+    /// descriptive title or the action inferred from the command.
     pub fn summary(&self) -> Option<&str> {
-        if let Some(description) = &self.description {
-            return Some(description);
+        if self.description.is_some() || self.kind != "execute" {
+            return self.description.as_deref();
         }
         let title = self.title.trim().trim_matches('`').trim();
         let command = self.target.as_ref().filter(|(_, kind)| *kind == TargetKind::Command).map(|(c, _)| c.trim());
-        let titled = !title.is_empty()
+        let titled = !self.terminal
+            && !title.is_empty()
             && command.is_some_and(|c| !c.starts_with(title))
             && !matches!(title, "Terminal" | "Bash" | "bash" | "shell");
-        if titled { Some(title) } else { self.label.as_deref() }
+        if titled { Some(title) } else { self.label.as_deref().or(command.map(|_| "Run shell command")) }
     }
 
     fn set_status(&mut self, status: ToolStatus, now: Instant) {
@@ -906,7 +962,11 @@ impl Transcript {
                 let Some(id) = update["toolCallId"].as_str() else { return };
                 self.tool_mut(id, now).merge(update, now);
                 // A resumed session's replay tells of blocks long answered.
-                if self.resuming.is_none() && update.get("content").is_some_and(|c| !c.is_null()) {
+                // Scan streamed output once at completion, not after every chunk.
+                if self.resuming.is_none()
+                    && (!update["content"].is_null()
+                        || update["status"].as_str().and_then(ToolStatus::parse).is_some_and(ToolStatus::settled))
+                {
                     self.scan_blocks(id);
                 }
             }
@@ -1498,6 +1558,34 @@ mod tests {
     }
 
     #[test]
+    fn only_the_outer_terminal_launcher_is_removed() {
+        assert_eq!(shell_script("/bin/bash -lc 'bash -lc pwd'").as_deref(), Some("bash -lc pwd"));
+        assert_eq!(shell_script("/bin/bash -lc 'echo $0' name"), None);
+        assert_eq!(shell_script("bash script.sh"), None);
+        assert_eq!(shell_script("bash -lc 'unfinished"), None);
+    }
+
+    #[test]
+    fn codex_can_send_all_output_with_the_success_status() {
+        let (mut t, now) = (Transcript::default(), Instant::now());
+        t.apply(
+            &json!({"sessionUpdate": "tool_call", "toolCallId": "t1", "kind": "execute",
+                "status": "in_progress", "rawInput": {"command": "/bin/bash -lc 'pwd'"}}),
+            now,
+        );
+        t.apply(
+            &json!({"sessionUpdate": "tool_call_update", "toolCallId": "t1", "status": "completed",
+                "_meta": {"terminal_output_delta": {"terminal_id": "t1", "data": "/w\n"},
+                          "terminal_exit": {"terminal_id": "t1", "exit_code": 0}}}),
+            now,
+        );
+        let tool = t.tool("t1").unwrap();
+        assert_eq!(tool.content, vec![ToolContent::Text("/w\n".into())]);
+        // Without terminal_info this might be an explicit shell invocation.
+        assert_eq!(tool.target, Some(("/bin/bash -lc 'pwd'".into(), TargetKind::Command)));
+    }
+
+    #[test]
     fn tool_calls_merge_their_updates() {
         let (mut t, now) = (Transcript::default(), Instant::now());
         t.apply(
@@ -1509,6 +1597,7 @@ mod tests {
         let later = now + Duration::from_millis(1500);
         t.apply(
             &json!({"sessionUpdate": "tool_call_update", "toolCallId": "t1", "status": "completed",
+                "rawOutput": {"aggregated_output": "duplicate"},
                 "content": [{"type": "content", "content": {"type": "text", "text": "ok"}},
                             {"type": "diff", "path": "/w/a.rs", "oldText": "a", "newText": "b"},
                             {"type": "terminal", "terminalId": "x"}]}),
