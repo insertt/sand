@@ -1067,6 +1067,46 @@ $ cargo clippy --all-targets
 $ cargo fmt --all
 ```
 
+### Preview notifications
+
+Run `cargo run -- demo` in Tern to open a simulated chat. It uses the native
+Sand renderer without starting a sandbox or contacting an agent. Press a
+number to reset the scene, or Esc to exit. Dismiss buttons work. Approval
+buttons are inert, so the example command never runs.
+
+| Key | Scene |
+| --- | --- |
+| 0 | Chat without a notification |
+| 1 | Usage limit (initial scene) |
+| 2 | Clipboard warning |
+| 3 | Completion while the pane was hidden |
+| 4 | Blocked network host |
+| 5 | Host command approval |
+| 6 | Usage limit with a paused queue |
+| 7 | Long model error that wraps |
+
+Use `cargo run -- demo --startup` for startup questions. Press 1 for a mount
+conflict, 2 for an unmanaged sandbox, 3 for keeping history, 4 for sign-in,
+5 for recreation after sign-in, 6 for a missing sandbox, or 7 for a failed
+startup with diagnostic output. In this preview the number keys switch
+scenes and Esc exits. The buttons never submit a choice.
+
+On Linux or macOS with Tern on your PATH, run the following from the checkout.
+
+```console
+$ python3 scripts/notifications.py
+$ python3 scripts/notifications.py --video
+$ python3 scripts/notifications.py --startup
+```
+
+The first command captures all eight scenes at two widths in both themes and
+checks the edges and gaps against Tern's layout JSON. The second records a
+dark theme tour using ffmpeg. The third captures and checks the seven startup
+scenes at both widths in both themes. Each uses a separate headless
+Tern session and writes to `target/notifications/serve/`.
+
+### Tests and integrations
+
 The end-to-end tests (`tests/e2e.rs`, Unix only) run the real `sand` binary
 against a fake `sbx` that records every command, and check the sequence of `sbx`
 calls. They need neither Docker nor a signed-in `sbx`. CI (`.github/workflows`)

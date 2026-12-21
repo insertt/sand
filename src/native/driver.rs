@@ -399,6 +399,15 @@ impl Driver {
             }
             Command::Update(update) => self.update(update),
             Command::Chat(spec) => self.start(*spec, now),
+            Command::Failed(message) => {
+                let output = self.t.setup.fail(now);
+                let detail = output
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty() && *text != message)
+                    .map(str::to_owned);
+                self.t.exited(message, detail, now);
+            }
             Command::Close => self.closed = true,
             Command::Quit => self.quit(),
             Command::Confirm { ask, reply } => {
@@ -655,7 +664,7 @@ impl Driver {
         }
     }
 
-    fn response(&mut self, call: Call, result: Result<Value, String>, now: Instant) {
+    pub(super) fn response(&mut self, call: Call, result: Result<Value, String>, now: Instant) {
         match (call, result) {
             (Call::Initialize, Ok(result)) => {
                 let caps = &result["agentCapabilities"];
@@ -749,6 +758,16 @@ impl Driver {
             (Call::Prompt, Ok(result)) => {
                 let stop = result["stopReason"].as_str();
                 self.t.turn_ended(stop, &result["usage"], now);
+                // ACP can report a model failure as a successful response with a stop reason.
+                let failure = match stop {
+                    Some("max_tokens") => Some("Token limit reached"),
+                    Some("max_turn_requests") => Some("Request limit reached"),
+                    Some("refusal") => Some("The model refused the request"),
+                    _ => None,
+                };
+                if let Some(message) = failure {
+                    self.composer.refuse(message, "error");
+                }
                 if let Some(poke) = &self.usage_poke {
                     poke();
                 }
@@ -765,14 +784,15 @@ impl Driver {
                         self.flush_queue();
                     }
                     Some(reason) => {
-                        self.t.note(format!("{product} stopped ({})", reason.replace('_', " ")), "warning");
+                        if failure.is_none() {
+                            self.t.note(format!("{product} stopped ({})", reason.replace('_', " ")), "warning");
+                        }
                         self.pause_queue();
                     }
                 }
             }
             (Call::Prompt, Err(err)) => {
-                self.t.note(format!("{} failed: {err}", self.info.product), "error");
-                self.t.error(err, None);
+                self.composer.refuse(err, "error");
                 self.t.turn_ended(None, &Value::Null, now);
                 // A forced message waits at the head of the paused queue.
                 if let Some(prompt) = self.forced.take() {
@@ -785,11 +805,11 @@ impl Driver {
             (Call::SetConfig, Ok(result)) => self.t.set_options(&result["configOptions"]),
             (Call::SetModel | Call::SetConfig, Err(err)) => {
                 self.asked_model = None;
-                self.t.error(format!("The setting could not be changed: {err}"), None);
+                self.composer.refuse(format!("The setting could not be changed: {err}"), "error");
             }
             (Call::SetMode, Err(err)) => {
                 self.asked_mode = None;
-                self.t.error(format!("The mode could not be changed: {err}"), None);
+                self.composer.refuse(format!("The mode could not be changed: {err}"), "error");
             }
         }
     }
@@ -1416,6 +1436,8 @@ impl Driver {
             }
             Msg::DismissNotes => self.t.notes.clear(),
             Msg::DismissAlert => self.composer.dismiss_alert(),
+            Msg::DismissFailure if self.t.turn == Turn::Exited => self.quit(),
+            Msg::DismissFailure => self.t.failure = None,
             Msg::OfferImage => crate::update::offer_again(),
             Msg::SeenNotices(seen) => {
                 for key in seen {
@@ -2107,7 +2129,9 @@ mod tests {
         assert!(d.agent_notes[0].contains("allowed pypi.org"), "the agent hears with the next message");
         let failed = Outcome { ok: false, allowed: false, message: "evil.test: sbx refused: no".into(), text: None };
         d.command(Command::Told(Asked::Host("evil.test".into()), failed));
-        assert!(matches!(d.t.entries.last(), Some(Entry::Error { .. })));
+        assert_eq!(d.t.failure.as_ref().unwrap().message, "evil.test: sbx refused: no");
+        d.msg(Msg::DismissFailure);
+        assert!(d.t.failure.is_none());
         assert_eq!(d.agent_notes.len(), 1, "a host that stays blocked needs no word to the agent");
 
         let mounted =
@@ -2341,6 +2365,34 @@ mod tests {
         // A failed turn keeps a forced message at the head of the paused queue.
         d.response(Call::Prompt, Err("overloaded".into()), Instant::now());
         assert_eq!((d.t.queue.first(), d.t.queue_paused), (Some(&Prompt::text("now again")), true));
+    }
+
+    #[test]
+    fn model_failures_appear_only_in_the_composer() {
+        for (stop, message) in [
+            (None, "Usage limit exceeded"),
+            (Some("max_tokens"), "Token limit reached"),
+            (Some("max_turn_requests"), "Request limit reached"),
+            (Some("refusal"), "The model refused the request"),
+        ] {
+            let mut d = working();
+            type_and_send(&mut d, "go");
+            d.t.hidden = true;
+            d.composer.set("next draft");
+            match stop {
+                Some(reason) => end_turn(&mut d, reason),
+                None => d.response(Call::Prompt, Err(message.into()), Instant::now()),
+            }
+            let alert = d.composer.alert().unwrap();
+            assert_eq!((alert.text.as_str(), alert.tone), (message, "error"));
+            assert!(d.t.notes.is_empty());
+            assert!(d.t.failure.is_none());
+            assert!(matches!(d.t.entries.last(), Some(Entry::TurnEnd(usage)) if usage.stopped.is_none()));
+            assert_eq!(d.t.turn, Turn::Idle);
+            d.msg(Msg::DismissAlert);
+            assert!(d.composer.alert().is_none());
+            assert_eq!(d.composer.draft, "next draft");
+        }
     }
 
     #[test]

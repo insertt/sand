@@ -59,11 +59,6 @@ pub enum Entry {
     Tool(ToolCall),
     /// Something sand says, such as a cancelled turn.
     Notice(String),
-    /// Something that went wrong, with the agent's last words when there are any.
-    Error {
-        text: String,
-        detail: Option<String>,
-    },
     /// The end of a turn: how long it took and what it cost.
     TurnEnd(TurnUsage),
     /// Where a resumed session's earlier conversation ends.
@@ -332,6 +327,18 @@ impl Setup {
         }
     }
 
+    /// Mark the running step as failed even when a warning followed it.
+    /// Its command output goes in the dialog, once.
+    pub fn fail(&mut self, now: Instant) -> Option<String> {
+        let step = self.current(now);
+        step.status = StepStatus::Failed;
+        step.waiting = None;
+        step.took = Some(now.saturating_duration_since(step.started));
+        let output = step.output.take();
+        self.finish(now);
+        output
+    }
+
     pub fn finish(&mut self, now: Instant) {
         self.settle(now);
         self.took.get_or_insert(now.saturating_duration_since(self.started));
@@ -551,7 +558,14 @@ pub enum Setting {
 }
 
 #[derive(Debug)]
+pub struct Failure {
+    pub message: String,
+    pub detail: Option<String>,
+}
+
+#[derive(Debug)]
 pub struct Transcript {
+    pub failure: Option<Failure>,
     pub setup: Setup,
     pub question: Option<Question>,
     /// Follow-ups written while the agent works (or starts), sent in order
@@ -642,6 +656,7 @@ impl Default for Transcript {
     fn default() -> Self {
         Self {
             setup: Setup::new(Instant::now()),
+            failure: None,
             question: None,
             queue: Vec::new(),
             queue_paused: false,
@@ -1095,13 +1110,6 @@ impl Transcript {
     pub fn turn_ended(&mut self, stop_reason: Option<&str>, usage: &Value, now: Instant) {
         self.settle_thought(now);
         self.settle_tools(ToolStatus::Cancelled, now);
-        let stopped = match stop_reason {
-            Some("cancelled") => Some("Interrupted"),
-            Some("max_tokens") => Some("token limit reached"),
-            Some("max_turn_requests") => Some("request limit reached"),
-            Some("refusal") => Some("refused"),
-            _ => None,
-        };
         let tokens = usage["totalTokens"].as_u64().or_else(|| {
             let (input, output) = (usage["inputTokens"].as_u64(), usage["outputTokens"].as_u64());
             (input.is_some() || output.is_some()).then(|| input.unwrap_or(0) + output.unwrap_or(0))
@@ -1116,7 +1124,7 @@ impl Transcript {
                 took: now.saturating_duration_since(started),
                 tokens,
                 cost: cost.filter(|c| *c > 0.0),
-                stopped: stopped.map(str::to_string),
+                stopped: (stop_reason == Some("cancelled")).then(|| "Interrupted".into()),
             }));
         }
         if self.turn != Turn::Exited {
@@ -1184,6 +1192,7 @@ impl Transcript {
     /// Forgets the conversation (setup stays), for another session.
     pub fn reset_conversation(&mut self) {
         self.entries.clear();
+        self.failure = None;
         self.preview = None;
         self.tools.clear();
         self.folds.clear();
@@ -1214,7 +1223,7 @@ impl Transcript {
     }
 
     pub fn error(&mut self, text: impl Into<String>, detail: Option<String>) {
-        self.entries.push(Entry::Error { text: text.into(), detail });
+        self.failure = Some(Failure { message: text.into(), detail });
     }
 
     /// The agent asks before running a tool; `params` are the request's.

@@ -16,6 +16,7 @@ mod client;
 mod clipboard;
 mod commands;
 mod composer;
+pub mod demo;
 mod describe;
 mod driver;
 mod files;
@@ -62,6 +63,8 @@ pub enum Command {
     Update(Update),
     /// Setup is done: start the agent.
     Chat(Box<ChatSpec>),
+    /// Setup failed. Keep the surface open until the person closes the dialog.
+    Failed(String),
     /// Setup ended without a chat: close the surface.
     Close,
     /// End the chat as if the person quit (sand restarts on a new image).
@@ -172,10 +175,11 @@ pub fn eligible(
     forced: Option<bool>,
     configured: bool,
 ) -> bool {
-    !acp && !no_attach
-        && !profile.acp_command.is_empty()
-        && agent_args.is_empty()
-        && forced.unwrap_or_else(|| env::var(OPT_OUT).map_or(configured, |v| v != "0"))
+    !acp && !no_attach && !profile.acp_command.is_empty() && agent_args.is_empty() && enabled(forced, configured)
+}
+
+pub fn enabled(forced: Option<bool>, configured: bool) -> bool {
+    forced.unwrap_or_else(|| env::var(OPT_OUT).map_or(configured, |v| v != "0"))
 }
 
 /// Asks the terminal whether it speaks TSP; `None` when it does not (or TSP
@@ -448,17 +452,43 @@ pub fn chat(spec: ChatSpec) -> Option<Result<i32>> {
     Some(result)
 }
 
-/// Closes the native surface of a session that ends without a chat (it was
-/// aborted, or failed), and prints setup's log on the terminal, where it
-/// stays once the surface is gone.
-pub fn shutdown() {
-    let Some(host) = host().take() else { return };
+/// Finish setup without a chat. A successfully displayed failure replaces
+/// terminal replay. If the surface disappeared, keep the stderr fallback.
+pub fn shutdown(error: Option<&str>) -> bool {
+    let Some(host) = host().take() else { return false };
     log::set_sink(None);
-    host.send(Command::Close);
-    let _ = host.thread.join();
+    let sent = host.send(error.map_or(Command::Close, |text| Command::Failed(text.into())));
+    let shown = matches!(host.thread.join(), Ok(Ok(1)));
+    if error.is_some() && sent && shown {
+        return true;
+    }
     for line in host.lines.lock().unwrap_or_else(PoisonError::into_inner).iter() {
         log::replay(line);
     }
+    false
+}
+
+/// Errors before setup (for example an invalid config or missing sbx) have
+/// no session, sandbox or composer yet. Use the same card on its own.
+pub fn early_error(message: &str) -> Result<bool> {
+    use tern_sdk::{Event, Input, SurfaceOptions, ui};
+    let Some(mut session) = connect() else { return Ok(false) };
+    let sf = session.open(SurfaceOptions::inline().title("Sand").role("sand.error"))?;
+    session.stylesheet(sf, "sand", Some(view::STYLE))?;
+    let failure = model::Failure { message: message.into(), detail: None };
+    session.render(sf, ui::View::new().main(ui::col().child(view::failure_card(&failure, true))))?;
+    loop {
+        match session.next(None)? {
+            Some(Input::Key(key)) if key.is("enter") || key.is("escape") || key.is("ctrl+c") || key.is("ctrl+d") => {
+                break;
+            }
+            Some(Input::Msg(Msg::DismissFailure, _)) => break,
+            Some(Input::Event(Event::Gone(_) | Event::Error(_))) => return Ok(false),
+            _ => {}
+        }
+    }
+    session.close()?;
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -666,6 +696,25 @@ mod tests {
         assert!(!eligible(false, false, &profile, &["--continue".into()], Some(true), true));
         assert!(!eligible(true, false, &profile, &[], Some(true), true));
     }
+    #[test]
+    fn setup_failure_waits_for_dismissal_and_exits_unsuccessfully() {
+        let output = Rc::new(RefCell::new(String::new()));
+        let pane = Pane::new(&output, vec![after("Directory missing", "\r")]);
+        let mut session = session(pane);
+        let info = Info { product: "Codex".into(), sandbox: "demo".into(), ..Info::default() };
+        let sf = driver::open(&mut session, &info).unwrap();
+        let (tx, rx) = mpsc::channel();
+        tx.send(Command::Log(Line::Step("Starting the sandbox".into()))).unwrap();
+        tx.send(Command::Log(Line::Output("Directory missing\n".into()))).unwrap();
+        tx.send(Command::Failed("Sandbox failed to start".into())).unwrap();
+        let mut driver = Driver::new(info, tx, session.waker());
+        assert_eq!(driver.run(&mut session, sf, &rx).unwrap(), 1);
+        let frames = output.borrow();
+        assert!(frames.contains("Sandbox failed to start"));
+        assert!(frames.contains("x-circle"));
+        assert!(!frames.contains(r#""k":"code""#));
+    }
+
     #[test]
     fn a_native_session_shows_setup_asks_then_chats() {
         let output = Rc::new(RefCell::new(String::new()));

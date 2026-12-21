@@ -102,12 +102,12 @@ pub struct Composer {
     /// The draft (and caret) that was there before the first ↑, which ↓ past
     /// the newest brings back.
     stash: Option<(String, usize)>,
-    /// What was just tried here and refused, shown at the composer's top.
+    /// What was just tried here and refused, shown above the composer.
     alert: Option<Alert>,
 }
 
 /// A refusal of what was just tried in the composer (one image too many, a
-/// command that cannot run). It stays at the composer's top only while the
+/// command that cannot run). It stays above the composer only while the
 /// draft and its images are what they were when it came, or until dismissed.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Alert {

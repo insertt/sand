@@ -51,6 +51,12 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
+    /// Preview native notifications in Tern without an agent (number keys switch scenes, Esc exits)
+    Demo {
+        /// Show simulated startup questions and errors (1–7 switch scenes)
+        #[arg(long)]
+        startup: bool,
+    },
     /// Build, snapshot and list custom templates
     Template {
         #[command(subcommand)]

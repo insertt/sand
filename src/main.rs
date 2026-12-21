@@ -33,6 +33,7 @@ mod usage;
 mod vertex;
 mod worktree;
 
+use std::io::IsTerminal;
 use std::process::ExitCode;
 use std::sync::atomic::Ordering;
 
@@ -44,7 +45,10 @@ use config::Config;
 use paths::Dirs;
 use sbx::Sbx;
 
-fn dispatch(cli: Cli) -> Result<i32> {
+fn dispatch(cli: Cli, native_default: &mut bool) -> Result<i32> {
+    if let Some(Command::Demo { startup }) = cli.command {
+        return native::demo::run(startup);
+    }
     let dirs = Dirs::discover()?;
     // The daemon reads no config: a broken one must not keep sessions from it.
     if let Some(Command::Daemon { action }) = cli.command {
@@ -56,6 +60,7 @@ fn dispatch(cli: Cli) -> Result<i32> {
         return Ok(0);
     }
     let config = Config::load(&dirs)?;
+    *native_default = config.tern_native.unwrap_or(true);
     match cli.command {
         None => {
             let code = session::run(cli.run, &dirs, &config)?;
@@ -70,7 +75,7 @@ fn dispatch(cli: Cli) -> Result<i32> {
         Some(Command::Mount(args)) => session::change_mounts(args, true, &dirs, &config),
         Some(Command::Umount(args)) => session::change_mounts(args, false, &dirs, &config),
         Some(Command::Worktree { action }) => session::worktrees(action, &dirs, &config),
-        Some(Command::Daemon { .. }) => unreachable!("handled above"),
+        Some(Command::Daemon { .. } | Command::Demo { .. }) => unreachable!("handled above"),
         Some(Command::Template { action }) => {
             // `template ls` reads sand's own records and needs no sbx.
             let sbx = || Sbx::connect(true);
@@ -85,8 +90,41 @@ fn dispatch(cli: Cli) -> Result<i32> {
     }
 }
 
+fn interactive_tern(forced: bool) -> bool {
+    std::io::stdin().is_terminal()
+        && std::io::stdout().is_terminal()
+        && std::io::stderr().is_terminal()
+        && (forced || std::env::var("TERM_PROGRAM").is_ok_and(|s| s == "tern"))
+}
+
+// Clap normally exits before dispatch. Keep its help, version, noninteractive
+// diagnostics and exit codes, but allow a Tern user to dismiss a usage error.
+fn usage_error(err: clap::Error) -> ExitCode {
+    let has = |flag: &str| std::env::args_os().skip(1).take_while(|a| a != "--").any(|a| a == flag);
+    let forced = has("--native");
+    if err.use_stderr()
+        && interactive_tern(forced)
+        && !["--no-native", "--acp", "--json", "--no-attach", "--shell"].iter().any(|flag| has(flag))
+    {
+        let configured = Dirs::discover()
+            .and_then(|dirs| Config::load(&dirs))
+            .ok()
+            .and_then(|config| config.tern_native)
+            .unwrap_or(true);
+        if native::enabled(forced.then_some(true), configured)
+            && native::early_error(err.to_string().trim_start_matches("error: ").trim()).unwrap_or(false)
+        {
+            return ExitCode::from(err.exit_code() as u8);
+        }
+    }
+    err.exit()
+}
+
 fn main() -> ExitCode {
-    let cli = Cli::parse();
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(err) => return usage_error(err),
+    };
     log::set_verbose(cli.verbose);
     // While the agent owns the terminal, Ctrl-C is the agent's to handle and
     // sand has to outlive it to release the sandbox cleanly.
@@ -98,13 +136,28 @@ fn main() -> ExitCode {
             std::process::exit(130);
         }
     });
-    let result = dispatch(cli);
-    // A native surface still showing setup goes, and setup's log is printed in its place.
-    native::shutdown();
-    match result {
-        Ok(code) => ExitCode::from(u8::try_from(code.clamp(0, 255)).unwrap_or(1)),
+    // A standalone dialog is only appropriate on an interactive Tern
+    // terminal. Never exchange TSP frames on ACP or machine-readable stdout.
+    let standalone = !cli.run.acp
+        && !cli.run.no_attach
+        && !cli.run.shell
+        && cli.run.agent_args.is_empty()
+        && !matches!(&cli.command, Some(Command::Daemon { .. } | Command::Demo { .. }))
+        && !matches!(&cli.command, Some(Command::Status(args)) if args.json)
+        && interactive_tern(cli.run.native);
+    let forced = cli.run.forced_native();
+    let mut native_default = true;
+    match dispatch(cli, &mut native_default) {
+        Ok(code) => {
+            native::shutdown(None);
+            ExitCode::from(u8::try_from(code.clamp(0, 255)).unwrap_or(1))
+        }
         Err(err) => {
-            log::error(format!("{err:#}"));
+            let text = format!("{err:#}");
+            let early = !native::active() && standalone && native::enabled(forced, native_default);
+            if !native::shutdown(Some(&text)) && !(early && native::early_error(&text).unwrap_or(false)) {
+                log::error(text);
+            }
             ExitCode::FAILURE
         }
     }

@@ -52,14 +52,21 @@ pub const STYLE: &str = r#"
 	cursor: zoom-in;
 	border-radius: 10px;
 }
+/* Tern flattens the dock's root column. Size each row like the composer. */
+.sf:is([data-role='sand.composer'], [data-role='sand.composer.alert'], [data-role='sand.notes'],
+       [data-role='sand.queue'], [data-role='sand.context'], [data-role='agent.request'],
+       [data-role='omp.hud.todo'], [data-role='omp.working']) {
+	width: calc(100% - 24px) !important;
+	max-width: var(--rd-composer, 736px) !important;
+	min-width: 0;
+	margin-inline: auto !important;
+	box-sizing: border-box;
+}
 /* The floating composer: a card at the bottom of the column, the editor over a
    bar of chips, measured as Tern measures omp's in the floating chat. */
 .sf-col[data-role='sand.composer'] {
-	width: calc(100% - 24px);
-	max-width: var(--rd-composer, 736px);
-	margin: 0 auto 10px !important;
+	margin-bottom: 10px !important;
 	padding: 14px 12px 10px 18px;
-	box-sizing: border-box;
 	gap: 8px;
 	border-radius: 22px;
 	/* omp's face, as Tern draws omp's editor card: `--bg-6` at 88% over a
@@ -111,11 +118,8 @@ pub const STYLE: &str = r#"
 /* The context bar, as Tern's own chat draws it: over the card, the share
    used at the left and the window at the right, on a hairline that fills. */
 .sf-col[data-role='sand.context'] {
-	width: calc(100% - 24px);
-	max-width: 760px;
-	margin: 0 auto -2px !important;
+	margin-bottom: -2px !important;
 	padding: 0 46px;
-	box-sizing: border-box;
 	gap: 3px;
 	font: 11.5px/1 var(--sans);
 }
@@ -560,33 +564,39 @@ pub const STYLE: &str = r#"
 	overflow-y: auto;
 }
 
+/* Keep Close reachable even when a command printed many lines. */
+.sf-col[data-role='sand.failure.body'] {
+	max-height: 36vh;
+	overflow-y: auto;
+	min-width: 0;
+	font: 13px/1.45 var(--sans);
+}
+/* Long URLs and identifiers should wrap inside the notification. */
+.sf:is([data-role='sand.notes'], [data-role='sand.composer.alert'], [data-role='agent.request']) .sf-text {
+	min-width: 0;
+	overflow-wrap: anywhere;
+}
 /* Over the composer: sand's notes, what waits its turn and the working line. */
-.sf:is([data-role='sand.notes'], [data-role='sand.queue']) {
-	width: calc(100% - 24px);
-	max-width: 736px;
-	margin: 0 auto 6px !important;
+.sf:is([data-role='sand.notes'], [data-role='sand.queue'], [data-role='sand.composer.alert'],
+       [data-role='agent.request'], [data-role='omp.working']) {
+	margin-bottom: 6px !important;
+}
+.sf:is([data-role='sand.notes'], [data-role='sand.queue'], [data-role='sand.composer.alert']) {
 	padding: 6px 10px;
-	box-sizing: border-box;
 	border-radius: 10px;
 	background: var(--l2);
 	font: 12.5px/1.4 var(--sans);
 }
 .sf-row[data-role='omp.queue.item'] { min-width: 0; }
+.sf-row[data-role='sand.queue.paused'] { margin-top: 6px; }
 .sf-row[data-role='omp.working'] {
-	width: calc(100% - 24px);
-	max-width: 736px;
-	margin: 0 auto 6px !important;
 	padding: 0 4px !important;
-	box-sizing: border-box;
 }
-/* A refusal of what was just tried, at the composer's top in its tone. */
+/* Keep the alert aligned with the other dock notifications. */
 .sf-row[data-role='sand.composer.alert'] {
-	margin-bottom: 8px;
 	padding: 4px 4px 4px 10px;
-	border-radius: 8px;
 	background: color-mix(in srgb, var(--tc) 12%, transparent);
 	box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--tc) 30%, transparent);
-	font: 12.5px/1.4 var(--sans);
 	animation: sand-alert-in 160ms ease-out;
 }
 .sf-row[data-role='sand.composer.alert'] > .sf-text { color: var(--t1); }
@@ -693,8 +703,9 @@ pub enum Msg {
     QueueContinue,
     QueueDiscard,
     DismissNotes,
-    /// The refusal at the composer's top put away.
+    /// Dismiss the alert above the composer.
     DismissAlert,
+    DismissFailure,
     /// A pasted image taken out of the next message, by its id.
     RemoveImage(u64),
     /// An image shown full size over the session, and that closed.
@@ -1267,8 +1278,8 @@ fn groupable_read<'a>(entry: &'a Entry, t: &Transcript) -> Option<&'a ToolCall> 
 /// them, so that Tern spaces and settles each block as its own.
 fn transcript(t: &Transcript, info: &Info) -> Vec<Node<Msg>> {
     // Setup's log only with `--verbose`, or when it failed; otherwise the working line says how it goes.
-    let log = !t.setup.steps.is_empty() && (info.verbose || t.setup.failed());
-    let welcome = (t.entries.is_empty() && !matches!(t.turn, Turn::Setup)).then(|| welcome(t, info));
+    let log = !t.setup.steps.is_empty() && (info.verbose || (t.setup.failed() && t.failure.is_none()));
+    let welcome = (t.entries.is_empty() && !matches!(t.turn, Turn::Setup | Turn::Exited)).then(|| welcome(t, info));
     // Without the log between them, the welcome card sits in the header, clear of
     // the room Tern leaves between the transcript's blocks.
     let mut nodes = Vec::new();
@@ -1326,12 +1337,11 @@ fn transcript(t: &Transcript, info: &Info) -> Vec<Node<Msg>> {
                 }
                 open = false;
             }
-            Entry::Agent(_) | Entry::Image(_) | Entry::Thought(_) | Entry::Error { .. } => {
+            Entry::Agent(_) | Entry::Image(_) | Entry::Thought(_) => {
                 let child = match entry {
                     Entry::Agent(reply) => agent_reply(key, reply, streaming),
                     Entry::Image(image) => inline_image(image).key(key),
                     Entry::Thought(thought) => thought_node(key, thought, streaming, t),
-                    Entry::Error { text, detail } => error(key, text, detail.as_deref()),
                     _ => unreachable!("matched above"),
                 };
                 match blocks.last_mut() {
@@ -1437,7 +1447,8 @@ fn setup(setup: &Setup, info: &Info) -> Node<Msg> {
         if let Some(output) = &step.output {
             text = format!("{text}\n{}", output.trim_end()).trim_start().to_string();
         }
-        (step.notes.len() > 1 || step.output.is_some()).then(|| ui::code(text).lang("text").key(format!("s{i}")))
+        (step.notes.len() > 1 || step.output.is_some())
+            .then(|| ui::text(text).prop("wrap", "word").key(format!("s{i}")))
     });
     let trace = ui::trace().key("setup").role("sand.setup").lines(lines).children(details);
     match setup.took {
@@ -1628,25 +1639,29 @@ fn attachments(key: &str, images: &[Image], removable: bool) -> Node<Msg> {
     ui::row().key(key).role("sand.attachments").gap("sm").wrap(true).children(tiles).into()
 }
 
-/// What went wrong, as omp's error card: the message strong, then what the
-/// agent said, clamped to a few lines until opened.
-fn error(key: String, text: &str, detail: Option<&str>) -> Node<Msg> {
-    let head = ui::row()
-        .key("head")
+/// Keep diagnostics as literal, wrapping text, including paths and shell output.
+pub(super) fn failure_card(failure: &super::model::Failure, fatal: bool) -> Node<Msg> {
+    let mut body = ui::col()
+        .key("body")
+        .role("sand.failure.body")
         .gap("sm")
-        .align("center")
-        .child(ui::text(spans(&[(text, "error strong")])).key("t").prop("wrap", "word"));
-    let mut card = ui::card().key(key).role("omp.error").tone("error").child(head);
-    if let Some(detail) = detail {
-        card = card.child(
-            ui::text(spans(&[(detail, "mono")]))
-                .key("detail")
-                .role("omp.error.message")
-                .prop("wrap", "word")
-                .prop("lines", 8),
-        );
+        .child(ui::text(failure.message.clone()).key("message").prop("wrap", "word"));
+    if let Some(detail) = &failure.detail {
+        body = body.child(ui::text(detail.clone()).key("detail").tone("muted").prop("wrap", "word"));
     }
-    card.into()
+    let card = ui::card()
+        .key("failure")
+        .role("agent.request")
+        .tone("error")
+        .icon("x-circle")
+        .head(if fatal { "Sand could not continue" } else { "Sand could not complete the request" })
+        .child(body);
+    let button = if fatal {
+        ui::button("Close").keys(["Enter"]).variant("primary")
+    } else {
+        ui::button("Dismiss").variant("quiet")
+    };
+    card.child(ui::row().key("actions").child(button.key("dismiss").size("sm").on_click(Msg::DismissFailure))).into()
 }
 
 /// The quiet line under a finished turn, as omp words it (`12.0s · 3.4k tok ·
@@ -2297,8 +2312,14 @@ fn dock(t: &Transcript, composer: &Composer, info: &Info) -> Vec<Node<Msg>> {
     for blocked in t.blocked.iter().filter(|b| !t.network.iter().any(|a| a.host == b.host)) {
         nodes.push(blocked_card(blocked, info));
     }
+    if let Some(failure) = &t.failure {
+        nodes.push(failure_card(failure, t.turn == Turn::Exited));
+    }
     if !t.notes.is_empty() {
         nodes.push(notes(t));
+    }
+    if let Some(alert) = composer.alert() {
+        nodes.push(composer_alert(alert));
     }
     // As omp's dock: the activity (the plan, the working line), then what
     // waits its turn right over the composer.
@@ -2427,6 +2448,7 @@ fn queue(t: &Transcript) -> Node<Msg> {
         col = col.child(
             ui::row()
                 .key("paused")
+                .role("sand.queue.paused")
                 .gap("sm")
                 .align("center")
                 .child(ui::text(spans(&[("Queue paused after the turn stopped", "warning")])).key("t").grow(1.0))
@@ -2583,7 +2605,17 @@ fn blocked_card(blocked: &Blocked, info: &Info) -> Node<Msg> {
 
 /// Setup's question, with what led to it and a button per answer.
 fn question_card(t: &Transcript, question: &Question) -> Node<Msg> {
-    let mut card = ui::card().key("question").role("agent.request").tone("warning").head(question.text.clone());
+    let (icon, escape) = match question.options.first().map(String::as_str) {
+        Some(label) if label.starts_with("Replace —") => ("settings", "aborts"),
+        Some(label) if label.starts_with("Adopt —") => ("folder-plus", "aborts"),
+        Some("Keep") if question.text.contains("conversation history") => ("history", "aborts"),
+        Some("Keep") => ("save", "aborts"),
+        Some(label) if label.contains("signing in") || label.starts_with("Sign in") => ("key", "skips sign-in"),
+        Some(label) if label.starts_with("Recreate it now") => ("revert", "keeps this sandbox"),
+        _ => ("help", "aborts"),
+    };
+    let mut card =
+        ui::card().key("question").role("agent.request").tone("warning").icon(icon).head(question.text.clone());
     let context: Vec<&str> = t
         .setup
         .steps
@@ -2593,7 +2625,7 @@ fn question_card(t: &Transcript, question: &Question) -> Node<Msg> {
         .map(|s| s.notes.iter().map(String::as_str).collect())
         .unwrap_or_default();
     if !context.is_empty() {
-        card = card.child(ui::code(context.join("\n")).lang("text").key("context"));
+        card = card.child(ui::text(context.join("\n")).key("context").tone("muted").prop("wrap", "word"));
     }
     let options = question.options.iter().enumerate().map(|(i, option)| {
         let (label, detail) = option.split_once(" — ").unwrap_or((option, ""));
@@ -2602,7 +2634,10 @@ fn question_card(t: &Transcript, question: &Question) -> Node<Msg> {
         ui::row().key(i).gap("sm").align("center").child(button).child(ui::text(spans(&[(detail, "muted")])).key("d"))
     });
     card = card.child(ui::col().key("options").gap("xs").children(options));
-    card.child(ui::text(spans(&[("1–9 picks · Enter takes the first · Esc aborts", "muted")])).key("hint")).into()
+    let count = question.options.len();
+    let keys = if count == 1 { "1".into() } else { format!("1–{count}") };
+    let hint = format!("{keys} picks · Enter takes the first · Esc {escape}");
+    card.child(ui::text(spans(&[(&hint, "muted")])).key("hint")).into()
 }
 
 fn plan(t: &Transcript) -> Node<Msg> {
@@ -2755,9 +2790,6 @@ fn composer_node(t: &Transcript, composer: &Composer, info: &Info) -> Node<Msg> 
     // and answers as Tern's own. It stays open when the pane is not typed in.
     let mut col =
         ui::col().key("composer").role("sand.composer").prop("composerPart", "composer").prop("foldUnfocused", false);
-    if let Some(alert) = composer.alert() {
-        col = col.child(composer_alert(alert));
-    }
     if let Some(node) = t.permission.as_ref().and_then(|p| approval(t, p)) {
         col = col.child(node);
     }
@@ -2767,8 +2799,7 @@ fn composer_node(t: &Transcript, composer: &Composer, info: &Info) -> Node<Msg> 
     col.child(editor).child(bar(t, info)).into()
 }
 
-/// What was just tried in the composer and refused, at its top where the
-/// eye already is: a tinted line in the refusal's tone, and its ✕.
+/// A dismissible error or warning in the dock above the composer.
 fn composer_alert(alert: &Alert) -> Node<Msg> {
     let icon = if alert.tone == "error" { "x-circle" } else { "warn" };
     ui::row()
@@ -4937,6 +4968,23 @@ mod tests {
         t.picker = Some(SessionPicker { loading: true, ..SessionPicker::default() });
         let v = view(&t, &Composer::default(), &info());
         assert_eq!(region(&v, 2)[0].props()["state"], "loading");
+    }
+
+    #[test]
+    fn alerts_sit_above_the_composer_with_the_other_notifications() {
+        let mut t = Transcript::default();
+        t.turn = Turn::Idle;
+        t.hidden = true;
+        t.note("Finished", "success");
+        let mut composer = Composer::default();
+        composer.refuse("Usage limit exceeded", "error");
+        let v = view(&t, &composer, &info());
+        let dock = region(&v, 1);
+        let roles: Vec<_> = dock.iter().filter_map(|n| n.props()["role"].as_str()).collect();
+        assert_eq!(roles, ["sand.notes", "sand.composer.alert", "sand.composer"]);
+        let alert = find(dock, "sand.composer.alert").unwrap();
+        assert_eq!(alert.props()["tone"], "error");
+        assert_eq!(alert.child_nodes()[1].props()["text"], "Usage limit exceeded");
     }
 
     #[test]
