@@ -511,16 +511,16 @@ impl Daemon {
     }
 
     fn join(self: &Arc<Self>, conn: &Arc<Conn>) {
+        // A running inbox may send to this session as soon as it is visible.
+        // The client must read Welcome first.
+        conn.send(&ToClient::Welcome {
+            protocol: PROTOCOL,
+            version: VERSION.to_string(),
+            pid: std::process::id(),
+            primary: false,
+        });
         lock(&self.conns).insert(conn.id, Arc::clone(conn));
-        let Some(info) = &conn.session else {
-            conn.send(&ToClient::Welcome {
-                protocol: PROTOCOL,
-                version: VERSION.to_string(),
-                pid: std::process::id(),
-                primary: false,
-            });
-            return;
-        };
+        let Some(info) = &conn.session else { return };
         note(format!(
             "session {} of '{}' (pid {}, sand {}) attached",
             info.session, info.sandbox, conn.pid, conn.version
@@ -535,12 +535,6 @@ impl Daemon {
             }
             sandbox.pending.clone()
         };
-        conn.send(&ToClient::Welcome {
-            protocol: PROTOCOL,
-            version: VERSION.to_string(),
-            pid: std::process::id(),
-            primary: false,
-        });
         if let Some(approvals) = pending {
             conn.send(&ToClient::Pending { approvals });
         }
@@ -695,12 +689,9 @@ impl Daemon {
 
     /// The session that answers requests naming no session (or one not here).
     fn primary_of(&self, sandbox: &str) -> Option<Arc<Conn>> {
-        let sessions = self.sessions_of(sandbox);
-        sessions
-            .iter()
-            .find(|c| c.bridge() && c.primary.load(Ordering::Relaxed))
-            .or_else(|| sessions.iter().find(|c| c.bridge()))
-            .cloned()
+        // During takeover the first bridge back may not own the request.
+        // Leave it in the inbox until its session returns or a primary is elected.
+        self.sessions_of(sandbox).into_iter().find(|c| c.bridge() && c.primary.load(Ordering::Relaxed))
     }
 
     /// Starts the thread that serves `sandbox`'s requests, unless it runs.
@@ -1207,6 +1198,33 @@ mod tests {
     fn result(dirs: &Dirs, id: &str) -> Option<Value> {
         let text = fs::read_to_string(dirs.policy_dir("claude-proj").join(format!("results/{id}.json"))).ok()?;
         serde_json::from_str(&text).ok()
+    }
+
+    #[test]
+    fn a_reconnecting_session_keeps_its_requests_until_it_returns() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(tmp.path()).unwrap();
+        let dirs = Dirs { home: root.join("home"), data: root.join("data"), config_file: root.join("c.toml") };
+        let inbox = dirs.requests_dir("claude-proj");
+        // Keep the election pending while the two sessions reconnect in a known order.
+        let daemon = Daemon::start(&dirs, Sbx::with_bin("/nonexistent/sbx"), IDLE, Duration::MAX).unwrap();
+        put(&inbox, "r1", json!({"host": "a.com", "session": "200"}));
+        put(&inbox, "r2", json!({"host": "b.com", "session": "100"}));
+        let next = |session| {
+            let info = info("claude-proj", session);
+            let mut conn = crate::daemon::connect(&dirs, Role::Session, Some(info), false).unwrap();
+            conn.reader.get_ref().set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let Some(ToClient::Request { id, .. }) = proto::read(&mut conn.reader).unwrap() else {
+                panic!("expected a request for {session}");
+            };
+            (conn, id)
+        };
+        let (_first, id) = next("100");
+        assert_eq!(id, "r2");
+        let (_second, id) = next("200");
+        assert_eq!(id, "r1");
+        daemon.stop("done");
+        daemon.main_loop();
     }
 
     #[test]
