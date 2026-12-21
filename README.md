@@ -278,6 +278,10 @@ Absolute paths that point into the copied directories (plugin install paths,
 for example) are rewritten to their sandbox location. Files you delete on the
 host are removed from the sandbox on the next launch.
 
+For Codex, sand also copies custom agent definitions from `$CODEX_HOME/agents/*.toml`
+(normally `~/.codex/agents/*.toml`). It filters host MCP servers and credential
+settings from these files just as it does for `config.toml`.
+
 Skills are not copied: `sbx` shares them through its own
 [skills store](https://docs.docker.com/ai/sandboxes/workflows/agent-skills/),
 mounted read-only in the sandbox. For Claude Code and Codex, `sand` runs

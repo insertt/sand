@@ -1157,6 +1157,12 @@ fn host_configuration_is_copied_without_credentials() {
         "model = \"o3\"\napproval_policy = \"on-request\"\n[mcp_servers.local]\ncommand = \"npx\"\n",
     )
     .unwrap();
+    fs::create_dir_all(codex.join("agents")).unwrap();
+    fs::write(
+        codex.join("agents/reviewer.toml"),
+        "name = 'reviewer'\n[mcp_servers.local]\ncommand = 'npx'\n[env]\nAPI_KEY = 'secret'",
+    )
+    .unwrap();
     fs::write(codex.join("AGENTS.md"), "global instructions").unwrap();
     fs::write(codex.join("prompts/review.md"), "review prompt").unwrap();
     fs::write(codex.join("auth.json"), "{\"token\":\"secret\"}").unwrap();
@@ -1172,6 +1178,8 @@ fn host_configuration_is_copied_without_credentials() {
 
     let out = env.ok(&["codex"]);
     let staged = env.sandbox_dir("codex-proj").join("runtime/sync/home");
+    let agent = fs::read_to_string(staged.join(".codex/agents/reviewer.toml")).unwrap();
+    assert!(agent.contains("reviewer") && !agent.contains("secret") && !agent.contains("mcp_servers"), "{agent}");
     assert_eq!(fs::read_to_string(staged.join(".codex/AGENTS.md")).unwrap(), "global instructions");
     assert_eq!(fs::read_to_string(staged.join(".codex/prompts/review.md")).unwrap(), "review prompt");
     // Skills go through sbx's shared store instead of sand's copy.

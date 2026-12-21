@@ -206,7 +206,7 @@ impl Profile {
             "codex" => Self {
                 host_config_dir: Some(env::var("CODEX_HOME").unwrap_or_else(|_| "~/.codex".into())),
                 sandbox_config_dir: Some(".codex".into()),
-                copy: strings(&["AGENTS.md", "AGENTS.override.md", "prompts", "rules"]),
+                copy: strings(&["AGENTS.md", "AGENTS.override.md", "prompts", "rules", "agents"]),
                 settings_files: strings(&["config.toml"]),
                 settings_format: SettingsFormat::Toml,
                 // Host MCP servers are replaced by the sandbox MCP gateway (--mcp).

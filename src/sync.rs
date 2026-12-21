@@ -127,6 +127,17 @@ fn strip_secret_keys(settings: &mut Value, keys: &[String]) -> Vec<String> {
     out
 }
 
+fn filter_host_settings(host: &mut Value, profile: &Profile) -> Vec<String> {
+    if let Some(map) = host.as_object_mut() {
+        for key in &profile.strip_keys {
+            map.remove(key);
+        }
+    }
+    let mut withheld = strip_secret_env(host);
+    withheld.extend(strip_secret_keys(host, &profile.secret_keys));
+    withheld
+}
+
 /// Merged settings plus the host entries withheld as credentials.
 pub struct Merged {
     pub content: String,
@@ -140,13 +151,7 @@ pub fn merge_settings(base: &str, host: Option<&str>, profile: &Profile) -> Resu
     let mut withheld = Vec::new();
     if let Some(host) = host {
         let mut host = parse_settings(host, format, "the host settings file")?;
-        if let Value::Object(map) = &mut host {
-            for key in &profile.strip_keys {
-                map.remove(key);
-            }
-        }
-        withheld = strip_secret_env(&mut host);
-        withheld.extend(strip_secret_keys(&mut host, &profile.secret_keys));
+        withheld = filter_host_settings(&mut host, profile);
         deep_merge(&mut merged, host);
     }
     deep_merge(&mut merged, profile.overlay.clone());
@@ -246,7 +251,7 @@ const REWRITE_MAX_BYTES: u64 = 1024 * 1024;
 const MAX_DEPTH: usize = 40;
 
 struct Stager<'a> {
-    exclude: &'a [String],
+    profile: &'a Profile,
     map: &'a PathMap,
     home_out: &'a Path,
     manifest: BTreeSet<String>,
@@ -273,7 +278,7 @@ impl Stager<'_> {
             entries.sort_by_key(|e| e.file_name());
             for entry in entries {
                 let name = entry.file_name().to_string_lossy().into_owned();
-                if self.exclude.contains(&name) {
+                if self.profile.exclude.contains(&name) {
                     continue;
                 }
                 self.copy(&entry.path(), &format!("{rel}/{name}"), depth + 1)?;
@@ -283,12 +288,28 @@ impl Stager<'_> {
         if !meta.is_file() {
             return Ok(());
         }
+        // Codex agent definitions are configuration layers. Filter their host
+        // settings too, without adding the main config's UI or policy overlay.
+        let codex_agent = self.profile.agent == "codex"
+            && self
+                .profile
+                .sandbox_config_dir
+                .as_ref()
+                .is_some_and(|dir| Path::new(rel).starts_with(rel_join(dir, "agents")));
+        if codex_agent && src.extension().is_none_or(|ext| ext != "toml") {
+            return Ok(());
+        }
         let dst = self.home_out.join(rel);
         if let Some(parent) = dst.parent() {
             fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
         }
         let ext = src.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
-        let rewritten = if REWRITE_EXTENSIONS.contains(&ext.as_str()) && meta.len() <= REWRITE_MAX_BYTES {
+        let rewritten = if codex_agent {
+            let mut agent =
+                parse_settings(&fs::read_to_string(src)?, SettingsFormat::Toml, &src.display().to_string())?;
+            filter_host_settings(&mut agent, self.profile);
+            Some(rewrite_paths(&render_settings(agent, SettingsFormat::Toml)?, self.map))
+        } else if REWRITE_EXTENSIONS.contains(&ext.as_str()) && meta.len() <= REWRITE_MAX_BYTES {
             fs::read_to_string(src).ok().map(|text| rewrite_paths(&text, self.map))
         } else {
             None
@@ -366,8 +387,7 @@ pub fn stage(
     let home_out = sync_dir.join("home");
     fs::create_dir_all(&home_out).with_context(|| format!("creating {}", home_out.display()))?;
     let map = path_map(profile, host_home, sandbox_home);
-    let mut stager =
-        Stager { exclude: &profile.exclude, map: &map, home_out: &home_out, manifest: BTreeSet::new(), copied: 0 };
+    let mut stager = Stager { profile, map: &map, home_out: &home_out, manifest: BTreeSet::new(), copied: 0 };
 
     if let (Some(host_dir), Some(sandbox_dir)) = (host_config_dir(profile, host_home), &profile.sandbox_config_dir) {
         for entry in &profile.copy {
