@@ -832,7 +832,14 @@ fn import_skills(sbx: &Sbx) -> Result<()> {
     Ok(())
 }
 
-fn sync_config(sbx: &Sbx, dirs: &Dirs, config: &Config, profile: &Profile, name: &str) -> Result<()> {
+fn sync_config(
+    sbx: &Sbx,
+    dirs: &Dirs,
+    config: &Config,
+    profile: &Profile,
+    name: &str,
+    workspace: Option<&Path>,
+) -> Result<()> {
     if profile.sandbox_config_dir.is_none() {
         log::info(format!("'{}' has no configuration profile; nothing is copied from the host", profile.name));
         return Ok(());
@@ -862,7 +869,13 @@ fn sync_config(sbx: &Sbx, dirs: &Dirs, config: &Config, profile: &Profile, name:
     }
     let generated = network::mod_files(profile);
     let staged = sync::stage(profile, &dirs.home, home, &runtime.join("sync"), settings, &generated)?;
-    fs::write(runtime.join("apply.sh"), sync::apply_script(home))?;
+    // sbx writes its instructions into the parent of the primary workspace.
+    let instructions = workspace.and_then(Path::parent).map(|parent| {
+        let parent = container_path(&parent.to_string_lossy());
+        format!("{}/CLAUDE.md", parent.trim_end_matches('/'))
+    });
+    fs::write(runtime.join(sync::SANDBOX_INSTRUCTIONS_FILE), sync::SANDBOX_INSTRUCTIONS)?;
+    fs::write(runtime.join("apply.sh"), sync::apply_script(home, instructions.as_deref()))?;
     log::info(format!(
         "{} file(s) staged, {} changed since the last launch; credentials are never copied",
         staged.total, staged.updated
@@ -1343,7 +1356,8 @@ pub fn run(args: RunArgs, dirs: &Dirs, config: &Config) -> Result<i32> {
     // The checks run while the configuration is copied; a native surface does
     // not wait for them at all, its status fills in when they are done.
     let checks = Checks::start(&sbx, &state, profile, args.acp, &runtime_dir);
-    sync_config(&sbx, dirs, config, &synced, &state.name)?;
+    let workspace = state.mounts.primary.as_ref().map(|m| m.path.as_path());
+    sync_config(&sbx, dirs, config, &synced, &state.name, workspace)?;
 
     if native::active() {
         native::update(native::Update::Mounts(state.mounts.describe()));

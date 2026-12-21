@@ -325,6 +325,12 @@ Absolute paths that point into the copied directories (plugin install paths,
 for example) are rewritten to their sandbox location. Files you delete on the
 host are removed from the sandbox on the next launch.
 
+`sbx` writes a long `CLAUDE.md` into the parent directory of the workspace,
+which the agent re-reads on every turn. On each launch `sand` replaces it with
+a much shorter version of the same notes
+([`assets/sandbox-instructions.md`](assets/sandbox-instructions.md)). It only
+does this while the file is still `sbx`'s or `sand`'s own, never one you wrote.
+
 For Codex, sand also copies custom agent definitions from `$CODEX_HOME/agents/*.toml`
 (normally `~/.codex/agents/*.toml`). It filters host MCP servers and credential
 settings from these files just as it does for `config.toml`.
