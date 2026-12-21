@@ -586,21 +586,21 @@ mod tests {
             let init = next(&mut seen).unwrap();
             say(json!({"jsonrpc": "2.0", "id": init["id"], "result": {"protocolVersion": 1}}));
             let new = next(&mut seen).unwrap();
-            let options = |current: &str| {
+            let options = |current: &str, effort: &str| {
                 json!([
                 {"id": "model", "name": "Model", "category": "model", "type": "select", "currentValue": current,
-                 "options": [{"value": "opus", "name": "Opus 5.5"}, {"value": "haiku", "name": "Haiku 5.5"}]},
-                {"id": "effort", "name": "Effort", "category": "thought_level", "type": "select", "currentValue": "high",
+                 "options": [{"value": "opus", "name": "Opus 5.5", "description": "Complex tasks"}, {"value": "haiku", "name": "Haiku 5.5", "description": "Quick tasks"}]},
+                {"id": "effort", "name": "Effort", "category": "thought_level", "type": "select", "currentValue": effort,
                  "options": [{"value": "low", "name": "low"}, {"value": "high", "name": "high"}]}])
             };
             say(
-                json!({"jsonrpc": "2.0", "id": new["id"], "result": {"sessionId": "S", "configOptions": options("opus"),
+                json!({"jsonrpc": "2.0", "id": new["id"], "result": {"sessionId": "S", "configOptions": options("opus","high"),
                 "modes": {"currentModeId": "default", "availableModes": [{"id": "default", "name": "Default"}]}}}),
             );
-            let set = next(&mut seen).unwrap();
-            say(
-                json!({"jsonrpc": "2.0", "id": set["id"], "result": {"configOptions": options(set["params"]["value"].as_str().unwrap())}}),
-            );
+            for (model, effort) in [("opus", "low"), ("haiku", "low")] {
+                let set = next(&mut seen).unwrap();
+                say(json!({"jsonrpc": "2.0", "id": set["id"], "result": {"configOptions": options(model, effort)}}));
+            }
             let prompt = next(&mut seen).unwrap();
             say(chunk("Hel"));
             thread::sleep(Duration::from_millis(300));
@@ -648,9 +648,19 @@ mod tests {
                 // The model chip is a picker of the agent's models.
                 after(
                     r#""sendable":true"#,
-                    event(json!({"ev": "change", "sf": "s1", "id": "dock.composer.bar.model.pick", "value": "haiku"})),
+                    event(json!({"ev":"action","sf":"s1","id":"dock.composer.bar.model.pick","act":"click"})),
                 ),
-                after(r#""value":"haiku""#, "hi\r"),
+                after(
+                    "sand.models.slider",
+                    event(json!({"ev":"change","sf":"s1","id":"layer.models.body.reasoning.slider","value":0})),
+                ),
+                after(
+                    r#""level":"low""#,
+                    event(
+                        json!({"ev":"select","sf":"s1","id":"layer.models.body.list","item":"layer.models.body.list.m1"}),
+                    ),
+                ),
+                after("Haiku 5.5", "hi\r"),
                 // The tool waits for permission: Approve, over the composer.
                 after(
                     r#""role":"sand.approval""#,
@@ -711,12 +721,23 @@ mod tests {
         assert_eq!(answer, Some(1), "the second answer was picked with 2");
         assert_eq!(code, 0, "the person quit with Ctrl+D");
         let methods: Vec<&str> = seen.iter().map(|m| m["method"].as_str().unwrap_or("(response)")).collect();
-        assert_eq!(methods, ["initialize", "session/new", "session/set_config_option", "session/prompt", "(response)"]);
-        assert_eq!(seen[1]["params"]["cwd"], "/w");
-        assert_eq!(seen[2]["params"], json!({"sessionId": "S", "configId": "model", "value": "haiku"}));
-        assert_eq!(seen[3]["params"]["prompt"], json!([{"type": "text", "text": "hi"}]));
         assert_eq!(
-            seen[4],
+            methods,
+            [
+                "initialize",
+                "session/new",
+                "session/set_config_option",
+                "session/set_config_option",
+                "session/prompt",
+                "(response)"
+            ]
+        );
+        assert_eq!(seen[1]["params"]["cwd"], "/w");
+        assert_eq!(seen[2]["params"], json!({"sessionId":"S","configId":"effort","value":"low"}));
+        assert_eq!(seen[3]["params"], json!({"sessionId": "S", "configId": "model", "value": "haiku"}));
+        assert_eq!(seen[4]["params"]["prompt"], json!([{"type": "text", "text": "hi"}]));
+        assert_eq!(
+            seen[5],
             json!({"jsonrpc": "2.0", "id": "perm",
             "result": {"outcome": {"outcome": "selected", "optionId": "allow-1"}}})
         );

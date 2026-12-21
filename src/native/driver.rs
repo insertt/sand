@@ -23,7 +23,7 @@ use super::composer::Composer;
 use super::files;
 use super::git;
 use super::model::{
-    Approval, Entry, Image, Mode, ModelMenu, Prompt, Question, SessionEntry, SessionPicker, Setting, Transcript, Turn,
+    Approval, Choice, Entry, Image, ModelMenu, Prompt, Question, SessionEntry, SessionPicker, Setting, Transcript, Turn,
 };
 use super::prompts;
 use super::view::{Completion, EDITOR, Info, Msg, STYLE, completions, view};
@@ -814,14 +814,7 @@ impl Driver {
     fn ready(&mut self, result: &Value) {
         let modes = &result["modes"];
         if let Some(available) = modes["availableModes"].as_array() {
-            self.t.modes = available
-                .iter()
-                .filter_map(|m| {
-                    let id = m["id"].as_str()?.to_string();
-                    let name = m["name"].as_str().map_or_else(|| id.clone(), str::to_string);
-                    Some(Mode { id, name })
-                })
-                .collect();
+            self.t.modes = available.iter().filter_map(|m| Choice::parse(m, "id")).collect();
         }
         if let Some(mode) = modes["currentModeId"].as_str() {
             self.t.mode = Some(mode.to_string());
@@ -1207,7 +1200,7 @@ impl Driver {
             return;
         }
         let (choices, current) = self.t.choices(Setting::Model);
-        let active = choices.iter().position(|(value, _)| Some(value) == current.as_ref()).unwrap_or(0);
+        let active = choices.iter().position(|c| Some(c.id.as_str()) == current).unwrap_or(0);
         self.t.model_menu = Some(ModelMenu { query: String::new(), active });
     }
 
@@ -1216,6 +1209,15 @@ impl Driver {
     fn model_menu_key(&mut self, key: &Key) {
         let matches = self.t.model_matches();
         let count = matches.len();
+        if key.is("enter") || key.is("tab") {
+            let active = self.t.model_menu.as_ref().map_or(0, |menu| menu.active);
+            let picked = matches.get(active.min(count.saturating_sub(1))).map(|m| m.id.clone());
+            self.t.model_menu = None;
+            if let Some(value) = picked {
+                self.pick(Setting::Model, &value);
+            }
+            return;
+        }
         let Some(menu) = self.t.model_menu.as_mut() else { return };
         if key.is("escape") || key.is("ctrl+c") {
             self.t.model_menu = None;
@@ -1223,12 +1225,6 @@ impl Driver {
             menu.active = (menu.active + count - 1) % count;
         } else if key.is("down") && count > 0 {
             menu.active = (menu.active + 1) % count;
-        } else if key.is("enter") || key.is("tab") {
-            let picked = matches.into_iter().nth(menu.active.min(count.saturating_sub(1))).map(|(value, _)| value);
-            self.t.model_menu = None;
-            if let Some(value) = picked {
-                self.pick(Setting::Model, &value);
-            }
         } else if key.is("backspace") {
             menu.query.pop();
             menu.active = 0;
@@ -1308,6 +1304,9 @@ impl Driver {
         {
             self.t.access = false;
         }
+        if !matches!(msg, Msg::ModelMenu(_) | Msg::Pick(Setting::Effort, _) | Msg::Edit { .. }) {
+            self.t.model_menu = None;
+        }
         // So does the efforts' panel; a pick in it closes it too.
         if self.t.effort_menu && !matches!(msg, Msg::EffortMenu(_) | Msg::Edit { .. } | Msg::Focus) {
             self.t.effort_menu = false;
@@ -1331,12 +1330,7 @@ impl Driver {
                 self.t.folds.insert(key, collapsed);
             }
             Msg::Choose(choice) => self.choose(Some(choice)),
-            Msg::Pick(setting, value) => {
-                if setting == Setting::Model {
-                    self.t.model_menu = None;
-                }
-                self.pick(setting, &value);
-            }
+            Msg::Pick(setting, value) => self.pick(setting, &value),
             Msg::ModelMenu(open) => self.open_model_menu(open),
             Msg::Complete(index) => self.accept(index, true),
             Msg::Session(item) => {
@@ -1693,7 +1687,7 @@ mod tests {
             d.key(&Key { text: Some(ch.into()), ..Key::named(ch.to_lowercase()) });
         }
         assert_eq!(d.t.model_menu.as_ref().map(|m| m.query.as_str()), Some("Ha"));
-        assert_eq!(d.t.model_matches(), vec![("haiku".to_string(), "Haiku 5.5".to_string())]);
+        assert_eq!(d.t.model_matches().iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["haiku"]);
         assert!(d.composer.is_empty());
         d.key(&Key::named("backspace"));
         d.key(&Key::named("backspace"));
@@ -1702,7 +1696,7 @@ mod tests {
         for ch in ["5", " ", "s", "o"] {
             d.key(&Key { text: Some(ch.into()), ..Key::named(if ch == " " { "space" } else { ch }) });
         }
-        assert_eq!(d.t.model_matches(), vec![("sonnet".to_string(), "Sonnet 5.5".to_string())]);
+        assert_eq!(d.t.model_matches().iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["sonnet"]);
         d.key(&Key::named("escape"));
         assert!(d.t.model_menu.is_none());
         // Enter picks and closes; the keys are the composer's again.

@@ -495,9 +495,21 @@ pub enum Turn {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct Mode {
+pub struct Choice {
     pub id: String,
     pub name: String,
+    pub description: Option<String>,
+}
+
+impl Choice {
+    pub fn parse(option: &Value, key: &str) -> Option<Self> {
+        let id = option[key].as_str()?;
+        Some(Self {
+            id: id.into(),
+            name: option["name"].as_str().unwrap_or(id).into(),
+            description: option["description"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned),
+        })
+    }
 }
 
 /// A session setting the agent offers (ACP's `configOptions`): its model,
@@ -508,20 +520,16 @@ pub struct ConfigOption {
     /// `model`, `thought_level`, `mode`, …
     pub category: String,
     pub current: String,
-    /// (value, name) of each choice.
-    pub choices: Vec<(String, String)>,
+    pub choices: Vec<Choice>,
 }
 
 impl ConfigOption {
     fn parse(option: &Value) -> Option<Self> {
         let mut choices = Vec::new();
-        fn collect(options: &Value, out: &mut Vec<(String, String)>) {
+        fn collect(options: &Value, out: &mut Vec<Choice>) {
             for option in options.as_array().into_iter().flatten() {
-                match option["value"].as_str() {
-                    Some(value) => {
-                        let name = option["name"].as_str().unwrap_or(value);
-                        out.push((value.to_string(), name.to_string()));
-                    }
+                match Choice::parse(option, "value") {
+                    Some(choice) => out.push(choice),
                     // A group of choices.
                     None => collect(&option["options"], out),
                 }
@@ -537,7 +545,7 @@ impl ConfigOption {
     }
 
     pub fn current_name(&self) -> &str {
-        self.choices.iter().find(|(v, _)| *v == self.current).map_or(self.current.as_str(), |(_, n)| n.as_str())
+        self.choices.iter().find(|c| c.id == self.current).map_or(self.current.as_str(), |c| c.name.as_str())
     }
 
     fn is_effort(&self) -> bool {
@@ -597,7 +605,7 @@ pub struct Transcript {
     pub plan: Vec<PlanEntry>,
     pub permission: Option<Permission>,
     pub turn: Turn,
-    pub modes: Vec<Mode>,
+    pub modes: Vec<Choice>,
     pub mode: Option<String>,
     pub commands: Vec<SlashCommand>,
     /// The workspace's files and directories, for `@` mentions.
@@ -624,7 +632,7 @@ pub struct Transcript {
     pub exit_armed: Option<(Instant, String)>,
     /// The model, by id, and the models the agent offers (ACP's `models`).
     pub model: Option<String>,
-    pub models: Vec<Mode>,
+    pub models: Vec<Choice>,
     pub options: Vec<ConfigOption>,
     /// Context used and the window's size, in tokens.
     pub context: Option<(u64, u64)>,
@@ -1192,13 +1200,7 @@ impl Transcript {
     /// Takes the agent's `models` (`currentModelId` and `availableModels`).
     pub fn set_models(&mut self, models: &Value) {
         if let Some(available) = models["availableModels"].as_array() {
-            self.models = available
-                .iter()
-                .filter_map(|m| {
-                    let id = m["modelId"].as_str()?.to_string();
-                    Some(Mode { name: m["name"].as_str().map_or_else(|| id.clone(), str::to_string), id })
-                })
-                .collect();
+            self.models = available.iter().filter_map(|m| Choice::parse(m, "modelId")).collect();
         }
         if let Some(current) = models["currentModelId"].as_str() {
             self.model = Some(current.to_string());
@@ -1226,26 +1228,24 @@ impl Transcript {
         self.option(Setting::Effort).map(ConfigOption::current_name)
     }
 
-    /// The agent's choices for `setting` as (value, name), and the current value.
-    pub fn choices(&self, setting: Setting) -> (Vec<(String, String)>, Option<String>) {
-        let listed = |list: &[Mode]| list.iter().map(|m| (m.id.clone(), m.name.clone())).collect();
+    /// The agent's choices in display order and the current value.
+    pub fn choices(&self, setting: Setting) -> (&[Choice], Option<&str>) {
         match (self.option(setting), setting) {
-            (Some(option), _) => (option.choices.clone(), Some(option.current.clone())),
-            (None, Setting::Model) => (listed(&self.models), self.model.clone()),
-            (None, Setting::Mode) => (listed(&self.modes), self.mode.clone()),
-            (None, Setting::Effort) => (Vec::new(), None),
+            (Some(option), _) => (&option.choices, Some(&option.current)),
+            (None, Setting::Model) => (&self.models, self.model.as_deref()),
+            (None, Setting::Mode) => (&self.modes, self.mode.as_deref()),
+            (None, Setting::Effort) => (&[], None),
         }
     }
 
-    /// The models the open picker's search matches, as (value, name): every
-    /// word of the query found in the name or the value, ignoring case.
-    pub fn model_matches(&self) -> Vec<(String, String)> {
+    /// Every search word must occur in the model name or id, ignoring case.
+    pub fn model_matches(&self) -> Vec<&Choice> {
         let (choices, _) = self.choices(Setting::Model);
         let query = self.model_menu.as_ref().map(|m| m.query.to_lowercase()).unwrap_or_default();
         choices
-            .into_iter()
-            .filter(|(value, name)| {
-                let hay = format!("{} {}", name.to_lowercase(), value.to_lowercase());
+            .iter()
+            .filter(|choice| {
+                let hay = format!("{} {}", choice.name, choice.id).to_lowercase();
                 query.split_whitespace().all(|word| hay.contains(word))
             })
             .collect()
@@ -1263,8 +1263,8 @@ impl Transcript {
     /// The value of the mode after the current one, wrapping around.
     pub fn next_mode(&self) -> Option<String> {
         let (choices, current) = self.choices(Setting::Mode);
-        let at = choices.iter().position(|(v, _)| Some(v) == current.as_ref());
-        choices.get(at.map_or(0, |i| (i + 1) % choices.len())).map(|(v, _)| v.clone())
+        let at = choices.iter().position(|c| Some(c.id.as_str()) == current);
+        choices.get(at.map_or(0, |i| (i + 1) % choices.len())).map(|c| c.id.clone())
     }
 }
 
@@ -1585,8 +1585,8 @@ mod tests {
         assert_eq!(t.plan.len(), 2);
         assert_eq!(t.plan[1], PlanEntry { content: "Fix".into(), status: "in_progress".into() });
         t.modes = vec![
-            Mode { id: "default".into(), name: "Default".into() },
-            Mode { id: "plan".into(), name: "Plan".into() },
+            Choice { description: None, id: "default".into(), name: "Default".into() },
+            Choice { description: None, id: "plan".into(), name: "Plan".into() },
         ];
         t.apply(&json!({"sessionUpdate": "current_mode_update", "currentModeId": "plan"}), now);
         assert_eq!(t.mode_name(), Some("Plan"));

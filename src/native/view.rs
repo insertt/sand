@@ -130,19 +130,12 @@ pub const STYLE: &str = r#"
 .sf-row[data-role='sand.composer.bar'] .sf-cut { display: none !important; }
 /* Tern's own chips, 28px as the floating chat draws omp's. */
 .sf-row[data-role='sand.composer.bar'] > :is(.sf-place, .sf-tags) { height: 28px; font-size: 12px; }
-/* Every chip on one centre line: a select keeps align-self: flex-start of its own. */
+/* Every chip on one centre line. */
 .sf-row[data-role='sand.composer.bar'] > .sf {
 	flex: none;
 	align-self: center !important;
 	margin-top: 0 !important;
 	margin-bottom: 0 !important;
-}
-.sf-row[data-role='sand.composer.bar'] .sf-select.sf {
-	display: inline-flex;
-	align-items: center;
-	align-self: center !important;
-	height: 28px;
-	margin: 0;
 }
 /* The model, as omp's: one 28px pill ringed in --l2, Tern's effort ring
    leading it, then the model's name and chevron, the picker's button flat
@@ -169,8 +162,6 @@ pub const STYLE: &str = r#"
 	transition-duration: 0s;
 }
 .sf-row.sf[data-role='sand.composer.model']:active { scale: 0.97; }
-.sf-row.sf[data-role='sand.composer.model'] .sf-select.sf { height: 28px; min-width: 0; }
-.sf-select.sf[data-role='sand.composer.model.pick'] > .sf-select-btn,
 .sf-row.sf[data-role='sand.composer.model.pick'] {
 	height: 28px;
 	min-width: 0;
@@ -186,25 +177,96 @@ pub const STYLE: &str = r#"
 	white-space: nowrap;
 	color: inherit;
 }
-.sf-row[data-role='sand.composer.bar'] .sf-select.sf .sf-select-label { display: none; }
-.sf-row[data-role='sand.composer.bar'] .sf-select.sf .sf-select-v { font-weight: 500; color: inherit; }
-/* The model's maker's logo 13px in --t3, its chevron 12px in --t3. */
-.sf-row[data-role='sand.composer.bar'] .sf-select.sf .sf-select-ic,
-.sf-row[data-role='sand.composer.bar'] .sf-select.sf .sf-select-ic > .ico,
 .sf-row.sf[data-role='sand.composer.model.pick'] > .sf-icon,
 .sf-row.sf[data-role='sand.composer.model.pick'] > .sf-icon .ico {
 	flex: none;
 	width: 13px;
 	height: 13px;
-}
-.sf-row[data-role='sand.composer.bar'] .sf-select.sf .sf-select-ic { color: var(--t3); }
-.sf-row[data-role='sand.composer.bar'] .sf-select.sf .sf-select-btn > .sf-select-chev {
-	flex: none;
-	width: 12px;
-	height: 12px;
-	margin-left: -1px;
 	color: var(--t3);
 }
+.sf-row.sf[data-role='sand.composer.model.pick'] > .sf-text {
+	overflow: hidden;
+	text-overflow: ellipsis;
+}
+.sf-overlay.sf[data-role='sand.models'] > .sf-ov-card {
+	width: min(650px, calc(100vw - 32px));
+	border-radius: 18px;
+	padding: 0;
+	overflow: hidden;
+}
+.sf-col.sf[data-role='sand.models.body'] { gap: 0; min-height: 0; }
+.sf-row.sf[data-role='sand.models.search'],
+.sf-row.sf[data-role='sand.models.reasoning'] {
+	flex: none;
+	gap: 12px;
+	padding: 0 16px;
+	height: 44px;
+	color: var(--t2);
+	font: 500 15px/1.3 var(--sans);
+}
+.sf-row.sf[data-role='sand.models.search'] { border-bottom: 1px solid var(--l2); }
+.sf-row.sf[data-role='sand.models.search'] > .sf-text {
+	overflow: hidden;
+	white-space: pre;
+	border-right: 1px solid var(--t2);
+}
+.sf-row.sf[data-role='sand.models.search'] > .sf-text:has(.sf-t-muted) {
+	border-right: none;
+	border-left: 1px solid var(--t2);
+	padding-left: 1px;
+}
+.sf[data-role='sand.models.list'] { padding: 4px 10px 10px; min-height: 0; overflow-y: auto; }
+.sf[data-role='sand.models.choice'] {
+	min-height: 34px;
+	padding: 0 12px;
+	border-radius: 9px;
+	font: 500 15px/1.3 var(--sans);
+}
+.sf[data-role='sand.models.choice']:hover { background: var(--fill-2); }
+.sf[data-role='sand.models.choice'] > .sf-item-detail {
+	min-width: 0;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+	font: 400 14px/1.3 var(--sans);
+	color: var(--t2);
+}
+.sf-row.sf[data-role='sand.models.reasoning'] { position: relative; border-top: 1px solid var(--l2); }
+.sf[data-role='sand.models.slider'] { min-width: 0; }
+.sf[data-role='sand.models.slider'] .sf-slider-value,
+.sf[data-role='sand.models.slider'] .sf-slider-bubble { display: none; }
+.sf[data-role='sand.models.slider'] .sf-slider-track {
+	border-radius: 999px;
+	background: var(--fill-2);
+	box-shadow: inset 0 0 0 1px var(--l2);
+}
+.sf[data-role='sand.models.slider'] .sf-slider-rail { background: transparent; }
+.sf[data-role='sand.models.slider'] .sf-slider-fill {
+	top: calc(50% + 3px);
+	transform: translateY(-50%);
+	height: 26px;
+	margin-left: -8px;
+	padding-right: 16px;
+	box-sizing: content-box;
+	border-radius: 999px;
+	background: linear-gradient(105deg, #718ded, #00aeb9);
+}
+.sf[data-role='sand.models.slider'] .sf-slider-tick { width: 3px; height: 3px; border-radius: 50%; }
+.sf[data-role='sand.models.slider'] .sf-slider-thumb { opacity: 0; }
+.sf-row.sf[data-role='sand.models.level'] {
+	position: absolute;
+	left: calc(50% + 14px);
+	transform: translateX(-50%);
+	pointer-events: none;
+	background: var(--bg-6);
+	gap: 6px;
+	padding: 4px 9px;
+	border-radius: 999px;
+	box-shadow: inset 0 0 0 1px var(--l3);
+	font: 500 12px/1 var(--sans);
+	color: var(--t1);
+}
+.sf-row.sf[data-role='sand.models.level'] > .sf-effort { width: 12px; height: 12px; }
 /* The effort: Tern's ring, 13px, leading the model's pill; a click on it
    opens the efforts' panel. Hovered or open, a --l2 halo as omp's. */
 .sf-row.sf[data-role='sand.composer.effort'] {
@@ -769,6 +831,9 @@ fn floating(t: &Transcript, composer: &Composer, info: &Info) -> Vec<Node<Msg>> 
     if t.access {
         return vec![access_panel(t)];
     }
+    if let Some(menu) = &t.model_menu {
+        return vec![model_panel(t, info, menu)];
+    }
     if t.effort_menu {
         return vec![effort_panel(t)];
     }
@@ -828,7 +893,21 @@ fn model_chip(t: &Transcript, info: &Info) -> Node<Msg> {
     if let Some(effort) = info.effort(t) {
         pill = pill.child(effort_chip(t, effort).prop("composerPart", "effort"));
     }
-    let model = chip(t, "pick", "sand.composer.model.pick", &info.harness, info.model(t), "Model", Setting::Model);
+    let (models, current) = t.choices(Setting::Model);
+    let name = info.model(t);
+    let icon = model_icon(&info.harness, current.unwrap_or(name), name);
+    let mut model = ui::row()
+        .key("pick")
+        .role("sand.composer.model.pick")
+        .align("center")
+        .child(ui::icon(icon).key("i"))
+        .child(ui::text(name.to_owned()).key("t").prop("wrap", "none"));
+    if models.len() > 1 {
+        model = model
+            .title("Model · click to change")
+            .child(ui::icon("chev").key("chev").role("sand.models.chevron"))
+            .on_click(Msg::ModelMenu(t.model_menu.is_none()));
+    }
     pill.child(model).into()
 }
 
@@ -845,7 +924,7 @@ const HOST_ACCESS: [(&str, &str, &str, Option<bool>); 3] = [
 /// either asks less.
 fn access_button(t: &Transcript) -> Node<Msg> {
     let (_, current) = t.choices(Setting::Mode);
-    let lax = current.as_deref().is_some_and(|mode| mode != "default") || t.auto_approve;
+    let lax = current.is_some_and(|mode| mode != "default") || t.auto_approve;
     let host = t.auto_approve.then_some(t.auto_in_pane);
     let host_label = HOST_ACCESS.iter().find(|(.., access)| *access == host).map_or("", |(_, label, ..)| *label);
     let mode = t.mode_name().unwrap_or("set by the agent");
@@ -892,10 +971,11 @@ fn access_panel(t: &Transcript) -> Node<Msg> {
     };
     let (choices, current) = t.choices(Setting::Mode);
     let mut modes: Vec<Node<Msg>> = choices
-        .into_iter()
-        .map(|(value, name)| {
-            let on = current.as_deref() == Some(value.as_str());
-            choice(format!("m-{value}"), &name, on, Some(&name), Msg::Pick(Setting::Mode, value))
+        .iter()
+        .map(|mode| {
+            let (value, name) = (&mode.id, &mode.name);
+            let on = current == Some(value.as_str());
+            choice(format!("m-{value}"), name, on, Some(name), Msg::Pick(Setting::Mode, value.clone()))
         })
         .collect();
     if modes.is_empty() {
@@ -2663,68 +2743,93 @@ fn model_icon(harness: &str, value: &str, name: &str) -> String {
     }
 }
 
-/// The model, effort or mode: a picker of the agent's choices once it
-/// offers them, else what the host's settings name. The model and effort
-/// draw alike: a pill led by their icon, highlighted under the pointer; the
-/// effort's icon is Tern's effort ring, filled as far as the level goes.
-fn chip(t: &Transcript, key: &str, role: &str, harness: &str, text: &str, label: &str, setting: Setting) -> Node<Msg> {
-    let (choices, current) = t.choices(setting);
-    // A mode that drops the agent's permission prompts reads as a warning.
-    let tone = match (setting, current.as_deref()) {
-        (Setting::Mode, Some(mode)) if mode != "default" => "warning",
-        _ => "accent",
-    };
-    // The model leads with its maker's logo.
-    let is_model = setting == Setting::Model;
-    if choices.len() > 1 {
-        // The model's menu searches: Tern draws the search line, sand filters.
-        let search = setting == Setting::Model;
-        let total = choices.len();
-        let shown = if search { t.model_matches() } else { choices };
-        let active = t.model_menu.as_ref().filter(|_| search).and_then(|m| shown.get(m.active)).map(|(v, _)| v.clone());
-        let options: Vec<ui::SelectOption> = shown
-            .into_iter()
-            .map(|(value, name)| {
-                let icon = is_model.then(|| model_icon(harness, &value, &name).into());
-                ui::SelectOption { icon, ..ui::SelectOption::new(value, name) }
-            })
-            .collect();
-        let hint = if setting == Setting::Mode { " · Shift+Tab cycles" } else { "" };
-        let mut select = ui::select()
-            .key(key)
-            .role(role)
-            .variant("quiet")
-            .options(options)
-            .value(current.unwrap_or_default())
-            .title(format!("{label} · click to change{hint}"))
-            .on_change(move |change| Msg::Pick(setting, change.value.as_str().unwrap_or_default().to_string()));
-        if search {
-            let menu = t.model_menu.as_ref();
-            select = select
-                .search(true)
-                .placeholder("Search models")
-                .total(total as u64)
-                .empty("No models match")
-                .open(menu.is_some())
-                .query(menu.map(|m| m.query.clone()).unwrap_or_default())
-                .on_toggle(|collapsed| Msg::ModelMenu(!collapsed));
-            if let Some(active) = active {
-                select = select.active(active);
-            }
-        } else {
-            // Opened, it closes the permissions' panel, as every chip of the bar does.
-            select = select.on_toggle(|_| Msg::AccessMenu(false));
-        }
-        if tone == "warning" { select.tone(tone).into() } else { select.into() }
-    } else {
-        let mut row = ui::row().key(key).role(role).gap("xs").align("center").title(label.to_string());
-        if is_model {
-            let icon = model_icon(harness, current.as_deref().unwrap_or(text), text);
-            row = row.child(ui::icon(icon).tone(tone).key("i"));
-        }
-        let row = row.child(ui::text(text.to_string()).key("t"));
-        if tone == "warning" { row.tone(tone).into() } else { row.into() }
+/// Keep the keyboard highlight separate from the check on the model in use.
+fn model_panel(t: &Transcript, info: &Info, menu: &super::model::ModelMenu) -> Node<Msg> {
+    let (_, current) = t.choices(Setting::Model);
+    let matches = t.model_matches();
+    let mut list = ui::list().key("list").role("sand.models.list").max_lines(9).empty("No models match");
+    if !matches.is_empty() {
+        let active = menu.active.min(matches.len() - 1);
+        list = list.selected(format!("layer.models.body.list.m{active}"));
     }
+    let items = matches.into_iter().enumerate().map(|(i, model)| {
+        let mut item = ui::item(model.name.clone()).key(format!("m{i}")).role("sand.models.choice").icon(model_icon(
+            &info.harness,
+            &model.id,
+            &model.name,
+        ));
+        // Some agents send descriptions only in availableModels.
+        let description =
+            model.description.as_ref().or_else(|| t.models.iter().find(|m| m.id == model.id)?.description.as_ref());
+        if let Some(description) = description {
+            item = item.detail(description.clone()).title(description.clone());
+        }
+        if current == Some(&model.id) {
+            item = item.value(vec![Span::new("✓").style("success")]);
+        }
+        let id = model.id.clone();
+        let pick = move |_: &str| Msg::Pick(Setting::Model, id.clone());
+        item.on_select(pick.clone()).on_activate(pick)
+    });
+    let query = if menu.query.is_empty() {
+        spans(&[("Search models…", "muted")])
+    } else {
+        vec![Span::new(menu.query.clone())]
+    };
+    let search = ui::row()
+        .key("search")
+        .role("sand.models.search")
+        .align("center")
+        .child(ui::icon("search").key("icon"))
+        .child(ui::text(query).key("query").prop("wrap", "none"));
+    let mut body = ui::col().key("body").role("sand.models.body").child(search).child(list.children(items));
+    let (levels, effort) = t.choices(Setting::Effort);
+    if levels.len() > 1
+        && let Some(index) = levels.iter().position(|level| Some(level.id.as_str()) == effort)
+    {
+        let name = &levels[index].name;
+        let values: Vec<_> = levels.iter().map(|level| level.id.clone()).collect();
+        let slider = ui::slider()
+            .key("slider")
+            .role("sand.models.slider")
+            .aria("Reasoning effort")
+            .min(0.0)
+            .max((levels.len() - 1) as f64)
+            .step(1.0)
+            .ticks(true)
+            .value(index as f64)
+            .grow(1.0)
+            .title(format!("Reasoning effort: {name}"))
+            .on_change(move |change| {
+                let step = change.value.as_f64().unwrap_or(index as f64).round() as usize;
+                Msg::Pick(Setting::Effort, values[step.min(values.len() - 1)].clone())
+            });
+        body = body.child(
+            ui::row()
+                .key("reasoning")
+                .role("sand.models.reasoning")
+                .align("center")
+                .child(ui::icon("brain").key("icon").title("Reasoning effort"))
+                .child(slider)
+                .child(
+                    ui::row()
+                        .key("level")
+                        .role("sand.models.level")
+                        .align("center")
+                        .child(ui::effort(effort_level(name)).key("ring"))
+                        .child(ui::text(name.clone()).key("name").prop("wrap", "none")),
+                ),
+        );
+    }
+    ui::overlay()
+        .key("models")
+        .role("sand.models")
+        .anchor(ui::Anchor::Node { id: "dock.composer.bar.model".into(), above: true })
+        .size("md")
+        .actions(ui::Actions::new().outside("close"))
+        .on_action("close", Msg::ModelMenu(false))
+        .child(body)
+        .into()
 }
 
 /// Tern's effort level for an effort as the agent names it: `Xhigh`, `extra
@@ -2768,11 +2873,12 @@ fn effort_chip(t: &Transcript, text: &str) -> Node<Msg> {
 fn effort_panel(t: &Transcript) -> Node<Msg> {
     let (choices, current) = t.choices(Setting::Effort);
     let rows: Vec<Node<Msg>> = choices
-        .into_iter()
-        .map(|(value, name)| {
+        .iter()
+        .map(|choice| {
+            let (value, name) = (&choice.id, &choice.name);
             // The agent's value names the level more surely than its label.
-            let level = match effort_level(&value) {
-                "auto" => effort_level(&name),
+            let level = match effort_level(value) {
+                "auto" => effort_level(name),
                 level => level,
             };
             let row = ui::row()
@@ -2781,9 +2887,9 @@ fn effort_panel(t: &Transcript) -> Node<Msg> {
                 .align("center")
                 .title(name.clone())
                 .child(ui::effort(level).key("ring"))
-                .child(ui::text(name).key("t").prop("wrap", "none"))
+                .child(ui::text(name.clone()).key("t").prop("wrap", "none"))
                 .on_click(Msg::Pick(Setting::Effort, value.clone()));
-            if current.as_deref() == Some(value.as_str()) { row.tone("accent").into() } else { row.into() }
+            if current == Some(value.as_str()) { row.tone("accent").into() } else { row.into() }
         })
         .collect();
     ui::overlay()
@@ -3917,20 +4023,9 @@ mod tests {
             {"id": "effort", "category": "thought_level", "currentValue": "low",
              "options": [{"value": "low", "name": "low"}, {"value": "max", "name": "max"}]}]));
         let v = view(&t, &Composer::default(), &info());
-        let picker = |role: &str| find(region(&v, 1), role).unwrap().props().clone();
-        let model = picker("sand.composer.model.pick");
-        assert_eq!((model["value"].as_str(), model["variant"].as_str()), (Some("sonnet"), Some("quiet")));
-        assert_eq!(model["options"][1], json!({"value": "opus", "label": "Opus 5.5", "icon": "provider:anthropic"}));
-        // The model's menu is a combobox; open, it shows what its search matches.
-        assert_eq!((model["search"].as_bool(), model["total"].as_u64()), (Some(true), Some(2)));
-        assert!(model.get("open").is_none_or(|o| o == false));
-        t.model_menu = Some(super::super::model::ModelMenu { query: "op".into(), active: 0 });
-        let v = view(&t, &Composer::default(), &info());
-        let model = find(region(&v, 1), "sand.composer.model.pick").unwrap().props().clone();
-        assert_eq!((model["open"].as_bool(), model["query"].as_str()), (Some(true), Some("op")));
-        assert_eq!((model["options"].as_array().map(Vec::len), model["active"].as_str()), (Some(1), Some("opus")));
-        t.model_menu = None;
-        let v = view(&t, &Composer::default(), &info());
+        let trigger = find(region(&v, 1), "sand.composer.model.pick").unwrap();
+        assert_eq!(trigger.child_nodes()[1].props()["text"], "Sonnet 5.5");
+        assert!(find(region(&v, 2), "sand.models").is_none());
         // The effort is Tern's ring alone; with levels to pick, a click opens their panel.
         let effort = find(region(&v, 1), "sand.composer.effort").unwrap();
         assert_eq!(effort.child_nodes().len(), 1);
@@ -3938,6 +4033,45 @@ mod tests {
         assert!(find(region(&v, 1), "sand.composer.effort.pick").is_none(), "no select of its own");
         let composer = find(region(&v, 1), "sand.composer").unwrap();
         assert!(composer.child_nodes()[0].props().get("readonly").is_none());
+    }
+
+    #[test]
+    fn model_picker_checks_the_current_model_independently_of_search_and_highlight() {
+        let mut t = Transcript::default();
+        t.turn = Turn::Idle;
+        t.set_models(&json!({"currentModelId":"sonnet", "availableModels":[
+            {"modelId":"sonnet","name":"Sonnet","description":"Everyday work"}]}));
+        t.set_options(&json!([
+            {"id":"model","currentValue":"sonnet","options":[{"group":"Models","options":[
+                {"value":"sonnet","name":"Sonnet"},
+                {"value":"gpt","name":"GPT","description":"Complex coding"}]}]},
+            {"id":"effort","currentValue":"medium","options":[
+                {"value":"low"},{"value":"medium"},{"value":"high"}]}]));
+        t.model_menu = Some(super::super::model::ModelMenu { query: String::new(), active: 1 });
+        let v = view(&t, &Composer::default(), &info());
+        let panel = region(&v, 2);
+        assert_eq!(panel[0].props()["anchor"], json!({"node":"dock.composer.bar.model","side":"above"}));
+        let list = find(panel, "sand.models.list").unwrap();
+        assert_eq!(list.props()["selected"], "layer.models.body.list.m1");
+        let rows = list.child_nodes();
+        assert_eq!(rows[0].props()["icon"], "provider:anthropic");
+        assert_eq!(rows[0].props()["detail"], "Everyday work");
+        assert!(rows[0].props()["value"].to_string().contains('✓'));
+        assert!(rows[1].props().get("value").is_none());
+        assert_eq!(rows[1].props()["icon"], "provider:openai");
+        assert_eq!(rows[1].props()["detail"], "Complex coding");
+        let slider = find(panel, "sand.models.slider").unwrap().props();
+        assert_eq!((slider["value"].as_f64(), slider["max"].as_f64()), (Some(1.0), Some(2.0)));
+        t.model_menu.as_mut().unwrap().query = "gpt".into();
+        let filtered = view(&t, &Composer::default(), &info());
+        let rows = find(region(&filtered, 2), "sand.models.list").unwrap().child_nodes();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].props()["label"], "GPT");
+        t.set_options(&json!([]));
+        let v = view(&t, &Composer::default(), &info());
+        let panel = region(&v, 2);
+        assert!(find(panel, "sand.models.slider").is_none());
+        assert!(find(panel, "sand.models.list").unwrap().child_nodes().is_empty());
     }
 
     #[test]
@@ -3991,8 +4125,12 @@ mod tests {
         let mut t = Transcript::default();
         t.turn = Turn::Idle;
         t.modes = vec![
-            super::super::model::Mode { id: "default".into(), name: "Default".into() },
-            super::super::model::Mode { id: "bypassPermissions".into(), name: "Bypass Permissions".into() },
+            super::super::model::Choice { description: None, id: "default".into(), name: "Default".into() },
+            super::super::model::Choice {
+                description: None,
+                id: "bypassPermissions".into(),
+                name: "Bypass Permissions".into(),
+            },
         ];
         t.mode = Some("default".into());
         let shield = |t: &Transcript| {
