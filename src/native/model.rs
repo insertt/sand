@@ -1504,7 +1504,7 @@ mod tests {
         let Entry::Thought(thought) = &t.entries[1] else { panic!("{:?}", t.entries[1]) };
         assert_eq!(thought.text, "Let me think");
         assert_eq!(thought.took, Some(Duration::from_secs(2)));
-        assert_eq!(t.entries[2], Entry::Agent(Reply { text:"Hello, world".into(), images: vec![] }));
+        assert_eq!(t.entries[2], Entry::Agent(Reply { text: "Hello, world".into(), images: vec![] }));
     }
 
     #[test]

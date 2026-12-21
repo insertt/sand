@@ -79,16 +79,22 @@ impl Reply {
                     Event::Start(Tag::Image { .. }) => depth += 1,
                     Event::End(TagEnd::Image) => {
                         depth -= 1;
-                        if depth == 0 { break; }
+                        if depth == 0 {
+                            break;
+                        }
                     }
                     Event::Text(s) | Event::Code(s) => alt.push_str(&s),
                     _ => {}
                 }
             }
             let Some(path) = dest_url.strip_prefix("sandbox:") else { continue };
-            if !path.starts_with('/') || path.starts_with("//") { continue; }
+            if !path.starts_with('/') || path.starts_with("//") {
+                continue;
+            }
             let Ok(path) = percent_decode_str(path).decode_utf8() else { continue };
-            if path.contains(char::is_control) { continue; }
+            if path.contains(char::is_control) {
+                continue;
+            }
             if alt.is_empty() {
                 alt = path.rsplit('/').next().unwrap_or("Image").to_string();
             }
@@ -97,7 +103,9 @@ impl Reply {
         }
         // Appending text must not reload images already displayed.
         for ((old, image), (new, replacement)) in self.images.iter_mut().zip(&mut images) {
-            if old == new { std::mem::swap(image, replacement); }
+            if old == new {
+                std::mem::swap(image, replacement);
+            }
         }
         self.images = images;
     }
@@ -114,7 +122,9 @@ fn load(source: Source, sandbox: Option<(Sbx, String)>) -> Loaded {
             sbx.read_bytes(&name, &path, MAX_BLOB + 1).map_err(|_| "Could not read sandbox image")?
         }
     };
-    if bytes.len() > MAX_BLOB { return Err(TOO_LARGE); }
+    if bytes.len() > MAX_BLOB {
+        return Err(TOO_LARGE);
+    }
     let mime = sniff(&bytes).ok_or("Unsupported image format")?;
     Ok((bytes, mime))
 }
@@ -130,11 +140,12 @@ fn images(entries: &mut [Entry]) -> impl Iterator<Item = &mut Inline> {
             Entry::Tool(tool) => content = tool.content.as_mut_slice(),
             _ => {}
         }
-        one.into_iter().chain(markdown.iter_mut().map(|(_, image)| image))
-            .chain(content.iter_mut().filter_map(|item| match item {
+        one.into_iter().chain(markdown.iter_mut().map(|(_, image)| image)).chain(content.iter_mut().filter_map(
+            |item| match item {
                 ToolContent::Image(image) => Some(image),
                 _ => None,
-            }))
+            },
+        ))
     })
 }
 
@@ -145,7 +156,13 @@ fn images(entries: &mut [Entry]) -> impl Iterator<Item = &mut Inline> {
 pub struct Loader(Option<Receiver<Loaded>>);
 
 impl Loader {
-    pub fn poll(&mut self, entries: &mut [Entry], session: &mut Session<Msg>, sandbox: Option<(&Sbx, &str)>, waker: Option<&Waker>) -> bool {
+    pub fn poll(
+        &mut self,
+        entries: &mut [Entry],
+        session: &mut Session<Msg>,
+        sandbox: Option<(&Sbx, &str)>,
+        waker: Option<&Waker>,
+    ) -> bool {
         let mut changed = false;
         if let Some(rx) = &self.0 {
             let result = match rx.try_recv() {
@@ -167,7 +184,9 @@ impl Loader {
             }
         }
         for image in images(entries) {
-            if !matches!(image.state, State::Pending(_)) { continue; }
+            if !matches!(image.state, State::Pending(_)) {
+                continue;
+            }
             if !session.caps().has_feature("blobs") {
                 image.state = State::Failed("Terminal does not support image previews");
                 changed = true;
@@ -180,7 +199,9 @@ impl Loader {
             self.0 = Some(rx);
             thread::spawn(move || {
                 let _ = tx.send(load(source, sandbox));
-                if let Some(waker) = waker { waker.wake(); }
+                if let Some(waker) = waker {
+                    waker.wake();
+                }
             });
             break;
         }
@@ -199,7 +220,8 @@ mod tests {
             "`![code](sandbox:/ignore.png)`\n\n```md\n![example](sandbox:/example.png)\n```\n",
             "![host](file:///tmp/x.png) ![remote](https://example.org/a.png) ",
             "![bad](sandbox://server/file) ![nul](sandbox:/tmp/%00) ",
-            "![A *plot*](sand", "box:/tmp/my%20plot(2).png",
+            "![A *plot*](sand",
+            "box:/tmp/my%20plot(2).png",
         ] {
             reply.push(chunk);
             assert!(reply.images.is_empty());
@@ -207,11 +229,11 @@ mod tests {
         reply.push(")");
         let (range, image) = &mut reply.images[0];
         assert_eq!(&reply.text[range.clone()], "![A *plot*](sandbox:/tmp/my%20plot(2).png)");
-        assert_eq!(image.name,"A plot");
+        assert_eq!(image.name, "A plot");
         assert_eq!(image.state, State::Pending(Source::Sandbox("/tmp/my plot(2).png".into())));
         image.state = State::Loading;
         reply.push(" after ![](sandbox:/tmp/next.jpg) done");
-        assert_eq!(reply.images.len(),2);
+        assert_eq!(reply.images.len(), 2);
         assert_eq!(reply.images[0].1.state, State::Loading);
         assert_eq!(reply.images[1].1.name, "next.jpg");
     }
@@ -233,26 +255,30 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn sandbox_reads_are_binary_bounded_and_pass_paths_as_arguments() {
-        use std::{fs,os::unix::fs::PermissionsExt};
+        use std::{fs, os::unix::fs::PermissionsExt};
         let tmp = tempfile::tempdir().unwrap();
         let bin = tmp.path().join("sbx");
-        fs::write(&bin, r#"#!/bin/sh
+        fs::write(
+            &bin,
+            r#"#!/bin/sh
 [ "$1" = exec ] && [ "$2" = test-box ] || exit 1
 shift 2
 if [ "$1" = timeout ]; then shift 2; fi
 exec "$@"
-"#).unwrap();
-        fs::set_permissions(&bin,fs::Permissions::from_mode(0o755)).unwrap();
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
         let sbx = Sbx::with_bin(bin.to_str().unwrap());
         let file = tmp.path().join("test $(false) ' ;.png");
         let bytes = b"\x89PNG\r\n\x1a\n\0\xff";
-        fs::write(&file,bytes).unwrap();
+        fs::write(&file, bytes).unwrap();
         let path = file.to_str().unwrap();
-        assert_eq!(sbx.read_bytes("test-box",path,3).unwrap(), &bytes[..3]);
-        let (data,mime) = load(Source::Sandbox(path.into()),Some((sbx.clone(),"test-box".into()))).unwrap();
-        assert_eq!(data,bytes);
-        assert_eq!(mime,"image/png");
+        assert_eq!(sbx.read_bytes("test-box", path, 3).unwrap(), &bytes[..3]);
+        let (data, mime) = load(Source::Sandbox(path.into()), Some((sbx.clone(), "test-box".into()))).unwrap();
+        assert_eq!(data, bytes);
+        assert_eq!(mime, "image/png");
         fs::remove_file(&file).unwrap();
-        assert!(sbx.read_bytes("test-box",path,3).is_err());
+        assert!(sbx.read_bytes("test-box", path, 3).is_err());
     }
 }

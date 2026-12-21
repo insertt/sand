@@ -362,7 +362,10 @@ mod tests {
         client.servers = json!([crate::network::mcp_server("/home/agent")]);
         let params = client.session("/w", json!({}));
         let env = params["mcpServers"][0]["env"].as_array().unwrap();
-        assert!(env.iter().any(|e| e["name"]=="SAND_IMAGE_INSTRUCTIONS" && e["value"].as_str().unwrap().contains("sandbox:/")));
+        assert!(
+            env.iter()
+                .any(|e| e["name"] == "SAND_IMAGE_INSTRUCTIONS" && e["value"].as_str().unwrap().contains("sandbox:/"))
+        );
         client.system_prompt = true;
         assert_eq!(client.session("/w", json!({}))["mcpServers"], client.servers);
     }

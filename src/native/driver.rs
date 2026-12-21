@@ -244,8 +244,12 @@ impl Driver {
             }
             changed |= self.drain_agent();
             changed |= self.upload_thumbnails(session);
-            changed |= self.images.poll(&mut self.t.entries, session,
-                self.sandbox_files.as_ref().map(|(sbx, sandbox, ..)| (sbx, sandbox.as_str())), self.waker.as_ref());
+            changed |= self.images.poll(
+                &mut self.t.entries,
+                session,
+                self.sandbox_files.as_ref().map(|(sbx, sandbox, ..)| (sbx, sandbox.as_str())),
+                self.waker.as_ref(),
+            );
             // Wake when a displayed countdown rolls over, even on an idle terminal.
             let now = crate::state::now();
             changed |= next_countdown.is_some_and(|at| at <= now);
@@ -2172,7 +2176,11 @@ mod tests {
         // A preview opens over the session, takes the keys, and Esc closes it.
         let mut d = working();
         d.command(Command::Pasted(Ok(Clip::Image(b"png!".to_vec(), "image/png"))));
-        let preview = Msg::PreviewImage(super::super::images::Preview {name: d.composer.images[0].name.clone(), blob: "test".into(), dims: None});
+        let preview = Msg::PreviewImage(super::super::images::Preview {
+            name: d.composer.images[0].name.clone(),
+            blob: "test".into(),
+            dims: None,
+        });
         d.msg(preview.clone());
         assert!(d.t.preview.is_some());
         d.composer.insert("look");

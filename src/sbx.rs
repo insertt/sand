@@ -331,11 +331,25 @@ impl Sbx {
     /// from a reply into a shell script or open it on the host.
     pub fn read_bytes(&self, sandbox: &str, path: &str, limit: usize) -> Result<Vec<u8>> {
         use std::io::Read;
-        let args = args!["exec", sandbox, "timeout", "10", "sh", "-c",
-            r#"test -f "$1" && exec head -c "$2" -- "$1""#, "sand", path, limit.to_string()];
-        let mut child = self.command(&args)
-            .stdin(Stdio::null()).stderr(Stdio::null()).stdout(Stdio::piped())
-            .spawn().map_err(|e| self.spawn_error(e))?;
+        let args = args![
+            "exec",
+            sandbox,
+            "timeout",
+            "10",
+            "sh",
+            "-c",
+            r#"test -f "$1" && exec head -c "$2" -- "$1""#,
+            "sand",
+            path,
+            limit.to_string()
+        ];
+        let mut child = self
+            .command(&args)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .stdout(Stdio::piped())
+            .spawn()
+            .map_err(|e| self.spawn_error(e))?;
         // Also bound the host side, independent of the sandbox's tools.
         let stdout = child.stdout.take().unwrap();
         let reader = thread::spawn(move || {
@@ -346,7 +360,9 @@ impl Sbx {
         let start = Instant::now();
         loop {
             if let Some(status) = child.try_wait()? {
-                if !status.success() { bail!("sandbox read failed"); }
+                if !status.success() {
+                    bail!("sandbox read failed");
+                }
                 return reader.join().map_err(|_| anyhow!("sandbox reader stopped"))?.map_err(Into::into);
             }
             if start.elapsed() >= Duration::from_secs(15) {

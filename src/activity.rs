@@ -510,7 +510,7 @@ pub fn today() -> i32 {
 /// How far the host's time zone is ahead of UTC at unix time `at`, in seconds.
 #[cfg(unix)]
 fn local_offset(at: i64) -> i64 {
-    let time = at as libc::time_t;
+    let time = at as _;
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
     // SAFETY: `localtime_r` writes only to `tm`, which lives for the call.
     if unsafe { libc::localtime_r(&time, &mut tm) }.is_null() {

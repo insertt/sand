@@ -22,8 +22,8 @@ use tern_sdk::ui::{
 use super::commands::{self, SlashCommand};
 use super::composer::{Alert, Composer};
 use super::files;
-use super::images::{Inline, Preview, Reply, State};
 use super::git::{DiffBody, FileDiff, Git};
+use super::images::{Inline, Preview, Reply, State};
 use super::model::{
     Approval, Blocked, Entry, Image, Permission, Question, SessionPicker, Setting, Setup, StepStatus, TargetKind,
     Thought, ToolCall, ToolContent, ToolStatus, Transcript, Turn, TurnUsage,
@@ -1049,11 +1049,13 @@ fn marked(label: &str, typed: &str) -> Vec<Span> {
 fn inline_image(image: &Inline) -> Node<Msg> {
     match &image.state {
         State::Ready(preview) => {
-            let mut picture = ui::image().role("sand.inline.image")
-                .blob(preview.blob.clone()).alt(preview.name.clone())
-                .title(format!("{} · click to enlarge",preview.name))
+            let mut picture = ui::image()
+                .role("sand.inline.image")
+                .blob(preview.blob.clone())
+                .alt(preview.name.clone())
+                .title(format!("{} · click to enlarge", preview.name))
                 .on_click(Msg::PreviewImage(preview.clone()));
-            if let Some((w,h)) = preview.dims {
+            if let Some((w, h)) = preview.dims {
                 picture = picture.w(w as f64).h(h as f64);
             }
             picture.into()
@@ -1069,7 +1071,7 @@ fn agent_reply(key: String, reply: &Reply, streaming: bool) -> Node<Msg> {
     }
     let mut col = ui::col().key(key).gap("sm");
     let mut start = 0;
-    for (i,(range, image)) in reply.images.iter().enumerate() {
+    for (i, (range, image)) in reply.images.iter().enumerate() {
         let before = &reply.text[start..range.start];
         if !before.trim().is_empty() {
             col = col.child(ui::md(before.to_string()).key(format!("t{i}")));
@@ -1249,7 +1251,11 @@ enum Block {
 /// Whether `entry` is a read that can join a group of reads: not one waiting for permission.
 fn groupable_read<'a>(entry: &'a Entry, t: &Transcript) -> Option<&'a ToolCall> {
     match entry {
-        Entry::Tool(tool) if tool.kind == "read" && !tool.content.iter().any(|c| matches!(c, ToolContent::Image(_))) && t.permission.as_ref().is_none_or(|p| p.tool != tool.id) => {
+        Entry::Tool(tool)
+            if tool.kind == "read"
+                && !tool.content.iter().any(|c| matches!(c, ToolContent::Image(_)))
+                && t.permission.as_ref().is_none_or(|p| p.tool != tool.id) =>
+        {
             Some(tool)
         }
         _ => None,
@@ -1322,7 +1328,7 @@ fn transcript(t: &Transcript, info: &Info) -> Vec<Node<Msg>> {
             }
             Entry::Agent(_) | Entry::Image(_) | Entry::Thought(_) | Entry::Error { .. } => {
                 let child = match entry {
-                    Entry::Agent(reply) => agent_reply(key,reply,streaming),
+                    Entry::Agent(reply) => agent_reply(key, reply, streaming),
                     Entry::Image(image) => inline_image(image).key(key),
                     Entry::Thought(thought) => thought_node(key, thought, streaming, t),
                     Entry::Error { text, detail } => error(key, text, detail.as_deref()),
@@ -1608,10 +1614,11 @@ fn attachments(key: &str, images: &[Image], removable: bool) -> Node<Msg> {
         }
         if let Some(blob) = &image.blob {
             // Tern holds the image: it opens full size in the pane.
-            tile = tile
-                .blob(blob.clone())
-                .actions(vec![IconAction::new("open").icon("eye").title("Preview")])
-                .on_action("open", Msg::PreviewImage(Preview { name: image.name.clone(), dims: image.dims, blob: blob.clone() }));
+            tile =
+                tile.blob(blob.clone()).actions(vec![IconAction::new("open").icon("eye").title("Preview")]).on_action(
+                    "open",
+                    Msg::PreviewImage(Preview { name: image.name.clone(), dims: image.dims, blob: blob.clone() }),
+                );
         }
         if removable {
             tile = tile.on_action("remove", Msg::RemoveImage(image.id));
@@ -2165,7 +2172,7 @@ fn run(tool: &ToolCall, blocks: Option<Vec<ui::Code<Msg>>>) -> Node<Msg> {
                     .preview(10)
                     .into(),
                 ToolContent::Image(image) => inline_image(image).key(i),
-            ToolContent::Diff { path, old, new } => {
+                ToolContent::Diff { path, old, new } => {
                     ui::diff().key(i).path(path.clone()).prop("hunks", hunks(old.as_deref(), new)).into()
                 }
             };
@@ -5111,7 +5118,7 @@ mod tests {
         );
         assert_eq!(tile["actions"][0]["act"], "open", "Tern holds it: it previews in the pane");
         assert_eq!(tile["variant"], "chip", "Tern draws a tile without its action icons");
-        t.preview = Some(Preview { name:image.name.clone(), blob:image.blob.clone().unwrap(), dims:image.dims });
+        t.preview = Some(Preview { name: image.name.clone(), blob: image.blob.clone().unwrap(), dims: image.dims });
         let v = view(&t, &composer, &info());
         let overlay = find(region(&v, 2), "sand.preview").expect("the preview");
         assert_eq!(overlay.props()["head"], "Image 1 · 640×480");
