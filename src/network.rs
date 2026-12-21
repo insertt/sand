@@ -93,28 +93,46 @@ pub fn mod_files(profile: &Profile) -> Vec<(String, &'static str)> {
         None => Vec::new(),
     };
     // The mod runs sand's tools through it, and sessions over ACP get it as an MCP server.
-    if profile.shipped_mod().is_some() || profile.acp_tools {
+    if profile.bridged(false) || profile.acp_tools {
         files.push((MCP_SERVER.to_string(), include_str!("../assets/mcp/sand.mjs")));
     }
     files
 }
 
-/// The MCP server, as ACP's `session/new` takes it: run by the agent in the
-/// sandbox, with the bridge directory it files requests in.
+/// The server files requests under the launching session's id so the right pane asks.
+fn server_env(home: &str) -> [(&'static str, String); 4] {
+    [
+        ("SAND_POLICY_DIR", format!("{home}/{POLICY_DIR_NAME}")),
+        ("SAND_REQUESTS_DIR", format!("{home}/{REQUESTS_DIR_NAME}")),
+        ("SAND_ASK_ON_HOST", if panes::asks_in_tern() { "1" } else { "0" }.into()),
+        (crate::attention::SESSION_ENV, crate::attention::session_id()),
+    ]
+}
+
+/// The MCP server, as ACP's `session/new` takes it.
 pub fn mcp_server(sandbox_home: &str) -> Value {
     json!({
         // Not `sand`: the mod's hooks claim `mcp__sand__request_mount`, should anything load it.
         "name": "sand-acp",
         "command": "node",
         "args": [format!("{sandbox_home}/{MCP_SERVER}")],
-        "env": [
-            {"name": "SAND_POLICY_DIR", "value": format!("{sandbox_home}/{POLICY_DIR_NAME}")},
-            {"name": "SAND_REQUESTS_DIR", "value": format!("{sandbox_home}/{REQUESTS_DIR_NAME}")},
-            {"name": "SAND_ASK_ON_HOST", "value": if panes::asks_in_tern() { "1" } else { "0" }},
-            // Its requests name this session, whose pane asks their questions (`relay`).
-            {"name": crate::attention::SESSION_ENV, "value": crate::attention::session_id()},
-        ],
+        "env": server_env(sandbox_home).map(|(name, value)| json!({ "name": name, "value": value })),
     })
+}
+
+/// A Codex `-c` override. The sandbox config is shared by concurrent sessions,
+/// so keep the routing id and the CLI-only server out of config.toml.
+pub fn codex_server(sandbox_home: &str) -> anyhow::Result<String> {
+    let mut env = std::collections::BTreeMap::from(server_env(sandbox_home));
+    env.insert("SAND_WAIT_FOR_MOUNT", "1".into());
+    let server = toml::Value::try_from(json!({
+        "command": "node",
+        "args": [format!("{sandbox_home}/{MCP_SERVER}")],
+        // Allow the bridge's five-minute approval dialog to finish.
+        "tool_timeout_sec": 350,
+        "env": env,
+    }))?;
+    Ok(format!("mcp_servers.sand={server}"))
 }
 
 /// Settings that make the extra mounts working directories of Claude Code, so
@@ -2648,7 +2666,7 @@ mod tests {
         let claude = rels("claude");
         assert!(claude.contains(&format!("{MOD_DIR}/hooks/register.tsx")) && claude.contains(&MCP_SERVER.into()));
         assert_eq!(rels("opencode"), vec![".config/opencode/plugins/sand.js".to_string(), MCP_SERVER.into()]);
-        assert!(rels("codex").is_empty());
+        assert_eq!(rels("codex"), vec![MCP_SERVER.to_string()]);
         let off: crate::config::Config = toml::from_str("[harness.claude]\nnetwork_prompts = false").unwrap();
         let only_server = mod_files(&Profile::resolve("claude", &off).unwrap());
         assert_eq!(only_server.into_iter().map(|(rel, _)| rel).collect::<Vec<_>>(), vec![MCP_SERVER.to_string()]);

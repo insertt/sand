@@ -21,7 +21,7 @@ What it gives you on top of `sbx run`:
 - a status line with the sandbox, git branch, API and MCP state, and your
   subscription limits;
 - blocked network access and mounts can be granted while the agent works,
-  from a second terminal, from a prompt inside Claude Code or OpenCode, or from
+  from a second terminal, a host dialog for Codex, a prompt inside Claude Code or OpenCode, or from
   [Tern](#tern);
 - in Tern, the agent can read the other panes of your window (a server log, a
   build) once you allow it, and run commands the sandbox lacks in a pane of
@@ -189,6 +189,10 @@ directory still picks the sandbox, so repeat the primary workspace:
 ```console
 $ sand claude --resume . ../shared-lib:ro
 ```
+
+In Codex, ask “mount ~/notes read-only” or “mount ../shared-lib:rw”.
+The `request_mount` tool asks you to confirm the path and access mode on the
+host. Codex receives the result directly and can use the directory immediately.
 
 In Claude Code you can also just ask the agent: "mount ~/notes read-only", or
 in the command line's syntax, "mount ~/notes:ro" or "mount ../shared-lib:rw",
@@ -528,6 +532,19 @@ so its questions are asked in the pane of the session that started it. Set
 and stop these host dialogs, or under `[harness.codex]` to stop them for Codex;
 a harness of your own asks only with `network_prompts = true`.
 
+### Prompts in Codex
+
+The Codex CLI gets `request_mount`, `host_run`, `host_capture`, `host_stop` and
+`tern_ls` through a local MCP server called `sand`. Each launch gets its own
+server settings so that two sessions sharing a sandbox ask in their own panes.
+The sandbox MCP gateway stays available. Sand asks for approval in a Tern card
+or a system dialog. The CLI waits for a mount decision and receives the result
+in the same tool call.
+
+Set `network_prompts = false` under `[harness.codex]` to turn off the CLI tools
+and network dialogs. Set `acp_tools = false` separately to turn off the tools
+in Tern's native chat.
+
 ## MCP servers
 
 `sbx` owns the MCP registry. Register a server once with `sbx mcp add`, or
@@ -718,12 +735,10 @@ xclip on Linux, PowerShell on Windows), which over ssh is not yours.
 
 Network access the sandbox was blocked from shows above the composer as a
 card with sbx's own options (allow once, always, deny…), answered with a
-click, for any harness. Claude Code's requests to mount a directory or allow a
-host ask there too, instead of in a host dialog: the mod cannot run, since
-Claude Code's own UI is not on screen, so `sand` gives the agent the same
-`request_mount` tool through a small MCP server of its own (`sand-acp`, in the
-session's MCP list; `acp_tools = false` leaves it out). Both are noted
-when they come in while the pane is hidden.
+click, for any harness. Claude Code, Codex and OpenCode get sand's mount and
+host tools through the `sand-acp` MCP server in native chat. Set `acp_tools = false`
+under the harness to leave it out. Mount requests ask in a card too. Sand
+notes incoming requests when the pane is hidden.
 
 You can type during setup; the first message is sent once the agent is ready.
 Enter sends, Shift+Enter starts a new line and Esc stops a turn. As in
@@ -798,7 +813,7 @@ terminal's variables.
 ### Reading output and Tern panes
 
 The agent gets `host_capture` (from the mod in Claude Code's or OpenCode's own UI and from
-sand's MCP server over ACP) to read output from a background host command
+sand's MCP server in Codex or native chat) to read output from a background host command
 started by `host_run` (e.g. `id: "run-1"`) or from a pane of your Tern window
 (using its numeric id). When sand runs in Tern, `tern_ls` lists the panes of
 that Tern window (id, title, session, program and directory), tab by tab as they
@@ -888,7 +903,7 @@ on again keeps commands in panes; to switch, turn it off and pick the other
 button on the next card.
 
 The agent is told (in Claude Code's or OpenCode's system prompt from the mod, or in the MCP
-server's instructions over ACP) to use `host_run` and `host_capture` when
+server's instructions in Codex or native chat) to use `host_run` and `host_capture` when
 something it needs is not in the sandbox, and in Tern also about `tern_ls` and
 Tern panes.
 ## Host daemon
@@ -1019,7 +1034,7 @@ runs format, clippy with warnings denied, build and test on Linux, macOS and
 Windows; a published release builds and attaches the executables.
 
 The Claude Code mod that `sand` ships into sandboxes lives in
-`assets/claude-mod/sand`, and the MCP server that gives ACP agents
+`assets/claude-mod/sand`, and the MCP server that gives Codex and ACP agents
 `request_mount`, `tern_ls`, `host_capture`, `host_run` and `host_stop` in `assets/mcp/sand.mjs`; both
 are compiled into the binary. The mod's Tern tools run that server's
 `call` mode (`node sand.mjs call <tool> <arguments>`), since a hook may not

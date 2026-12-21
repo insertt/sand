@@ -1,8 +1,6 @@
-// Shipped by sand. An MCP server on stdio that gives an agent sand runs over
-// ACP the request_mount tool the `sand` mod gives Claude Code's own UI: it
-// files the request in the bridge directory and returns at once; sand asks
-// the person on its surface and tells the agent the outcome with the next
-// message. No dependencies: the sandbox's Node is all it needs.
+// Shipped by sand. This stdio MCP server files requests in the bridge
+// directory. Native chat delivers mount results with the next message.
+// The Codex CLI needs the result in the tool response itself. No dependencies: the sandbox's Node is all it needs.
 //
 // It also gives host_run, host_capture, host_stop and tern_ls, which wait for sand's
 // answer: sand runs approved commands on the host (in the background by
@@ -31,12 +29,15 @@ const sessionOf = (v) => (typeof v === 'string' && /^\d{1,10}$/.test(v) ? v : un
 let SESSION = sessionOf(process.env.SAND_SESSION)
 const named = (request) => (SESSION ? { ...request, session: SESSION } : request)
 
+const waitForMount = process.env.SAND_WAIT_FOR_MOUNT === '1'
 const TOOL = {
   name: 'request_mount',
   description:
     'Ask the user to mount a directory of their own computer (the host) into this sandbox. Use it when the user asks ' +
     'for a host directory to be mounted, or when the work needs files outside the sandbox and the user agrees. ' +
-    'The user confirms in sand. It returns at once; a later message says whether the directory was mounted. ' +
+    'The user confirms in sand. ' +
+    (waitForMount ? 'The result says whether the directory was mounted. ' :
+      'It returns at once; a later message says whether the directory was mounted. ') +
     'Once mounted it appears inside the sandbox at the same absolute path as on the host.',
   inputSchema: {
     type: 'object',
@@ -264,6 +265,7 @@ function requestMount(args) {
   if (path === '') return text('Give the host directory as `path`.', true)
   const mode = suffix ?? (args.mode === 'ro' ? 'ro' : 'rw')
   const reason = typeof args.reason === 'string' ? args.reason.slice(0, 300) : null
+  if (waitForMount) return ask({ kind: 'mount', path, mode, reason })
   try {
     writeFileSync(`${REQUESTS}/${randomUUID()}.json`, JSON.stringify(named({ kind: 'mount', path, mode, reason })))
   } catch (err) {

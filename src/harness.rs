@@ -235,7 +235,7 @@ impl Profile {
                 api_check_url: Some("https://api.openai.com/v1/models".into()),
                 sign_in: Some("openai".into()),
                 import_skills: true,
-                // No mod: sand asks about sbx's approvals on the host.
+                acp_tools: true,
                 network_prompts: true,
                 ..base
             },
@@ -380,11 +380,16 @@ impl Profile {
         self.agent_mod.filter(|_| self.network_prompts)
     }
 
+    /// Codex loads the same tools as the UI mods via a per-process MCP server.
+    pub fn codex_tools(&self) -> bool {
+        self.agent == "codex" && self.network_prompts
+    }
+
     /// Whether something in a session files requests for sand, so that the
     /// sandbox gets the bridge directories: the mod, or, in a session over ACP
     /// (`acp`, Tern's native surface included), sand's MCP server.
     pub fn bridged(&self, acp: bool) -> bool {
-        self.shipped_mod().is_some() || (self.acp_tools && acp)
+        self.shipped_mod().is_some() || if acp { self.acp_tools } else { self.codex_tools() }
     }
 
     /// True when sand only knows how to launch this harness, nothing more.
@@ -439,7 +444,12 @@ mod tests {
         assert!(opencode.bridged(false) && opencode.acp_tools);
         assert!(opencode.overlay.get("env").is_none(), "OpenCode's settings have no Claude Code env");
         let codex = Profile::resolve("codex", &config).unwrap();
-        assert!(codex.shipped_mod().is_none() && !codex.bridged(false) && !codex.bridged(true));
+        assert!(codex.shipped_mod().is_none() && codex.bridged(false) && codex.bridged(true));
+        for (setting, cli, native) in [("network_prompts", false, true), ("acp_tools", true, false)] {
+            let config = toml::from_str(&format!("[harness.codex]\n{setting} = false")).unwrap();
+            let profile = Profile::resolve("codex", &config).unwrap();
+            assert_eq!((profile.bridged(false), profile.bridged(true)), (cli, native));
+        }
 
         // Without the mod the bridge directories are mounted only for sessions over ACP, which get the tools.
         let off: Config = toml::from_str("[harness.claude]\nnetwork_prompts = false").unwrap();

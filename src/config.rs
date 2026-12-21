@@ -180,6 +180,7 @@ pub struct HarnessOverride {
     /// Ask whether to allow hosts the network policy blocked: through sand's
     /// mod in the agent's UI (Claude Code, OpenCode), which also gives the
     /// agent sand's tools, or else on the host about sbx's approvals.
+    /// Also enables sand's session-local MCP server in the Codex CLI.
     pub network_prompts: Option<bool>,
     /// Give the agent sand's MCP server when sand runs it over ACP.
     pub acp_tools: Option<bool>,

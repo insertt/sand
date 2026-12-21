@@ -737,7 +737,7 @@ fn apply_plan(sbx: &Sbx, dirs: &Dirs, state: &mut SandboxState, plan: Plan) -> R
 /// history directories.
 /// With `worktrees`, also the directory of the session worktrees, at the same
 /// path as on the host. The bridge is mounted once something in the session
-/// files requests for sand: the mod, or over ACP (`acp`) sand's MCP server.
+/// files requests for sand through a UI mod or the MCP server.
 fn ensure_internal_mounts(
     sbx: &Sbx,
     dirs: &Dirs,
@@ -1752,9 +1752,17 @@ fn attach(
                 cmd.extend(args!["-e", "SAND_ASK_ON_HOST=1"]);
             }
         }
-        let extra = agent_args(profile, &args.agent_args);
+        let extra = if profile.codex_tools() {
+            // Leading flags keep sbx's default bypass flags even with a bare prompt.
+            let home = config.context("missing Codex sandbox configuration")?.sandbox_home();
+            let mut flags = vec!["-c".to_owned(), network::codex_server(home)?];
+            flags.extend(args.agent_args.iter().cloned());
+            flags
+        } else {
+            agent_args(profile, &args.agent_args)
+        };
         if !extra.is_empty() {
-            if profile.bypass_args.is_empty() && !args.agent_args[0].starts_with('-') {
+            if profile.bypass_args.is_empty() && !extra[0].starts_with('-') {
                 log::warn(
                     "agent arguments that start with a bare word replace sbx's default flags; sand does not know this harness's bypass flag",
                 );
@@ -1794,7 +1802,7 @@ fn attach(
     };
     // Host actions as the person left them in this sandbox's last session, with
     // the toggle that turns that off again, where sand asks about them in Tern.
-    if ui_mod.is_some() && network::remember_auto_approve(dirs, &state.name) {
+    if !args.acp && bridged && network::remember_auto_approve(dirs, &state.name) {
         panes::AutoToggle::show();
     }
     if !args.acp {
