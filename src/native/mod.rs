@@ -91,8 +91,10 @@ pub enum Command {
 /// What the status shows, as it changes.
 pub enum Update {
     Api(ApiState),
-    /// The subscription's limits, as Anthropic reports them to the host.
+    /// The subscription's limits, as the provider reports them to the host.
     Limits(Limits),
+    /// The agents' activity, as sandd read it from every sandbox's history.
+    Activity(crate::activity::Activity),
     Mcp(Vec<McpStatus>),
     /// The workspace's branch and changes, `None` outside a repository.
     Git(Option<git::Git>),
@@ -128,6 +130,8 @@ pub struct ChatSpec {
     pub mounts: Mounts,
     /// Tells sandd, which asks for the subscription limits, that a turn ended.
     pub usage_poke: Option<Box<dyn Fn() + Send>>,
+    /// Asks sandd for the agents' activity, which comes as an `Update`.
+    pub activity_ask: Option<Box<dyn Fn() + Send>>,
 }
 
 /// Reads the host directories a sandbox mounts, as they are at the time.

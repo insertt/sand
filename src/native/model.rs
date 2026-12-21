@@ -233,29 +233,12 @@ pub struct ModelMenu {
     pub active: usize,
 }
 
-/// How much of a Claude subscription's windows is spent, in percent. Known once
-/// the agent reports a rate limit, which it does only for Pro and Max plans.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+/// Subscription quota windows, in percent used.
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Limits {
-    pub five_hour: Option<f64>,
-    pub seven_day: Option<f64>,
-    /// The host's figures may be out of date (its login expired, or the
-    /// endpoint asked sand to wait); the agent's own report is fresh.
+    pub windows: crate::usage::Windows,
+    pub fetched_at: u64,
     pub stale: bool,
-}
-
-impl Limits {
-    /// Takes in the adapter's `_claude/rateLimit`, whose `utilization` is a fraction.
-    fn apply(&mut self, info: &Value) {
-        let Some(used) = info["utilization"].as_f64() else { return };
-        let percent = (used * 100.0).clamp(0.0, 100.0);
-        self.stale = false;
-        match info["rateLimitType"].as_str() {
-            Some("five_hour") => self.five_hour = Some(percent),
-            Some("seven_day") => self.seven_day = Some(percent),
-            _ => {}
-        }
-    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -640,6 +623,9 @@ pub struct Transcript {
     pub cost: Option<f64>,
     /// The subscription limits; `None` for API keys and Vertex AI, which have none.
     pub limits: Option<Limits>,
+    /// The agents' activity of the past year, once sandd sent it.
+    pub activity: Option<crate::activity::Activity>,
+    pub activity_updated_at: Option<u64>,
     /// When the turn started, and the cost then.
     turn_start: Option<(Instant, Option<f64>)>,
     /// Folds the person toggled by hand, by node key, which the view keeps
@@ -691,6 +677,8 @@ impl Default for Transcript {
             context: None,
             cost: None,
             limits: None,
+            activity: None,
+            activity_updated_at: None,
             turn_start: None,
             folds: HashMap::new(),
         }
@@ -913,9 +901,17 @@ impl Transcript {
                 if let Some(cost) = update["cost"]["amount"].as_f64() {
                     self.cost = Some(cost);
                 }
-                let rate_limit = &update["_meta"]["_claude/rateLimit"];
-                if rate_limit.is_object() {
-                    self.limits.get_or_insert_with(Limits::default).apply(rate_limit);
+                if let Some(window) = crate::usage::acp_window(&update["_meta"]) {
+                    let limits = self.limits.get_or_insert_with(Limits::default);
+                    if let Some(previous) = limits.windows.iter_mut().find(|w| w.seconds == window.seconds) {
+                        previous.used = window.used;
+                        previous.resets_at = window.resets_at.or(previous.resets_at);
+                    } else {
+                        limits.windows.push(window);
+                        limits.windows.sort_by_key(|w| w.seconds);
+                    }
+                    limits.fetched_at = crate::state::now();
+                    limits.stale = false;
                 }
             }
             "config_option_update" => self.set_options(&update["configOptions"]),
@@ -1535,13 +1531,18 @@ mod tests {
         assert_eq!(t.limits, None);
         let event = |kind: &str, used: f64| {
             json!({"sessionUpdate": "usage_update", "used": 1, "size": 2,
-                "_meta": {"_claude/rateLimit": {"status": "allowed", "rateLimitType": kind, "utilization": used}}})
+                "_meta": {"_claude/rateLimit": {"status": "allowed", "rateLimitType": kind, "utilization": used, "resetsAt": 1793642400}}})
         };
         t.apply(&event("five_hour", 0.235), now);
-        assert_eq!(t.limits.map(|l| (l.five_hour.map(|p| p.round()), l.seven_day)), Some((Some(24.0), None)));
+        assert_eq!(t.limits.as_ref().unwrap().windows[0].used.round(), 24.0);
+        let mut partial = event("five_hour", 0.3);
+        partial["_meta"]["_claude/rateLimit"]["resetsAt"] = Value::Null;
+        t.apply(&partial, now);
+        let window = &t.limits.as_ref().unwrap().windows[0];
+        assert_eq!((window.used, window.resets_at), (30.0, Some(1793642400)));
         t.apply(&event("seven_day", 0.9), now);
         t.apply(&event("seven_day_opus", 0.5), now);
-        assert_eq!(t.limits.unwrap().seven_day.map(|p| p.round()), Some(90.0));
+        assert_eq!(t.limits.unwrap().windows[1].used.round(), 90.0);
     }
 
     #[test]

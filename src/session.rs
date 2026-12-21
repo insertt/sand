@@ -1440,12 +1440,12 @@ fn opens_shell(args: &RunArgs, config: &Config, harness: &str) -> bool {
     config.attach(harness) == Attach::Shell
 }
 
-/// The host's Claude login, for the native surface to ask how much of the
-/// subscription's limits is spent. Only for Claude Code signed in through sbx:
-/// Vertex AI has no such limits. The login stays on the host.
-fn usage_credentials(profile: &Profile, dirs: &Dirs, config: &Config) -> Option<crate::usage::Credentials> {
-    let wanted = profile.name == "claude" && profile.vertex.is_none() && config.usage_limits.unwrap_or(true);
-    wanted.then(|| sync::host_config_dir(profile, &dirs.home)).flatten().map(|dir| crate::usage::Credentials::new(&dir))
+/// Select the host login without reading credentials in the session.
+fn usage_source(profile: &Profile, dirs: &Dirs, config: &Config) -> Option<crate::usage::Source> {
+    if profile.vertex.is_some() || !config.usage_limits.unwrap_or(true) {
+        return None;
+    }
+    crate::usage::Source::new(&profile.name, &sync::host_config_dir(profile, &dirs.home)?)
 }
 
 /// What the native surface shows about the session before the sandbox is set up.
@@ -1553,14 +1553,19 @@ fn attach_native(
     let (prompts, bridged) = (profile.network_prompts, profile.bridged(true));
     let answers = hooks.is_some() || bridged || prompts;
     let link = link(dirs, state, description, answers, Vec::new());
-    let credentials = usage_credentials(profile, dirs, config);
-    if let (Some(credentials), Some(send)) = (&credentials, native::updates()) {
-        link.watch_limits(credentials.config_dir().to_string_lossy().into_owned(), move |limits| {
+    let source = usage_source(profile, dirs, config);
+    if let (Some(source), Some(send)) = (source.clone(), native::updates()) {
+        link.watch_limits(source, move |limits| {
             send(native::Update::Limits(native::Limits {
-                five_hour: limits.five_hour,
-                seven_day: limits.seven_day,
+                windows: limits.windows,
+                fetched_at: limits.fetched_at,
                 stale: limits.stale.is_some(),
             }));
+        });
+    }
+    if let Some(send) = native::updates() {
+        link.on_activity(move |activity| {
+            send(native::Update::Activity(activity));
         });
     }
     let workspace = workdir.map(Path::to_path_buf).or_else(|| state.mounts.primary.as_ref().map(|m| m.path.clone()));
@@ -1589,9 +1594,13 @@ fn attach_native(
                 state.map(|s| s.mounts.all().map(|m| m.path.clone()).collect()).unwrap_or_default()
             })
         },
-        usage_poke: credentials.is_some().then(|| {
+        usage_poke: source.is_some().then(|| {
             let handle = link.handle();
             Box::new(move || handle.poke_limits()) as Box<dyn Fn() + Send>
+        }),
+        activity_ask: Some({
+            let handle = link.handle();
+            Box::new(move || handle.ask_activity())
         }),
     };
     // While this session is the sandbox's primary, it looks for newer images.

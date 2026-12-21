@@ -752,19 +752,46 @@ Claude Code, Ctrl+C stops a turn or clears the draft first, and otherwise
 quits (or stops setup) only when pressed twice in a row; a toast asks for the
 second press. Ctrl+D twice quits too. This needs no setup in Tern and works for
 every kind of sandbox, but not with agent arguments, which open the terminal
-UI. The subscription limits (5h, 7d) appear under the composer for Claude Code
-Pro and Max plans, and the API mark reads `Subscription` instead of `API`.
-ACP reports a limit's state but not how much of it is spent, so sand asks
-Anthropic for the figures itself, every few minutes and soon after a turn, with
-the Claude login on the host (`~/.claude/.credentials.json`, or the Keychain on
-macOS). [sandd](#host-daemon) asks once for every session, so a second session
-shows them at once, and waits longer each time Anthropic says sand asks too
-often. The request goes from the host, not through the sandbox, and the token
-is never logged, stored or passed to the sandbox, which only gets the
-percentages. An expired login is not refreshed (Claude Code on the host does
-that, so running `claude` on the host renews it); the last figures then stay,
-greyed out with a `~`, and their tooltip says why. Set
-`usage_limits = false` in the config to turn this off. If setup fails or is
+UI.
+
+Click the cost or gauge in the composer bar to see **Quotas**. For Claude Code
+Pro and Max and Codex with a ChatGPT login, the bars show how much of each
+quota you've used. Each row shows the percentage left and, when reported,
+how long until the quota resets (for example, `resets in 3h13m`). The sandbox menu
+shows `Subscription` when quotas are available.
+
+[sandd](#host-daemon) checks quotas on first use and every five minutes
+while a session is open. **Refresh** rereads activity and requests a quota
+check. The timer beside the button shows when activity was last read. Quotas
+have their own timer because the provider check may be delayed. Finishing
+a turn or opening the panel also requests an earlier check. Sessions using
+the same provider and login directory share one pending refresh and wait
+at least two minutes between checks. If the
+provider rate limits requests, sandd backs off and respects longer
+`Retry-After` delays given in seconds, even across daemon restarts.
+A grey `~` marks figures that may be out of date.
+
+- For Codex, sand reads `$CODEX_HOME/auth.json` (normally `~/.codex/auth.json`)
+  and asks ChatGPT for usage. Codex handles login renewal. API keys and
+  credentials kept only in the system keyring don't supply quotas here.
+- For Claude Code, sand asks Anthropic using `~/.claude/.credentials.json`
+  or the macOS Keychain. Sand renews expired file logins and writes the new
+  tokens back to the file. Claude Code handles Keychain renewal.
+
+Requests run on the host. Sand never logs tokens or passes them to the
+sandbox. Set `usage_limits = false` to disable these requests.
+
+The usage panel also shows what the agents in
+every sandbox did over the past year: a grid of days, the last 30 days and the
+busiest day. sandd reads it from the Claude Code transcripts and Codex
+rollouts in the history sand keeps on the host for each sandbox (so terminal
+sessions count too, and sandboxes removed with their history kept), counts
+each API response once, and prices its tokens at the API's list prices:
+Anthropic's for Claude, the cache and fast mode included, and OpenAI's
+standard tier for Codex, long context and cache writes included. On a
+subscription it is what the work would have cost, not what was paid.
+Dedicated sandboxes keep no history on the host and are not counted. Only what
+the transcripts gained is read again while sandd runs. If setup fails or is
 aborted, its log is printed in the terminal as usual. The agent's stderr goes
 to `acp-agent.log` in the sandbox's runtime directory. To keep the terminal
 UI, set `tern_native = false` in the config, or `SAND_TERN_NATIVE=0` (or
@@ -965,7 +992,7 @@ default_harness = "codex"
 nightly = true                       # use nightly harness images (see Templates)
 nightly_updates = "auto"             # download newer nightly images without asking ("ask" is the default, "off")
 tern_native = false                  # keep the agent's terminal UI in Tern
-usage_limits = false                 # do not ask Anthropic for subscription limits (see Tern)
+usage_limits = false                 # disable host subscription quota requests (see Tern)
 attach = "shell"                     # open a shell in the sandbox instead of the agent ("harness" is the default)
 sandbox_home = "/home/agent"         # the agent user's home in sandboxes (the default)
 

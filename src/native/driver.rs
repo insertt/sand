@@ -119,6 +119,8 @@ pub struct Driver {
     tern_checkout: Arc<AtomicBool>,
     /// Tells sandd a turn ended, for the limits to be asked for again.
     usage_poke: Option<Box<dyn Fn() + Send>>,
+    /// Asks sandd for the agents' activity, for the usage panel.
+    activity_ask: Option<Box<dyn Fn() + Send>>,
     /// Where the answers to the person's questions go, oldest first.
     confirm_replies: Vec<Sender<ConfirmAnswer>>,
     /// Where answers to sbx's network approvals, and to blocked hosts, go.
@@ -178,6 +180,7 @@ impl Driver {
             stop_probes: Arc::new(AtomicBool::new(false)),
             tern_checkout: Arc::new(AtomicBool::new(false)),
             usage_poke: None,
+            activity_ask: None,
             confirm_replies: Vec::new(),
             approvals: None,
             agent_notes: Vec::new(),
@@ -216,6 +219,7 @@ impl Driver {
         rx: &Receiver<Command>,
         poll: Option<Duration>,
     ) -> Result<()> {
+        let mut next_countdown = None;
         while !self.quit {
             let mut changed = false;
             loop {
@@ -238,13 +242,18 @@ impl Driver {
             }
             changed |= self.drain_agent();
             changed |= self.upload_thumbnails(session);
+            // Wake when a displayed countdown rolls over, even on an idle terminal.
+            let now = crate::state::now();
+            changed |= next_countdown.is_some_and(|at| at <= now);
+            next_countdown = super::view::next_countdown_change(&self.t, now);
             if changed {
                 session.render(sf, view(&self.t, &self.composer, &self.info))?;
             }
             if self.quit {
                 break;
             }
-            match session.next(poll)? {
+            let timeout = poll.or_else(|| next_countdown.map(|at| Duration::from_secs(at - now)));
+            match session.next(timeout)? {
                 None => continue,
                 Some(Input::Key(key)) => {
                     // Ctrl+C twice stops setup, as one would on a terminal.
@@ -407,7 +416,11 @@ impl Driver {
         match update {
             Update::Api(api) => self.info.api = Some(api),
             // The host's figures are the ones with percentages: they replace the agent's.
-            Update::Limits(limits) => self.t.limits = Some(limits),
+            Update::Limits(limits) => self.t.limits = (!limits.windows.is_empty()).then_some(limits),
+            Update::Activity(activity) => {
+                self.t.activity = Some(activity);
+                self.t.activity_updated_at = Some(crate::state::now());
+            }
             Update::Mcp(mcp) => self.info.mcp = mcp,
             Update::Git(git) => self.info.git = git,
             // Only while the sheet that asked is open.
@@ -445,14 +458,34 @@ impl Driver {
         // which sand reads from its record once set up, after this surface opened.
         self.t.auto_approve = crate::network::auto_approve();
         self.t.auto_in_pane = crate::network::auto_in_pane();
-        let ChatSpec { sbx, launch, log, paths, cwd, profile, sandbox, mcp, servers, workspace, mounts, usage_poke } =
-            spec;
+        let ChatSpec {
+            sbx,
+            launch,
+            log,
+            paths,
+            cwd,
+            profile,
+            sandbox,
+            mcp,
+            servers,
+            workspace,
+            mounts,
+            usage_poke,
+            activity_ask,
+        } = spec;
         self.workspace = workspace.clone();
         self.mounts = mounts();
         self.above_from = Some((sbx.clone(), sandbox.clone(), cwd.clone(), mounts));
         self.list_files();
         self.probe(sbx.clone(), profile, sandbox, mcp, workspace);
         self.usage_poke = usage_poke;
+        self.activity_ask = activity_ask;
+        // The usage panel, opened while setting up, gets what it waits for.
+        if self.t.usage
+            && let Some(ask) = &self.activity_ask
+        {
+            ask();
+        }
         let spawned = (|| -> Result<Child> {
             if let Some(parent) = log.parent() {
                 fs::create_dir_all(parent)?;
@@ -1460,7 +1493,16 @@ impl Driver {
             Msg::CloseChanges => self.t.changes = None,
             Msg::AccessMenu(open) => self.t.access = open,
             Msg::EffortMenu(open) => self.t.effort_menu = open,
-            Msg::ShowUsage => self.t.usage = true,
+            Msg::ShowUsage => {
+                self.t.usage = true;
+                // Opening the panel and clicking Refresh both request fresh data.
+                if let Some(poke) = &self.usage_poke {
+                    poke();
+                }
+                if let Some(ask) = &self.activity_ask {
+                    ask();
+                }
+            }
             Msg::CloseUsage => self.t.usage = false,
             Msg::Suggest(prompt) => {
                 self.composer.set(&prompt);
@@ -2182,6 +2224,33 @@ mod tests {
         d.msg(Msg::AccessMenu(true));
         d.msg(Msg::AccessMenu(false));
         assert!(!d.t.access);
+    }
+
+    #[test]
+    fn opening_the_usage_panel_asks_for_the_activity_which_it_then_shows() {
+        let mut d = working();
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = Arc::clone(&asked);
+        d.activity_ask = Some(Box::new(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+        }));
+        let poked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = Arc::clone(&poked);
+        d.usage_poke = Some(Box::new(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+        }));
+        d.msg(Msg::ShowUsage);
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+        assert_eq!(d.t.activity_updated_at, None);
+        let activity = crate::activity::Activity { today: 7, days: vec![] };
+        d.update(Update::Activity(activity.clone()));
+        let updated = d.t.activity_updated_at.unwrap();
+        d.msg(Msg::ShowUsage); // Refresh while the panel is open.
+        assert_eq!(asked.load(Ordering::SeqCst), 2);
+        assert_eq!(poked.load(Ordering::SeqCst), 2);
+        assert!(d.t.usage);
+        assert_eq!(d.t.activity_updated_at, Some(updated));
+        assert_eq!(d.t.activity, Some(activity));
     }
 
     #[test]

@@ -15,7 +15,8 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 use tern_sdk::ui::{
-    self, Bound, ChecklistItem, Extent, IconAction, Node, Phase, Span, ToolButton, ToolPreview, TraceLine, View,
+    self, Bound, ChartCol, ChartKind, ChecklistItem, Extent, IconAction, Node, Phase, Point, Span,
+    ToolButton, ToolPreview, TraceLine, View,
 };
 
 use super::commands::{self, SlashCommand};
@@ -26,6 +27,7 @@ use super::model::{
     Approval, Blocked, Entry, Image, Permission, Question, SessionPicker, Setting, Setup, StepStatus, TargetKind,
     Thought, ToolCall, ToolContent, ToolStatus, Transcript, Turn, TurnUsage,
 };
+use crate::activity::{self, Activity};
 use crate::mcp::{McpState, McpStatus};
 use crate::runtime::ApiState;
 
@@ -389,6 +391,21 @@ pub const STYLE: &str = r#"
 	transition: background-color 0.15s var(--ease), color 0.15s var(--ease);
 }
 .sf[data-role='sand.composer.usage']:hover { background: var(--fill-2); color: var(--t1); transition-duration: 0s; }
+.sf[data-role='sand.usage.updated'] {
+	font: 13px/1.3 var(--sans);
+	color: var(--t4);
+	font-variant-numeric: tabular-nums;
+}
+.sf[data-role='omp.usage.reset'] {
+	margin-left: auto;
+	text-align: right;
+	font-variant-numeric: tabular-nums;
+	white-space: nowrap;
+}
+/* The activity's Less/More scale: a heatmap of one row, without the room
+   for the labels it has none of. */
+.sf[data-role='sand.usage.legend'] .hm > .mls,
+.sf[data-role='sand.usage.legend'] .rls { display: none; }
 .sf[data-role='sand.composer.usage'] > .sf-icon.sf,
 .sf[data-role='sand.composer.usage'] > .sf-icon.sf .ico { width: 13px; height: 13px; }
 /* Send and stop: a round button at the bar's end, on the chips' fill and ring. */
@@ -3017,7 +3034,7 @@ fn sandbox_state(t: &Transcript) -> Option<(&'static str, &'static str)> {
 /// and lists what it mounts.
 fn sandbox_menu(t: &Transcript, info: &Info) -> Node<Msg> {
     let state = sandbox_state(t);
-    // Subscription limits are reported only to Pro and Max plans, which names the sign-in.
+    // Reported quotas identify a subscription login.
     let kind = if info.vertex {
         "API (Vertex)"
     } else if t.limits.is_some() {
@@ -3066,27 +3083,60 @@ fn sandbox_menu(t: &Transcript, info: &Info) -> Node<Msg> {
     menu.into()
 }
 
-/// How a subscription limit's share reads: red from 90%, amber from 70%;
-/// none while the figures may be out of date.
 fn limit_tone(used: f64, stale: bool) -> &'static str {
     if stale {
-        ""
-    } else if used >= 90.0 {
+        "muted"
+    } else if used >= 100.0 {
         "error"
     } else if used >= 70.0 {
         "warning"
     } else {
-        "success"
+        "muted"
     }
 }
 
-/// The subscription's limits, as the windows and their shares used.
-fn limit_windows(t: &Transcript) -> Vec<(&'static str, &'static str, &'static str, f64)> {
-    let Some(limits) = &t.limits else { return Vec::new() };
-    [("limit5h", "5h", "5-hour", limits.five_hour), ("limit7d", "7d", "Weekly", limits.seven_day)]
-        .into_iter()
-        .filter_map(|(key, short, long, used)| used.map(|used| (key, short, long, used)))
-        .collect()
+fn window_label(seconds: u64) -> String {
+    match seconds {
+        604_800 => "Weekly".into(),
+        s if s.is_multiple_of(86_400) => format!("{}-day", s / 86_400),
+        s if s.is_multiple_of(3600) => format!("{}-hour", s / 3600),
+        s if s.is_multiple_of(60) => format!("{}-minute", s / 60),
+        s => format!("{s}-second"),
+    }
+}
+
+/// Round up to the displayed precision. Return the unit size and the
+/// number of units left so the driver can wake at the next change.
+fn countdown(at: u64, now: u64) -> Option<(u64, u64)> {
+    let seconds = at.checked_sub(now)?;
+    let unit = if seconds > 86400 { 3600 } else { 60 };
+    (seconds > 0).then(|| (unit, seconds.div_ceil(unit)))
+}
+
+pub(super) fn next_countdown_change(t: &Transcript, now: u64) -> Option<u64> {
+    if !t.usage {
+        return None;
+    }
+    t.limits
+        .as_ref()?
+        .windows
+        .iter()
+        .filter_map(|window| {
+            let at = window.resets_at?;
+            let (unit, left) = countdown(at, now)?;
+            Some(at - (left - 1) * unit)
+        })
+        .min()
+}
+
+fn reset_label(at: u64, now: u64) -> Option<String> {
+    let left = match countdown(at, now)? {
+        (3600, hours) => format!("{}d{}h", hours / 24, hours % 24),
+        (_, 1440) => "1d0h".to_string(),
+        (_, minutes) if minutes < 60 => format!("{minutes}m"),
+        (_, minutes) => format!("{}h{}m", minutes / 60, minutes % 60),
+    };
+    Some(format!("resets in {left}"))
 }
 
 /// The session's cost, as omp's: what it bills (`spend`), and a click opens
@@ -3120,10 +3170,24 @@ fn usage_chip(t: &Transcript, info: &Info) -> Node<Msg> {
         .into()
 }
 
+/// A new clock for each successful read, even when the data is unchanged.
+fn updated_ago(at: u64) -> Node<Msg> {
+    let age = crate::state::now().saturating_sub(at);
+    ui::row()
+        .key("updated")
+        .role("sand.usage.updated")
+        .gap("xs")
+        .align("center")
+        .child(ui::text(spans(&[("Updated", "muted")])).key("label"))
+        .child(ui::elapsed().key(format!("age-{at}")).age((age as i64).saturating_mul(1000)).format("short"))
+        .child(ui::text(spans(&[("ago", "muted")])).key("ago"))
+        .into()
+}
+
 /// The usage panel the cost opens, laid out as omp's own (Tern draws its
 /// roles): the session's figures, then the subscription's quotas.
 fn usage_panel(t: &Transcript, info: &Info) -> Node<Msg> {
-    let stat = |key: &str, label: &str, value: String, sub: String| -> Node<Msg> {
+    let stat = |key: &str, label: &str, value: String, sub: String, chart: Option<Node<Msg>>| -> Node<Msg> {
         ui::col()
             .key(key)
             .role("omp.usage.stat")
@@ -3134,7 +3198,8 @@ fn usage_panel(t: &Transcript, info: &Info) -> Node<Msg> {
                     .key("figure")
                     .gap("md")
                     .align("end")
-                    .child(ui::text(value).key("value").role("omp.usage.stat.value").prop("truncate", "end")),
+                    .child(ui::text(value).key("value").role("omp.usage.stat.value").prop("truncate", "end"))
+                    .children(chart),
             )
             .child(ui::text(spans(&[(&sub, "muted")])).key("sub").role("omp.usage.stat.sub").prop("truncate", "end"))
             .into()
@@ -3153,19 +3218,49 @@ fn usage_panel(t: &Transcript, info: &Info) -> Node<Msg> {
         None => ("—".to_string(), "not reported yet".to_string()),
     };
     let turns = t.entries.iter().filter(|e| matches!(e, Entry::User(..))).count();
-    let stats = ui::row()
+    let billed = format!("{turns} prompt{} · {billed}", if turns == 1 { "" } else { "s" });
+    let mut stats = ui::row()
         .key("stats")
         .role("omp.usage.stats")
         .wrap(true)
-        .child(stat("session", "This session", spent, billed))
-        .child(stat("context", "Context", context, window))
-        .child(stat("turns", "Prompts", turns.to_string(), "sent this session".to_string()));
+        .child(stat("session", "This session", spent, billed, None))
+        .child(stat("context", "Context", context, window, None));
+    if let Some(a) = &t.activity {
+        let month = a.total(a.today - 29, a.today);
+        let spark = ui::chart(ChartKind::Spark)
+            .key("spark")
+            .role("sand.usage.spark")
+            .size("sm")
+            .series((a.today - 29..=a.today).map(|d| spark_point(a, d)).collect::<Vec<Point>>());
+        stats =
+            stats.child(stat("month", "Last 30 days", money(month.cost), requests(month.requests), Some(spark.into())));
+        let (value, sub) = match a.busiest() {
+            Some((day, d)) => (money(d.cost), format!("{} · {}", short_date(day), requests(d.requests))),
+            None => ("—".to_string(), "no activity this year".to_string()),
+        };
+        stats = stats.child(stat("busiest", "Busiest day", value, sub, None));
+    }
+
+    let toolbar = ui::row()
+        .key("toolbar")
+        .role("sand.usage.toolbar")
+        .align("center")
+        .gap("md")
+        .child(ui::spacer().key("gap").grow(1.0))
+        .children(t.activity_updated_at.map(updated_ago))
+        .child(
+            ui::button("Refresh")
+                .key("refresh")
+                .size("sm")
+                .title("Refresh activity and request a quota check")
+                .on_click(Msg::ShowUsage),
+        );
 
     let stale = t.limits.as_ref().is_some_and(|l| l.stale);
     let meta = if stale {
         "may be out of date"
     } else if subscription {
-        "Claude subscription"
+        "Subscription"
     } else {
         ""
     };
@@ -3176,41 +3271,40 @@ fn usage_panel(t: &Transcript, info: &Info) -> Node<Msg> {
         .align("center")
         .child(ui::text("Quotas").key("title").role("omp.usage.section.title"))
         .child(ui::spacer().key("gap").grow(1.0))
+        .children(t.limits.as_ref().map(|l| updated_ago(l.fetched_at)))
         .child(ui::text(spans(&[(meta, "muted")])).key("meta").role("omp.usage.section.meta"));
-    let windows = limit_windows(t);
+    let windows = t.limits.as_ref().map_or(&[][..], |l| l.windows.as_slice());
     let quotas: Node<Msg> = if windows.is_empty() {
-        let why = if info.vertex {
-            "Vertex AI reports no quotas."
-        } else {
-            "No quotas reported: they show for a Claude Pro or Max sign-in, once sand reads them."
-        };
+        let why = if info.vertex { "Vertex AI reports no quotas." } else { "No subscription quotas reported." };
         ui::text(spans(&[(why, "muted")])).key("none").role("omp.usage.none").prop("wrap", "word").into()
     } else {
-        let worst = windows.iter().map(|(.., used)| *used).fold(0.0, f64::max);
-        let dot = match limit_tone(worst, stale) {
-            "" => "muted",
-            tone => tone,
-        };
-        let rows = windows.iter().map(|(key, _, long, used)| {
-            let tone = match limit_tone(*used, stale) {
-                "" => "muted",
-                tone => tone,
-            };
-            let pct = format!("{}{}%", if stale { "~" } else { "" }, used.round());
+        let worst = windows.iter().map(|w| w.used).fold(0.0, f64::max);
+        let dot = limit_tone(worst, stale);
+        let now = crate::state::now();
+        let rows = windows.iter().enumerate().map(|(index, window)| {
+            let used = window.used;
+            let tone = limit_tone(used, stale);
+            let pct = format!("{}{}%", if stale { "~" } else { "" }, (100.0 - used).round());
+            let reset = window.resets_at.and_then(|at| reset_label(at, now)).map(|label| {
+                ui::text(spans(&[(&label, "muted")])).key("reset").role("omp.usage.reset").prop("truncate", "end")
+            });
             ui::row()
-                .key(*key)
+                .key(format!("window-{index}"))
                 .role("omp.usage.window")
                 .gap("md")
                 .align("center")
-                .child(ui::text(*long).key("label").role("omp.usage.label").prop("truncate", "end"))
+                .child(
+                    ui::text(window_label(window.seconds)).key("label").role("omp.usage.label").prop("truncate", "end"),
+                )
                 .child(
                     ui::meter().key("meter").value((used / 100.0).clamp(0.0, 1.0)).style("bar").size("md").tone(tone),
                 )
-                .child(ui::text(spans(&[(&pct, tone)])).key("pct").role("omp.usage.pct"))
+                .child(ui::text(spans(&[(&pct, tone), (" left", "muted")])).key("pct").role("omp.usage.pct"))
+                .children(reset)
                 .into()
         });
         ui::row()
-            .key("claude")
+            .key(info.harness.clone())
             .role("omp.usage.provider")
             .gap("lg")
             .align("start")
@@ -3238,8 +3332,157 @@ fn usage_panel(t: &Transcript, info: &Info) -> Node<Msg> {
         .modal(true)
         .head("Usage")
         .end(ui::button("Close").key("close").variant("quiet").size("sm").keys(["esc"]).on_click(Msg::CloseUsage))
+        .child(toolbar)
         .child(stats)
         .child(quotas)
+        .child(activity_section(t.activity.as_ref()))
+        .into()
+}
+
+/// A day of the spark of the last 30 days: its cost, and what it was.
+fn spark_point(a: &Activity, day: i32) -> Point {
+    let d = a.day(day);
+    Point { value: d.cost, title: Some(day_tip(day, &d)), ..Point::default() }
+}
+
+const WEEKDAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+/// `Wed 9 Dec`.
+fn short_date(day: i32) -> String {
+    let (_, month, d) = activity::civil_from_days(day);
+    format!("{} {d} {}", WEEKDAYS[activity::weekday(day) as usize], MONTHS[month as usize - 1])
+}
+
+/// `9 Dec 2026`.
+fn long_date(day: i32) -> String {
+    let (year, month, d) = activity::civil_from_days(day);
+    format!("{d} {} {year}", MONTHS[month as usize - 1])
+}
+
+/// A cost at API prices; nothing is `$0`, not `<$0.01`.
+fn money(usd: f64) -> String {
+    if usd <= 0.0 { "$0".to_string() } else { cost(usd) }
+}
+
+fn requests(n: u64) -> String {
+    format!("{} request{}", thousands(n), if n == 1 { "" } else { "s" })
+}
+
+/// A day's tooltip: `Wed 9 Dec 2026 · $4.09 · 119 requests`.
+fn day_tip(day: i32, d: &activity::Day) -> String {
+    let (year, ..) = activity::civil_from_days(day);
+    let date = format!("{} {year}", short_date(day));
+    if d.requests == 0 {
+        format!("{date} · no activity")
+    } else {
+        format!("{date} · {} · {} · {} tokens", money(d.cost), requests(d.requests), compact(d.tokens))
+    }
+}
+
+/// How many weeks the activity grid shows: a year's, this one last.
+const WEEKS: i32 = 53;
+
+/// The intensities of the grid's legend, and of its cells.
+const LEVELS: [f64; 5] = [0.0, 0.25, 0.5, 0.75, 1.0];
+
+/// The agents' activity of the past year, a week per column and a day per
+/// row (Monday first), as omp draws it: each day's cost at API prices, in
+/// four steps of the busiest day's; without any cost (models sand has no
+/// price for), its requests.
+fn activity_section(a: Option<&Activity>) -> Node<Msg> {
+    let section = ui::col().key("activity").role("sand.usage.activity");
+    let head = |meta: String| {
+        ui::row()
+            .key("head")
+            .role("omp.usage.section")
+            .gap("sm")
+            .align("center")
+            .child(ui::text("Activity").key("title").role("omp.usage.section.title"))
+            .child(ui::spacer().key("gap").grow(1.0))
+            .child(ui::text(spans(&[(&meta, "muted")])).key("meta").role("omp.usage.section.meta"))
+    };
+    let Some(a) = a else {
+        let reading = "Reading the agents' history in every sandbox…";
+        return section
+            .child(head(String::new()))
+            .child(ui::text(spans(&[(reading, "muted")])).key("none").role("omp.usage.none"))
+            .into();
+    };
+    let first = a.today - activity::weekday(a.today) as i32 - (WEEKS - 1) * 7;
+    let by_cost = a.days.iter().any(|(_, d)| d.cost > 0.0);
+    let measure = |d: &activity::Day| if by_cost { d.cost } else { d.requests as f64 };
+    let most = a.days.iter().map(|(_, d)| measure(d)).fold(0.0, f64::max);
+    let level = |d: &activity::Day| -> f64 {
+        let v = measure(d);
+        if d.requests == 0 || most <= 0.0 {
+            return 0.0;
+        }
+        LEVELS.into_iter().skip(1).find(|l| v / most <= *l + 1e-9).unwrap_or(1.0)
+    };
+    let mut cells: Vec<Vec<Option<f64>>> = vec![Vec::new(); 7];
+    let mut tips: Vec<Vec<Option<String>>> = vec![Vec::new(); 7];
+    let mut cols = Vec::new();
+    let mut last_month = 0;
+    for week in 0..WEEKS {
+        let monday = first + week * 7;
+        let (_, month, _) = activity::civil_from_days(monday);
+        if month != last_month {
+            cols.push(ChartCol { at: week as u32, label: MONTHS[month as usize - 1].to_string() });
+            last_month = month;
+        }
+        for (row, day) in (monday..monday + 7).enumerate() {
+            if day > a.today {
+                cells[row].push(None);
+                tips[row].push(None);
+            } else {
+                let d = a.day(day);
+                cells[row].push(Some(level(&d)));
+                tips[row].push(Some(day_tip(day, &d)));
+            }
+        }
+    }
+    let rows: Vec<String> = ["M", "", "W", "", "F", "", ""].map(str::to_string).to_vec();
+    let grid = ui::chart(ChartKind::Heatmap)
+        .key("grid")
+        .role("sand.usage.heatmap")
+        .rows(rows)
+        .cols(cols)
+        .cells(cells)
+        .tips(tips);
+
+    let year = a.total(first, a.today);
+    let (active, streak) = a.streaks();
+    let summary = if active == 0 {
+        "No activity in the past year".to_string()
+    } else {
+        format!(
+            "{} · {} · {active} active day{} · longest streak {streak} day{}",
+            money(year.cost),
+            requests(year.requests),
+            if active == 1 { "" } else { "s" },
+            if streak == 1 { "" } else { "s" },
+        )
+    };
+    let legend = ui::chart(ChartKind::Heatmap)
+        .key("scale")
+        .role("sand.usage.legend")
+        .cells(vec![LEVELS.into_iter().map(Some).collect::<Vec<_>>()]);
+    let foot = ui::row()
+        .key("foot")
+        .role("sand.usage.activity.foot")
+        .gap("sm")
+        .align("center")
+        .child(ui::text(spans(&[(&summary, "muted")])).key("summary").prop("truncate", "end"))
+        .child(ui::spacer().key("gap").grow(1.0))
+        .child(ui::text(spans(&[("Less", "muted")])).key("less"))
+        .child(legend)
+        .child(ui::text(spans(&[("More", "muted")])).key("more"));
+    let what = if by_cost { "at API prices, " } else { "" };
+    section
+        .child(head(format!("{} – {}", long_date(first), long_date(a.today))))
+        .child(ui::col().key("calendar").gap("md").child(grid).child(foot))
+        .title(format!("What the agents in every sandbox did, {what}from the history sand keeps"))
         .into()
 }
 
@@ -3560,10 +3803,50 @@ mod tests {
     }
 
     #[test]
+    fn quota_countdowns_use_two_compact_units_until_reset() {
+        let label = |seconds: u64| reset_label(100 + seconds, 100);
+        assert_eq!(label(3 * 3600 + 13 * 60).as_deref(), Some("resets in 3h13m"));
+        assert_eq!(label(114 * 3600).as_deref(), Some("resets in 4d18h"));
+        assert_eq!(label(86400).as_deref(), Some("resets in 1d0h"));
+        assert_eq!(label(86340).as_deref(), Some("resets in 23h59m"));
+        assert_eq!(label(1).as_deref(), Some("resets in 1m"));
+        assert_eq!(label(0), None);
+    }
+
+    #[test]
+    fn codex_quotas_open_without_a_session_cost_and_show_stale_windows() {
+        let mut info = info();
+        info.harness = "codex".into();
+        info.product = "Codex".into();
+        let mut t = Transcript::default();
+        t.usage = true;
+        t.limits = Some(super::super::model::Limits {
+            fetched_at: crate::state::now().saturating_sub(120),
+            windows: vec![crate::usage::Window { seconds: 7200, used: 31.0, resets_at: Some(1) }],
+            stale: true,
+        });
+        let v = view(&t, &Composer::default(), &info);
+        assert!(find(region(&v, 1), "sand.composer.usage").is_some());
+        let panel = region(&v, 2);
+        assert_eq!(find(panel, "omp.usage.provider.name").unwrap().props()["text"], "Codex");
+        assert!(find(panel, "omp.usage.reset").is_none(), "a past reset is no longer upcoming");
+        assert_eq!(find(panel, "omp.usage.label").unwrap().props()["text"], "2-hour");
+        assert_eq!(find(panel, "omp.usage.pct").unwrap().props()["spans"][0]["t"], "~69%");
+    }
+
+    #[test]
     fn the_cost_opens_a_usage_panel_of_the_session_and_the_subscriptions_quotas() {
         let mut t = Transcript::default();
         (t.turn, t.cost, t.context) = (Turn::Idle, Some(2.79), Some((80_000, 200_000)));
-        t.limits = Some(super::super::model::Limits { five_hour: Some(23.4), seven_day: Some(91.0), stale: false });
+        t.limits = Some(super::super::model::Limits {
+            fetched_at: crate::state::now().saturating_sub(120),
+            windows: vec![
+                crate::usage::Window { seconds: 18_000, used: 23.4, resets_at: Some(4102444800) },
+                crate::usage::Window { seconds: 604_800, used: 91.0, resets_at: None },
+            ],
+            stale: false,
+        });
+        assert_eq!(next_countdown_change(&t, 4102444700), None);
         let v = view(&t, &Composer::default(), &info());
         let bar = find(region(&v, 1), "sand.composer.bar").unwrap();
         let usage = find(bar.child_nodes(), "sand.composer.usage").unwrap();
@@ -3574,6 +3857,9 @@ mod tests {
         assert_eq!(sandbox.props()["items"][2]["label"], "Subscription");
 
         t.usage = true;
+        assert_eq!(next_countdown_change(&t, 4102444700), Some(4102444740));
+        assert_eq!(next_countdown_change(&t, 4102444740), Some(4102444800));
+        assert_eq!(next_countdown_change(&t, 4102444800), None);
         let v = view(&t, &Composer::default(), &info());
         let panel = &region(&v, 2)[0];
         assert_eq!(
@@ -3586,8 +3872,12 @@ mod tests {
             .iter()
             .map(|s| s.child_nodes()[1].child_nodes()[0].props()["text"].as_str().unwrap())
             .collect();
-        assert_eq!(values, ["$2.79", "40%", "0"]);
+        assert_eq!(values, ["$2.79", "40%"]);
+        let session = &stats.child_nodes()[0].child_nodes()[2];
+        assert_eq!(session.props()["spans"][0]["t"], "0 prompts · covered by the subscription");
         let quotas = find(panel.child_nodes(), "omp.usage.quotas").unwrap();
+        let updated = find(quotas.child_nodes(), "sand.usage.updated").unwrap();
+        assert!(updated.child_nodes()[1].props()["age"].as_i64().unwrap() >= 120_000);
         let provider = find(quotas.child_nodes(), "omp.usage.provider").unwrap();
         let windows = &provider.child_nodes()[1].child_nodes();
         let rows: Vec<(&str, f64, &str)> = windows
@@ -3601,13 +3891,73 @@ mod tests {
                 )
             })
             .collect();
-        assert_eq!(rows, [("5-hour", 23.4 / 100.0, "23%"), ("Weekly", 0.91, "91%")]);
+        assert_eq!(rows, [("5-hour", 23.4 / 100.0, "77%"), ("Weekly", 0.91, "9%")]);
+
+        let reset = find(windows[0].child_nodes(), "omp.usage.reset").unwrap();
+        assert!(reset.props()["spans"][0]["t"].as_str().unwrap().starts_with("resets in "));
+        assert_eq!(windows[0].child_nodes()[2].props()["spans"][1]["t"], " left");
+        assert!(find(windows[1].child_nodes(), "omp.usage.reset").is_none());
 
         // Without limits, it says why there are no quotas.
         t.limits = None;
         let v = view(&t, &Composer::default(), &info());
         let quotas = find(region(&v, 2)[0].child_nodes(), "omp.usage.quotas").unwrap();
         assert!(find(quotas.child_nodes(), "omp.usage.none").is_some());
+        // Until sandd sent the activity, it says it is read.
+        let section = find(region(&v, 2)[0].child_nodes(), "sand.usage.activity").unwrap();
+        assert!(find(section.child_nodes(), "omp.usage.none").is_some());
+    }
+
+    #[test]
+    fn the_usage_panel_draws_the_agents_activity_of_the_year() {
+        use crate::activity::{Day, days_from_civil};
+        let today = days_from_civil(2026, 12, 18); // a Friday
+        let busy = days_from_civil(2026, 12, 9); // a Wednesday
+        let day = |cost: f64, requests: u64| Day { cost, requests, tokens: 1500 };
+        let mut t = Transcript::default();
+        t.usage = true;
+        t.activity_updated_at = Some(crate::state::now() - 56);
+        t.activity = Some(Activity { today, days: vec![(busy, day(4.09, 119)), (today, day(0.23, 11))] });
+        let v = view(&t, &Composer::default(), &info());
+        let panel = &region(&v, 2)[0];
+
+        let stats = find(panel.child_nodes(), "omp.usage.stats").unwrap();
+        let toolbar = find(panel.child_nodes(), "sand.usage.toolbar").unwrap();
+        assert_eq!(toolbar.child_nodes().last().unwrap().props()["key"], "refresh");
+        let updated = find(toolbar.child_nodes(), "sand.usage.updated").unwrap();
+        assert!(updated.child_nodes()[1].props()["age"].as_i64().unwrap() >= 56_000);
+        let tile = |key: &str| stats.child_nodes().iter().find(|n| n.props()["key"] == key).unwrap().clone();
+        let text = |n: &Node<Msg>, i: usize| n.child_nodes()[i].props()["spans"][0]["t"].as_str().map(str::to_string);
+        let month = tile("month");
+        assert_eq!(month.child_nodes()[1].child_nodes()[0].props()["text"], "$4.32");
+        assert_eq!(text(&month, 2).as_deref(), Some("130 requests"));
+        let spark = &month.child_nodes()[1].child_nodes()[1];
+        assert_eq!(spark.props()["series"].as_array().unwrap().len(), 30);
+        let busiest = tile("busiest");
+        assert_eq!(busiest.child_nodes()[1].child_nodes()[0].props()["text"], "$4.09");
+        assert_eq!(text(&busiest, 2).as_deref(), Some("Wed 9 Dec · 119 requests"));
+
+        let section = find(panel.child_nodes(), "sand.usage.activity").unwrap();
+        let head = find(section.child_nodes(), "omp.usage.section").unwrap();
+        assert_eq!(head.child_nodes()[2].props()["spans"][0]["t"], "15 Dec 2025 – 18 Dec 2026");
+        assert_eq!(section.child_nodes()[1].props()["gap"], "md");
+        let grid = find(section.child_nodes(), "sand.usage.heatmap").unwrap();
+        let cells = grid.props()["cells"].as_array().unwrap();
+        assert_eq!(cells.len(), 7, "a row a weekday");
+        assert!(cells.iter().all(|r| r.as_array().unwrap().len() == 53), "a column a week");
+        // The busy Wednesday is the busiest; today is light; tomorrow is not yet.
+        assert_eq!(cells[2][51], 1.0);
+        assert_eq!((cells[4][52].as_f64(), cells[5][52].as_f64()), (Some(0.25), None));
+        assert_eq!(cells[0][0], 0.0);
+        assert_eq!(grid.props()["tips"][2][51], "Wed 9 Dec 2026 · $4.09 · 119 requests · 1.5k tokens");
+        let cols = grid.props()["cols"].as_array().unwrap();
+        assert_eq!((&cols[0]["label"], &cols[1]["label"], &cols[1]["at"]), (&json!("Dec"), &json!("Jan"), &json!(3)));
+        assert_eq!(cols.len(), 13);
+        let foot = find(section.child_nodes(), "sand.usage.activity.foot").unwrap();
+        assert_eq!(
+            foot.child_nodes()[0].props()["spans"][0]["t"],
+            "$4.32 · 130 requests · 2 active days · longest streak 1 day"
+        );
     }
 
     #[test]
@@ -3811,7 +4161,7 @@ mod tests {
             sandbox.props()["items"][2]["label"].as_str().unwrap().to_string()
         };
         assert_eq!(api(&t, &info), "API");
-        // Subscription limits are reported only to Pro and Max plans, which names the sign-in.
+        // Reported quotas identify a subscription login.
         let meta = json!({"_claude/rateLimit": {"rateLimitType": "five_hour", "utilization": 0.8}});
         t.apply(&json!({"sessionUpdate": "usage_update", "used": 1, "size": 2, "_meta": meta}), Instant::now());
         assert_eq!(api(&t, &info), "Subscription");
