@@ -470,6 +470,27 @@ fn ensure_plugin(tern: &Tern) -> Result<(), String> {
     }
 }
 
+/// The link sand's branch chip opens: the plugin opens Tern's git block on
+/// `repo` (the workspace on the host) split beside sand's pane.
+pub fn review_link(repo: &std::path::Path) -> String {
+    let hex: String = repo.to_string_lossy().bytes().map(|b| format!("{b:02x}")).collect();
+    format!("sand-review://beside/{hex}")
+}
+
+/// Whether a plugin version claims [`review_link`]s: 1.4 and later.
+fn reviews(version: &str) -> bool {
+    let mut parts = version.split('.').map(|p| p.parse::<u64>().unwrap_or(0));
+    (parts.next().unwrap_or(0), parts.next().unwrap_or(0)) >= (1, 4)
+}
+
+/// Whether Tern can open the workspace's changes for sand: sand runs in a
+/// Tern pane whose plugin (installed now if it was not) claims [`review_link`]s.
+pub fn tern_reviews() -> bool {
+    let Some(tern) = host_tern() else { return false };
+    ensure_plugin(&tern).is_ok()
+        && tern(&["plugin", "list", "--json"]).ok().as_deref().and_then(ready_version).is_some_and(|v| reviews(&v))
+}
+
 /// Whether sand's questions go to its card in Tern: sand runs in a Tern pane
 /// and `SAND_TERN_DIALOG=0` does not turn it off.
 pub fn asks_in_tern() -> bool {
@@ -945,6 +966,14 @@ fn run_toggle(stop: &AtomicBool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plugins_from_1_4_open_the_changes_beside() {
+        assert!(reviews("1.4.0") && reviews("1.10.2") && reviews("2.0.0"));
+        assert!(!reviews("1.3.0") && !reviews("0.9") && !reviews(""));
+        assert!(reviews(plugin_version()), "the plugin sand ships claims the review link");
+        assert_eq!(review_link(std::path::Path::new("/a b")), "sand-review://beside/2f612062");
+    }
 
     const LS: &str = r#"{"sessions":[{"id":4,"name":"Default","tabs":[{"id":1,"number":1,"blocks":[
         {"id":35,"title":"me@host:~/w","cwd":"/w","program":"/bin/zsh","command":null,"focused":false,"live":true},

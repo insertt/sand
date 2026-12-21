@@ -11,8 +11,8 @@ use std::io::{self, BufRead, Write};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// The protocol this build speaks.
-pub const PROTOCOL: u32 = 1;
+/// The protocol this build speaks (3: quota providers and arbitrary windows).
+pub const PROTOCOL: u32 = 3;
 /// The oldest protocol of a client this build's daemon still serves.
 pub const MIN_PROTOCOL: u32 = 1;
 
@@ -87,12 +87,15 @@ pub enum ToDaemon {
     Unquestion {
         id: String,
     },
-    /// Send the subscription limits read with the Claude login in `config_dir`.
+    /// Send this login's subscription limits.
     Usage {
-        config_dir: String,
+        #[serde(flatten)]
+        source: crate::usage::Source,
     },
     /// A turn ended: the limits may have moved.
     UsagePoke,
+    /// Send the agents' activity of the past year, read afresh.
+    Activity,
     /// `Control`: who is attached, and how the daemon is.
     Status,
     /// `Control` (or a newer client): the daemon ends; sessions reconnect to the next one.
@@ -130,6 +133,8 @@ pub struct DaemonStatus {
 /// The subscription limits, as the daemon last read them.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Limits {
+    pub windows: crate::usage::Windows,
+    // Older clients read these two fields and ignore windows.
     pub five_hour: Option<f64>,
     pub seven_day: Option<f64>,
     /// When they were read (unix seconds).
@@ -137,6 +142,18 @@ pub struct Limits {
     /// Why they may be out of date, when they may.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stale: Option<String>,
+}
+
+impl Limits {
+    pub fn new(windows: crate::usage::Windows, fetched_at: u64) -> Self {
+        Self {
+            five_hour: windows.iter().find(|w| w.seconds == 18_000).map(|w| w.used),
+            seven_day: windows.iter().find(|w| w.seconds == 604_800).map(|w| w.used),
+            windows,
+            fetched_at,
+            stale: None,
+        }
+    }
 }
 
 /// Daemon to client.
@@ -184,6 +201,10 @@ pub enum ToClient {
     Limits {
         limits: Limits,
     },
+    /// The agents' activity of the past year, as asked.
+    Activity {
+        activity: crate::activity::Activity,
+    },
     Status {
         status: DaemonStatus,
     },
@@ -199,7 +220,10 @@ pub enum ToClient {
 pub fn read<T: for<'de> Deserialize<'de>>(reader: &mut impl BufRead) -> io::Result<Option<T>> {
     let mut line = Vec::new();
     loop {
-        let buf = reader.fill_buf()?;
+        let buf = match reader.fill_buf() {
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            result => result?,
+        };
         if buf.is_empty() {
             return if line.is_empty() { Ok(None) } else { Err(io::Error::from(io::ErrorKind::UnexpectedEof)) };
         }
@@ -241,6 +265,37 @@ pub fn newer(a: &str, b: &str) -> Option<bool> {
 mod tests {
     use super::*;
     use std::io::BufReader;
+
+    #[test]
+    fn usage_routes_by_provider_and_accepts_older_claude_clients() {
+        use crate::usage::Source;
+        let dir = std::path::Path::new("shared");
+        let claude = Source::new("claude", dir).unwrap();
+        let codex = Source::new("codex", dir).unwrap();
+        assert_ne!(claude, codex);
+        assert!(Source::new("other", dir).is_none());
+        let old: ToDaemon = serde_json::from_str(r#"{"op":"usage","config_dir":"shared"}"#).unwrap();
+        assert_eq!(old, ToDaemon::Usage { source: claude });
+        let request = ToDaemon::Usage { source: codex };
+        let json = serde_json::to_value(&request).unwrap();
+        assert_eq!(json["provider"], "codex");
+        assert_eq!(serde_json::from_value::<ToDaemon>(json).unwrap(), request);
+    }
+
+    #[test]
+    fn an_interrupted_read_keeps_the_partial_message() {
+        struct InterruptedOnce(bool);
+
+        impl io::Read for InterruptedOnce {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                if std::mem::take(&mut self.0) { Err(io::ErrorKind::Interrupted.into()) } else { Ok(0) }
+            }
+        }
+
+        use std::io::Read;
+        let stream = b"12".as_slice().chain(InterruptedOnce(true)).chain(b"34\n".as_slice());
+        assert_eq!(read::<u32>(&mut BufReader::new(stream)).unwrap(), Some(1234));
+    }
 
     #[test]
     fn messages_round_trip_one_per_line() {

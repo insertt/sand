@@ -156,6 +156,16 @@ fn launch(line: &str) -> String {
     kept.join(" ")
 }
 
+fn check_codex_launch(line: &str, name: &str) {
+    let settings = line.strip_prefix(&format!("run --name {name} -- -c ")).unwrap_or_else(|| panic!("{line}"));
+    let config: toml::Table = toml::from_str(settings).unwrap();
+    let server = &config["mcp_servers"]["sand"];
+    assert_eq!(server["command"].as_str(), Some("node"));
+    assert_eq!(server["args"][0].as_str(), Some("/home/agent/.local/share/sand/mcp/sand.mjs"));
+    assert!(server["env"]["SAND_SESSION"].as_str().unwrap().parse::<u32>().is_ok());
+    assert_eq!(server["env"]["SAND_WAIT_FOR_MOUNT"].as_str(), Some("1"));
+}
+
 fn stderr(out: &Output) -> String {
     String::from_utf8_lossy(&out.stderr).into_owned()
 }
@@ -179,7 +189,7 @@ fn first_launch_creates_mounts_and_runs_with_every_step_logged() {
     assert!(at("skills import --force") < at("exec codex-proj"));
     // Configuration is applied inside the sandbox, then the agent starts.
     assert!(has(&log, "exec codex-proj sh /home/agent/.sand/apply.sh"));
-    assert_eq!(log.last().unwrap(), "run --name codex-proj");
+    check_codex_launch(log.last().unwrap(), "codex-proj");
 
     let err = stderr(&out);
     for step in [
@@ -208,8 +218,19 @@ fn harness_alone_means_the_current_directory() {
         let root = env.p(&env.root);
         // The keep-alive session starts in the background and the API probe runs
         // alongside the config copy, so their positions in the log vary.
-        let mut log: Vec<String> =
-            env.take_log().iter().filter(|l| !l.contains("read _")).map(|l| l.replace(&root, "<root>")).collect();
+        let mut log: Vec<String> = env
+            .take_log()
+            .iter()
+            .filter(|l| !l.contains("read _"))
+            .map(|l| {
+                if l.starts_with("run ") {
+                    check_codex_launch(l, "codex-proj");
+                    "run --name codex-proj".to_owned()
+                } else {
+                    l.replace(&root, "<root>")
+                }
+            })
+            .collect();
         log.sort();
         log
     };
@@ -230,7 +251,7 @@ fn relaunch_with_the_same_mounts_just_attaches() {
             && starting(&log, "mount").is_empty()
             && starting(&log, "umount").is_empty()
     );
-    assert_eq!(log.last().unwrap(), "run --name codex-proj");
+    check_codex_launch(log.last().unwrap(), "codex-proj");
     assert!(stderr(&out).contains("existing sandbox matches the requested setup"));
 }
 
@@ -302,7 +323,7 @@ fn resume_attaches_without_needing_the_mounts() {
             && starting(&log, "mount").is_empty()
             && starting(&log, "umount").is_empty()
     );
-    assert_eq!(log.last().unwrap(), "run --name codex-proj");
+    check_codex_launch(log.last().unwrap(), "codex-proj");
 }
 
 #[test]
@@ -315,7 +336,7 @@ fn resume_adds_the_mounts_on_the_command_line() {
     let other = env.p(&env.other);
     assert!(starting(&log, "create").is_empty() && starting(&log, "umount").is_empty());
     assert_eq!(starting(&log, "mount"), vec![format!("mount codex-proj {other}:{other}:ro")]);
-    assert_eq!(log.last().unwrap(), "run --name codex-proj");
+    check_codex_launch(log.last().unwrap(), "codex-proj");
     assert_eq!(env.state("codex-proj")["mounts"]["extras"][0]["path"], other.as_str());
 
     // Mounts it already has are left alone, and nothing is removed.
@@ -580,6 +601,66 @@ fn opencode_gets_sands_plugin_and_sbx_approvals_are_asked_on_the_host() {
 }
 
 #[test]
+fn codex_cli_can_disable_sands_tools_and_preserves_user_arguments() {
+    let env = Env::new();
+    env.config("[harness.codex]\nnetwork_prompts = false\nacp_tools = false\n");
+    env.ok(&["codex", "--", "fix the build"]);
+    let log = env.take_log();
+    assert_eq!(
+        log.last().unwrap(),
+        "run --name codex-proj -- --dangerously-bypass-approvals-and-sandbox fix the build"
+    );
+    assert!(!has(&log, ".sand-requests"));
+    assert!(!env.sandbox_dir("codex-proj").join("runtime/sync/home/.local/share/sand/mcp/sand.mjs").exists());
+    env.config("");
+    env.ok(&["codex", "--", "fix the build"]);
+    let log = env.take_log();
+    check_codex_launch(log.last().unwrap().strip_suffix(" fix the build").unwrap(), "codex-proj");
+}
+
+#[test]
+fn codex_mount_returns_the_confirmed_result_to_the_tool() {
+    if Command::new("node").arg("--version").output().is_err() {
+        return;
+    }
+    let env = Env::new();
+    let gate = env.root.join("gate");
+    let session = env
+        .command(&["codex"])
+        .env("FAKE_SBX_RUN_WAIT", &gate)
+        .env("SAND_CONFIRM", "true")
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !gate.with_extension("started").exists() {
+        assert!(Instant::now() < deadline, "Codex never started");
+        thread::sleep(Duration::from_millis(20));
+    }
+    let log = env.take_log();
+    let config: toml::Table = toml::from_str(log.last().unwrap().split_once(" -- -c ").unwrap().1).unwrap();
+    let server = &config["mcp_servers"]["sand"];
+    let sandbox = env.sandbox_dir("codex-proj");
+    let script = server["args"][0].as_str().unwrap().strip_prefix("/home/agent/").unwrap();
+    let result = Command::new("node")
+        .arg(sandbox.join("runtime/sync/home").join(script))
+        .args(["call", "request_mount", r#"{"path":"../other:ro"}"#])
+        .envs(server["env"].as_table().unwrap().iter().map(|(key, value)| (key, value.as_str().unwrap())))
+        .env("SAND_WAIT_MS", "30000")
+        .env("SAND_REQUESTS_DIR", sandbox.join("requests"))
+        .env("SAND_POLICY_DIR", sandbox.join("policy"))
+        .output()
+        .unwrap();
+    fs::write(&gate, "").unwrap();
+    let out = session.wait_with_output().unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    let answer: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert!(answer["content"][0]["text"].as_str().unwrap().contains("mounted "), "{answer} {}", stderr(&out));
+    assert_eq!(env.state("codex-proj")["mounts"]["extras"][0]["mode"], "ro");
+}
+
+#[test]
 fn extra_mounts_are_working_directories_of_claude_code() {
     let env = Env::new();
     env.ok(&["claude", ".", "../other:ro", "--no-attach"]);
@@ -620,7 +701,7 @@ fn no_attach_sets_the_sandbox_up_without_running_the_agent() {
     env.ok(&["codex", ".", "../other:ro"]);
     let log = env.take_log();
     assert!(starting(&log, "create").is_empty() && starting(&log, "mount").is_empty());
-    assert_eq!(log.last().unwrap(), "run --name codex-proj");
+    check_codex_launch(log.last().unwrap(), "codex-proj");
 }
 
 #[test]
@@ -644,7 +725,7 @@ fn shell_opens_a_shell_in_the_sandbox_instead_of_the_agent() {
     env.ok(&["codex"]);
     assert!(shell(&env.take_log()));
     env.ok(&["codex", "--no-shell"]);
-    assert_eq!(env.take_log().last().unwrap(), "run --name codex-proj");
+    check_codex_launch(env.take_log().last().unwrap(), "codex-proj");
     env.ok(&["codex", "--", "--continue"]);
     assert!(env.take_log().last().unwrap().starts_with("run --name codex-proj"));
     env.ok(&["claude"]);
@@ -815,7 +896,7 @@ fn scratch_is_shared_and_dedicated_scratch_is_disposable() {
     assert!(scratch.is_dir());
     let log = env.take_log();
     assert!(has(&log, &format!("create --name scratch-codex codex {}", env.p(&scratch))), "{log:#?}");
-    assert_eq!(log.last().unwrap(), "run --name scratch-codex");
+    check_codex_launch(log.last().unwrap(), "scratch-codex");
 
     // Another harness gets its own sandbox on the same scratch directory.
     env.ok(&["claude", "--scratch"]);
@@ -877,11 +958,11 @@ fn name_flag_picks_the_sandbox() {
     env.ok(&["codex", "--name", "feature-x"]);
     let log = env.take_log();
     assert!(has(&log, "create --name feature-x codex"));
-    assert_eq!(log.last().unwrap(), "run --name feature-x");
+    check_codex_launch(log.last().unwrap(), "feature-x");
     // From another directory, --resume --name finds it again.
     let out = env.command(&["codex", "--resume", "--name", "feature-x"]).current_dir(&env.other).output().unwrap();
     assert!(out.status.success(), "{}", stderr(&out));
-    assert_eq!(env.take_log().last().unwrap(), "run --name feature-x");
+    check_codex_launch(env.take_log().last().unwrap(), "feature-x");
     assert!(env.fails(&["codex", "--name", "bad name"]).contains("invalid sandbox name"));
 }
 
@@ -1089,7 +1170,7 @@ fn worktree_sessions_run_in_a_worktree_of_their_own() {
     let out = env.ok(&["codex", "--worktree"]);
     let log = env.take_log();
     let run = starting(&log, "run").pop().unwrap();
-    let dir = run.rsplit('/').next().unwrap();
+    let dir = run.split_once(" -- ").unwrap().0.rsplit('/').next().unwrap();
     assert!(dir.contains('-') && !dir.contains("sand"), "{run}");
     assert!(stderr(&out).contains(&format!("on branch {dir}")), "{}", stderr(&out));
 }
@@ -1101,7 +1182,7 @@ fn acp_mode_keeps_stdout_clean_and_merges_without_asking() {
     assert_eq!(String::from_utf8_lossy(&out.stdout), "ACP-READY\n", "stdout must carry only the ACP stream");
     let log = env.take_log();
     let acp = format!(
-        "exec -i --workdir {} codex-proj bash -lc exec npx -y @agentclientprotocol/codex-acp",
+        "exec -i --workdir {} codex-proj bash -lc [ -n \"$NPM_CONFIG_PREFIX\" ] && mkdir -p \"$NPM_CONFIG_PREFIX/lib\" 2>/dev/null; exec npx -y @agentclientprotocol/codex-acp",
         env.p(&env.proj)
     );
     assert_eq!(log.last().unwrap(), &acp);
@@ -1149,7 +1230,7 @@ fn a_sandbox_handed_over_to_terns_chat_is_attached_without_setup() {
     assert_eq!(String::from_utf8_lossy(&out.stdout), "ACP-READY\n");
     let log = env.take_log();
     let acp = format!(
-        "exec -i --workdir {} claude-proj bash -lc exec npx -y @agentclientprotocol/claude-agent-acp",
+        "exec -i --workdir {} claude-proj bash -lc [ -n \"$NPM_CONFIG_PREFIX\" ] && mkdir -p \"$NPM_CONFIG_PREFIX/lib\" 2>/dev/null; exec npx -y @agentclientprotocol/claude-agent-acp",
         env.p(&env.proj)
     );
     assert_eq!(log, vec![acp], "only the agent is started");
@@ -1171,6 +1252,12 @@ fn host_configuration_is_copied_without_credentials() {
         "model = \"o3\"\napproval_policy = \"on-request\"\n[mcp_servers.local]\ncommand = \"npx\"\n",
     )
     .unwrap();
+    fs::create_dir_all(codex.join("agents")).unwrap();
+    fs::write(
+        codex.join("agents/reviewer.toml"),
+        "name = 'reviewer'\n[mcp_servers.local]\ncommand = 'npx'\n[env]\nAPI_KEY = 'secret'",
+    )
+    .unwrap();
     fs::write(codex.join("AGENTS.md"), "global instructions").unwrap();
     fs::write(codex.join("prompts/review.md"), "review prompt").unwrap();
     fs::write(codex.join("auth.json"), "{\"token\":\"secret\"}").unwrap();
@@ -1186,6 +1273,8 @@ fn host_configuration_is_copied_without_credentials() {
 
     let out = env.ok(&["codex"]);
     let staged = env.sandbox_dir("codex-proj").join("runtime/sync/home");
+    let agent = fs::read_to_string(staged.join(".codex/agents/reviewer.toml")).unwrap();
+    assert!(agent.contains("reviewer") && !agent.contains("secret") && !agent.contains("mcp_servers"), "{agent}");
     assert_eq!(fs::read_to_string(staged.join(".codex/AGENTS.md")).unwrap(), "global instructions");
     assert_eq!(fs::read_to_string(staged.join(".codex/prompts/review.md")).unwrap(), "review prompt");
     // Skills go through sbx's shared store instead of sand's copy.
@@ -1199,7 +1288,7 @@ fn host_configuration_is_copied_without_credentials() {
     let status_line = merged["tui"]["status_line"].as_array().unwrap();
     assert!(status_line.iter().any(|item| item.as_str() == Some("five-hour-limit")), "{status_line:?}");
     let servers = merged["mcp_servers"].as_table().unwrap();
-    assert!(servers.contains_key("gateway") && !servers.contains_key("local"));
+    assert!(servers.contains_key("gateway") && !servers.contains_key("local") && !servers.contains_key("sand"));
 
     let log = env.take_log();
     assert!(has(&log, "skills import --force"));
@@ -1306,7 +1395,7 @@ fn vertex_auth_registers_a_refreshing_token_secret_and_points_claude_at_vertex()
     let log = env.take_log();
     assert!(starting(&log, "secret").is_empty(), "{log:#?}");
     assert!(stderr(&out).contains("already registered"), "{}", stderr(&out));
-    assert!(has(&log, "bash -lc ANTHROPIC_AUTH_TOKEN=sand-vertex-claude-proj exec "), "{log:#?}");
+    assert!(has(&log, " ANTHROPIC_AUTH_TOKEN=sand-vertex-claude-proj exec "), "{log:#?}");
     // The ACP banner is not read before the agent starts, so the API is not probed.
     assert!(!has(&log, "curl -sS"), "{log:#?}");
 
@@ -1817,4 +1906,51 @@ fn apply_script_installs_the_staged_config_and_prunes_stale_files() {
     assert_eq!(fs::read_to_string(installed.join("CLAUDE.md")).unwrap(), "v2 with more text");
     assert!(!installed.join("commands/review/go.md").exists(), "deleted on the host, so removed in the sandbox");
     assert_eq!(fs::read_to_string(installed.join("commands/own.md")).unwrap(), "made in the sandbox");
+}
+
+#[test]
+fn codex_without_an_openai_credential_is_told_how_to_sign_in() {
+    let env = Env::new();
+    let out = env.command(&["codex"]).env("FAKE_SBX_SECRETS", r#"{"secrets": []}"#).output().unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(stderr(&out).contains("codex is not signed in: sbx has no openai credential"), "{}", stderr(&out));
+    assert!(stderr(&out).contains("`sbx secret set openai --oauth`"), "{}", stderr(&out));
+    let log = env.take_log();
+    // Without a terminal nothing is run on the person's behalf.
+    assert!(!has(&log, "secret set"), "{log:#?}");
+
+    // Signed in since, but the sandbox was created before: it is kept, with a word on --recreate.
+    let secrets =
+        r#"{"secrets": [{"scope": "global", "type": "service", "name": "openai", "secret": "(oauth configured)"}]}"#;
+    let out = env
+        .command(&["codex"])
+        .env("FAKE_SBX_SECRETS", secrets)
+        .env("FAKE_SBX_AUTH_MODE", "none · openai")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(stderr(&out).contains("was created before sbx had a credential for openai"), "{}", stderr(&out));
+    assert!(stderr(&out).contains("`sand codex --recreate` creates it again"), "{}", stderr(&out));
+    assert!(!has(&env.take_log(), "rm "), "the sandbox must not be removed without asking");
+
+    // inspect can reflect a newer host login than the installed kit.
+    let out = env
+        .command(&["codex"])
+        .env("FAKE_SBX_SECRETS", secrets)
+        .env("FAKE_SBX_AUTH_MODE", "oauth · openai")
+        .env("FAKE_SBX_KIT_MODE", "none")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(stderr(&out).contains("sand codex --recreate"), "{}", stderr(&out));
+    assert!(!has(&env.take_log(), "rm "));
+
+    // Created with the credential: not a word about it.
+    let out = env
+        .command(&["codex"])
+        .env("FAKE_SBX_SECRETS", secrets)
+        .env("FAKE_SBX_AUTH_MODE", "oauth · openai")
+        .output()
+        .unwrap();
+    assert!(!stderr(&out).contains("not signed in") && !stderr(&out).contains("--recreate"), "{}", stderr(&out));
 }

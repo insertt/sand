@@ -21,7 +21,7 @@ What it gives you on top of `sbx run`:
 - a status line with the sandbox, git branch, API and MCP state, and your
   subscription limits;
 - blocked network access and mounts can be granted while the agent works,
-  from a second terminal, from a prompt inside Claude Code or OpenCode, or from
+  from a second terminal, a host dialog for Codex, a prompt inside Claude Code or OpenCode, or from
   [Tern](#tern);
 - in Tern, the agent can read the other panes of your window (a server log, a
   build) once you allow it, and run commands the sandbox lacks in a pane of
@@ -195,6 +195,10 @@ directory still picks the sandbox, so repeat the primary workspace:
 $ sand claude --resume . ../shared-lib:ro
 ```
 
+In Codex, ask “mount ~/notes read-only” or “mount ../shared-lib:rw”.
+The `request_mount` tool asks you to confirm the path and access mode on the
+host. Codex receives the result directly and can use the directory immediately.
+
 In Claude Code you can also just ask the agent: "mount ~/notes read-only", or
 in the command line's syntax, "mount ~/notes:ro" or "mount ../shared-lib:rw",
 or type `/mount ../shared-lib:ro`, a command the mod adds that has the agent
@@ -282,6 +286,10 @@ sandbox was created with, then your host settings, then sand's overrides.
 Absolute paths that point into the copied directories (plugin install paths,
 for example) are rewritten to their sandbox location. Files you delete on the
 host are removed from the sandbox on the next launch.
+
+For Codex, sand also copies custom agent definitions from `$CODEX_HOME/agents/*.toml`
+(normally `~/.codex/agents/*.toml`). It filters host MCP servers and credential
+settings from these files just as it does for `config.toml`.
 
 Skills are not copied: `sbx` shares them through its own
 [skills store](https://docs.docker.com/ai/sandboxes/workflows/agent-skills/),
@@ -529,6 +537,19 @@ so its questions are asked in the pane of the session that started it. Set
 and stop these host dialogs, or under `[harness.codex]` to stop them for Codex;
 a harness of your own asks only with `network_prompts = true`.
 
+### Prompts in Codex
+
+The Codex CLI gets `request_mount`, `host_run`, `host_capture`, `host_stop` and
+`tern_ls` through a local MCP server called `sand`. Each launch gets its own
+server settings so that two sessions sharing a sandbox ask in their own panes.
+The sandbox MCP gateway stays available. Sand asks for approval in a Tern card
+or a system dialog. The CLI waits for a mount decision and receives the result
+in the same tool call.
+
+Set `network_prompts = false` under `[harness.codex]` to turn off the CLI tools
+and network dialogs. Set `acp_tools = false` separately to turn off the tools
+in Tern's native chat.
+
 ## MCP servers
 
 `sbx` owns the MCP registry. Register a server once with `sbx mcp add`, or
@@ -717,14 +738,25 @@ images over ACP. Tern does not hand a program a pasted image's bytes, so sand
 reads the clipboard of the machine it runs on (osascript on macOS, wl-paste or
 xclip on Linux, PowerShell on Windows), which over ssh is not yours.
 
+Agent replies can show images inline. For a screenshot in the sandbox, the
+agent can write `![Screenshot](sandbox:/tmp/screenshot.png)`. Sand reads the
+absolute path inside that sandbox and streams the image to Tern without
+saving a separate file on the host. Click the image to enlarge it. Images
+sent directly in ACP replies and tool results work too. Previews support
+PNG, JPEG, GIF and WebP up to 16 MiB each.
+
 Network access the sandbox was blocked from shows above the composer as a
 card with sbx's own options (allow once, always, deny…), answered with a
-click, for any harness. Claude Code's requests to mount a directory or allow a
-host ask there too, instead of in a host dialog: the mod cannot run, since
-Claude Code's own UI is not on screen, so `sand` gives the agent the same
-`request_mount` tool through a small MCP server of its own (`sand-acp`, in the
-session's MCP list; `acp_tools = false` leaves it out). Both are noted
-when they come in while the pane is hidden.
+click, for any harness. Claude Code, Codex and OpenCode get sand's mount and
+host tools through the `sand-acp` MCP server in native chat. Set `acp_tools = false`
+under the harness to leave it out. Mount requests ask in a card too. Sand
+notes incoming requests when the pane is hidden.
+
+In the composer, Ctrl+Left and Ctrl+Right move between word starts. Hold
+Shift with the arrows to select text, or use Ctrl+A to select the whole
+draft. Ctrl+Backspace and Ctrl+Delete remove a word in either direction.
+On macOS, Option+Left and Option+Right move by word and Cmd+Left and
+Cmd+Right jump to the beginning and end of the line.
 
 You can type during setup; the first message is sent once the agent is ready.
 Enter sends, Shift+Enter starts a new line and Esc stops a turn. As in
@@ -732,19 +764,46 @@ Claude Code, Ctrl+C stops a turn or clears the draft first, and otherwise
 quits (or stops setup) only when pressed twice in a row; a toast asks for the
 second press. Ctrl+D twice quits too. This needs no setup in Tern and works for
 every kind of sandbox, but not with agent arguments, which open the terminal
-UI. The subscription limits (5h, 7d) appear under the composer for Claude Code
-Pro and Max plans, and the API mark reads `Subscription` instead of `API`.
-ACP reports a limit's state but not how much of it is spent, so sand asks
-Anthropic for the figures itself, every few minutes and soon after a turn, with
-the Claude login on the host (`~/.claude/.credentials.json`, or the Keychain on
-macOS). [sandd](#host-daemon) asks once for every session, so a second session
-shows them at once, and waits longer each time Anthropic says sand asks too
-often. The request goes from the host, not through the sandbox, and the token
-is never logged, stored or passed to the sandbox, which only gets the
-percentages. An expired login is not refreshed (Claude Code on the host does
-that, so running `claude` on the host renews it); the last figures then stay,
-greyed out with a `~`, and their tooltip says why. Set
-`usage_limits = false` in the config to turn this off. If setup fails or is
+UI.
+
+Click the cost or gauge in the composer bar to see **Quotas**. For Claude Code
+Pro and Max and Codex with a ChatGPT login, the bars show how much of each
+quota you've used. Each row shows the percentage left and, when reported,
+how long until the quota resets (for example, `resets in 3h13m`). The sandbox menu
+shows `Subscription` when quotas are available.
+
+[sandd](#host-daemon) checks quotas on first use and every five minutes
+while a session is open. **Refresh** rereads activity and requests a quota
+check. The timer beside the button shows when activity was last read. Quotas
+have their own timer because the provider check may be delayed. Finishing
+a turn or opening the panel also requests an earlier check. Sessions using
+the same provider and login directory share one pending refresh and wait
+at least two minutes between checks. If the
+provider rate limits requests, sandd backs off and respects longer
+`Retry-After` delays given in seconds, even across daemon restarts.
+A grey `~` marks figures that may be out of date.
+
+- For Codex, sand reads `$CODEX_HOME/auth.json` (normally `~/.codex/auth.json`)
+  and asks ChatGPT for usage. Codex handles login renewal. API keys and
+  credentials kept only in the system keyring don't supply quotas here.
+- For Claude Code, sand asks Anthropic using `~/.claude/.credentials.json`
+  or the macOS Keychain. Sand renews expired file logins and writes the new
+  tokens back to the file. Claude Code handles Keychain renewal.
+
+Requests run on the host. Sand never logs tokens or passes them to the
+sandbox. Set `usage_limits = false` to disable these requests.
+
+The usage panel also shows what the agents in
+every sandbox did over the past year: a grid of days, the last 30 days and the
+busiest day. sandd reads it from the Claude Code transcripts and Codex
+rollouts in the history sand keeps on the host for each sandbox (so terminal
+sessions count too, and sandboxes removed with their history kept), counts
+each API response once, and prices its tokens at the API's list prices:
+Anthropic's for Claude, the cache and fast mode included, and OpenAI's
+standard tier for Codex, long context and cache writes included. On a
+subscription it is what the work would have cost, not what was paid.
+Dedicated sandboxes keep no history on the host and are not counted. Only what
+the transcripts gained is read again while sandd runs. If setup fails or is
 aborted, its log is printed in the terminal as usual. The agent's stderr goes
 to `acp-agent.log` in the sandbox's runtime directory. To keep the terminal
 UI, set `tern_native = false` in the config, or `SAND_TERN_NATIVE=0` (or
@@ -799,7 +858,7 @@ terminal's variables.
 ### Reading output and Tern panes
 
 The agent gets `host_capture` (from the mod in Claude Code's or OpenCode's own UI and from
-sand's MCP server over ACP) to read output from a background host command
+sand's MCP server in Codex or native chat) to read output from a background host command
 started by `host_run` (e.g. `id: "run-1"`) or from a pane of your Tern window
 (using its numeric id). When sand runs in Tern, `tern_ls` lists the panes of
 that Tern window (id, title, session, program and directory), tab by tab as they
@@ -889,7 +948,7 @@ on again keeps commands in panes; to switch, turn it off and pick the other
 button on the next card.
 
 The agent is told (in Claude Code's or OpenCode's system prompt from the mod, or in the MCP
-server's instructions over ACP) to use `host_run` and `host_capture` when
+server's instructions in Codex or native chat) to use `host_run` and `host_capture` when
 something it needs is not in the sandbox, and in Tern also about `tern_ls` and
 Tern panes.
 ## Host daemon
@@ -945,7 +1004,7 @@ default_harness = "codex"
 nightly = true                       # use nightly harness images (see Templates)
 nightly_updates = "auto"             # download newer nightly images without asking ("ask" is the default, "off")
 tern_native = false                  # keep the agent's terminal UI in Tern
-usage_limits = false                 # do not ask Anthropic for subscription limits (see Tern)
+usage_limits = false                 # disable host subscription quota requests (see Tern)
 attach = "shell"                     # open a shell in the sandbox instead of the agent ("harness" is the default)
 sandbox_home = "/home/agent"         # the agent user's home in sandboxes (the default)
 
@@ -1013,6 +1072,46 @@ $ cargo clippy --all-targets
 $ cargo fmt --all
 ```
 
+### Preview notifications
+
+Run `cargo run -- demo` in Tern to open a simulated chat. It uses the native
+Sand renderer without starting a sandbox or contacting an agent. Press a
+number to reset the scene, or Esc to exit. Dismiss buttons work. Approval
+buttons are inert, so the example command never runs.
+
+| Key | Scene |
+| --- | --- |
+| 0 | Chat without a notification |
+| 1 | Usage limit (initial scene) |
+| 2 | Clipboard warning |
+| 3 | Completion while the pane was hidden |
+| 4 | Blocked network host |
+| 5 | Host command approval |
+| 6 | Usage limit with a paused queue |
+| 7 | Long model error that wraps |
+
+Use `cargo run -- demo --startup` for startup questions. Press 1 for a mount
+conflict, 2 for an unmanaged sandbox, 3 for keeping history, 4 for sign-in,
+5 for recreation after sign-in, 6 for a missing sandbox, or 7 for a failed
+startup with diagnostic output. In this preview the number keys switch
+scenes and Esc exits. The buttons never submit a choice.
+
+On Linux or macOS with Tern on your PATH, run the following from the checkout.
+
+```console
+$ python3 scripts/notifications.py
+$ python3 scripts/notifications.py --video
+$ python3 scripts/notifications.py --startup
+```
+
+The first command captures all eight scenes at two widths in both themes and
+checks the edges and gaps against Tern's layout JSON. The second records a
+dark theme tour using ffmpeg. The third captures and checks the seven startup
+scenes at both widths in both themes. Each uses a separate headless
+Tern session and writes to `target/notifications/serve/`.
+
+### Tests and integrations
+
 The end-to-end tests (`tests/e2e.rs`, Unix only) run the real `sand` binary
 against a fake `sbx` that records every command, and check the sequence of `sbx`
 calls. They need neither Docker nor a signed-in `sbx`. CI (`.github/workflows`)
@@ -1020,7 +1119,7 @@ runs format, clippy with warnings denied, build and test on Linux, macOS and
 Windows; a published release builds and attaches the executables.
 
 The Claude Code mod that `sand` ships into sandboxes lives in
-`assets/claude-mod/sand`, and the MCP server that gives ACP agents
+`assets/claude-mod/sand`, and the MCP server that gives Codex and ACP agents
 `request_mount`, `tern_ls`, `host_capture`, `host_run` and `host_stop` in `assets/mcp/sand.mjs`; both
 are compiled into the binary. The mod's Tern tools run that server's
 `call` mode (`node sand.mjs call <tool> <arguments>`), since a hook may not

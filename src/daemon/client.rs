@@ -41,6 +41,7 @@ struct Handlers {
     pending: Option<Handler<Value>>,
     status: Option<Handler<Value>>,
     limits: Option<Handler<Limits>>,
+    activity: Option<Handler<crate::activity::Activity>>,
     primary: Vec<Handler<bool>>,
 }
 
@@ -56,7 +57,9 @@ struct Shared {
     outbox: Mutex<Vec<(String, Value)>>,
     /// Questions shown in the agent's UI, and where their answers go.
     questions: Mutex<HashMap<String, Asked>>,
-    usage: Mutex<Option<String>>,
+    usage: Mutex<Option<crate::usage::Source>>,
+    /// The activity was asked for and has not come: asked again on reconnecting.
+    activity: AtomicBool,
     seen: Mutex<VecDeque<String>>,
     warned: AtomicBool,
 }
@@ -107,6 +110,7 @@ impl Link {
             outbox: Mutex::new(Vec::new()),
             questions: Mutex::new(HashMap::new()),
             usage: Mutex::new(None),
+            activity: AtomicBool::new(false),
             seen: Mutex::new(VecDeque::new()),
             warned: AtomicBool::new(false),
         });
@@ -132,11 +136,18 @@ impl Link {
         lock(&self.shared.handlers).status = Some(Box::new(f));
     }
 
-    /// Asks for the subscription limits read with the Claude login in `config_dir`.
-    pub fn watch_limits(&self, config_dir: String, f: impl Fn(Limits) + Send + 'static) {
+    /// Asks for the subscription limits for this provider and login directory.
+    pub fn watch_limits(&self, source: crate::usage::Source, f: impl Fn(Limits) + Send + 'static) {
         lock(&self.shared.handlers).limits = Some(Box::new(f));
-        self.shared.send(&ToDaemon::Usage { config_dir: config_dir.clone() });
-        *lock(&self.shared.usage) = Some(config_dir);
+        self.shared.send(&ToDaemon::Usage { source: source.clone() });
+        *lock(&self.shared.usage) = Some(source);
+    }
+}
+
+impl Link {
+    /// The agents' activity, whenever [`Handle::ask_activity`] gets it.
+    pub fn on_activity(&self, f: impl Fn(crate::activity::Activity) + Send + 'static) {
+        lock(&self.shared.handlers).activity = Some(Box::new(f));
     }
 }
 
@@ -171,6 +182,13 @@ impl Handle {
     /// A turn ended: the limits may have moved.
     pub fn poke_limits(&self) {
         self.shared.send(&ToDaemon::UsagePoke);
+    }
+
+    /// Asks for the agents' activity of the past year; it comes to
+    /// [`Link::on_activity`]. Not connected (yet), it is asked once connected.
+    pub fn ask_activity(&self) {
+        self.shared.activity.store(true, Ordering::SeqCst);
+        self.shared.send(&ToDaemon::Activity);
     }
 
     /// Whether this session is its sandbox's primary.
@@ -249,8 +267,11 @@ fn serve(shared: &Arc<Shared>, conn: super::Connection) {
     }
     *lock(&shared.writer) = Some(stream);
     // Who it is the daemon knows from the hello; the rest it is told again.
-    if let Some(dir) = lock(&shared.usage).clone() {
-        shared.send(&ToDaemon::Usage { config_dir: dir });
+    if let Some(source) = lock(&shared.usage).clone() {
+        shared.send(&ToDaemon::Usage { source });
+    }
+    if shared.activity.load(Ordering::SeqCst) {
+        shared.send(&ToDaemon::Activity);
     }
     let questions: Vec<(String, String, String, String)> = lock(&shared.questions)
         .iter()
@@ -314,6 +335,12 @@ fn dispatch(shared: &Arc<Shared>, message: ToClient) {
         ToClient::Limits { limits } => {
             if let Some(f) = &lock(&shared.handlers).limits {
                 f(limits);
+            }
+        }
+        ToClient::Activity { activity } => {
+            shared.activity.store(false, Ordering::SeqCst);
+            if let Some(f) = &lock(&shared.handlers).activity {
+                f(activity);
             }
         }
         ToClient::Restarting { reason } => log::info(format!("sand's daemon restarts ({reason}); reconnecting")),

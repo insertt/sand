@@ -10,11 +10,14 @@ use serde_json::Value;
 
 use super::commands::SlashCommand;
 use super::files::Link;
+use super::images::{Inline, Preview, Reply};
 use crate::log::Line;
 
 /// An image pasted into the composer, sent with a prompt.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Image {
+    /// sand's own id for it, never reused: its chip's key, and what removes it.
+    pub id: u64,
     pub data: std::sync::Arc<Vec<u8>>,
     pub mime: String,
     pub name: String,
@@ -50,16 +53,12 @@ impl Prompt {
 pub enum Entry {
     /// A message of the person's, with the images sent with it.
     User(String, Vec<Image>),
-    Agent(String),
+    Agent(Reply),
+    Image(Inline),
     Thought(Thought),
     Tool(ToolCall),
     /// Something sand says, such as a cancelled turn.
     Notice(String),
-    /// Something that went wrong, with the agent's last words when there are any.
-    Error {
-        text: String,
-        detail: Option<String>,
-    },
     /// The end of a turn: how long it took and what it cost.
     TurnEnd(TurnUsage),
     /// Where a resumed session's earlier conversation ends.
@@ -231,29 +230,12 @@ pub struct ModelMenu {
     pub active: usize,
 }
 
-/// How much of a Claude subscription's windows is spent, in percent. Known once
-/// the agent reports a rate limit, which it does only for Pro and Max plans.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+/// Subscription quota windows, in percent used.
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Limits {
-    pub five_hour: Option<f64>,
-    pub seven_day: Option<f64>,
-    /// The host's figures may be out of date (its login expired, or the
-    /// endpoint asked sand to wait); the agent's own report is fresh.
+    pub windows: crate::usage::Windows,
+    pub fetched_at: u64,
     pub stale: bool,
-}
-
-impl Limits {
-    /// Takes in the adapter's `_claude/rateLimit`, whose `utilization` is a fraction.
-    fn apply(&mut self, info: &Value) {
-        let Some(used) = info["utilization"].as_f64() else { return };
-        let percent = (used * 100.0).clamp(0.0, 100.0);
-        self.stale = false;
-        match info["rateLimitType"].as_str() {
-            Some("five_hour") => self.five_hour = Some(percent),
-            Some("seven_day") => self.seven_day = Some(percent),
-            _ => {}
-        }
-    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -345,6 +327,18 @@ impl Setup {
         }
     }
 
+    /// Mark the running step as failed even when a warning followed it.
+    /// Its command output goes in the dialog, once.
+    pub fn fail(&mut self, now: Instant) -> Option<String> {
+        let step = self.current(now);
+        step.status = StepStatus::Failed;
+        step.waiting = None;
+        step.took = Some(now.saturating_duration_since(step.started));
+        let output = step.output.take();
+        self.finish(now);
+        output
+    }
+
     pub fn finish(&mut self, now: Instant) {
         self.settle(now);
         self.took.get_or_insert(now.saturating_duration_since(self.started));
@@ -411,6 +405,7 @@ pub enum TargetKind {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum ToolContent {
+    Image(Inline),
     Text(String),
     Diff { path: String, old: Option<String>, new: String },
 }
@@ -435,6 +430,8 @@ pub struct ToolCall {
     pub description: Option<String>,
     /// A label sand reads off the command, for one without a description.
     pub label: Option<String>,
+    /// Codex terminal titles are another rendering of the command.
+    terminal: bool,
     /// One of sand's own host tools (`host_run`, `host_capture`, …), by its
     /// MCP tool name: the head names it, and `host_run` draws as a command.
     pub host: Option<&'static str>,
@@ -493,9 +490,21 @@ pub enum Turn {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct Mode {
+pub struct Choice {
     pub id: String,
     pub name: String,
+    pub description: Option<String>,
+}
+
+impl Choice {
+    pub fn parse(option: &Value, key: &str) -> Option<Self> {
+        let id = option[key].as_str()?;
+        Some(Self {
+            id: id.into(),
+            name: option["name"].as_str().unwrap_or(id).into(),
+            description: option["description"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned),
+        })
+    }
 }
 
 /// A session setting the agent offers (ACP's `configOptions`): its model,
@@ -506,20 +515,16 @@ pub struct ConfigOption {
     /// `model`, `thought_level`, `mode`, …
     pub category: String,
     pub current: String,
-    /// (value, name) of each choice.
-    pub choices: Vec<(String, String)>,
+    pub choices: Vec<Choice>,
 }
 
 impl ConfigOption {
     fn parse(option: &Value) -> Option<Self> {
         let mut choices = Vec::new();
-        fn collect(options: &Value, out: &mut Vec<(String, String)>) {
+        fn collect(options: &Value, out: &mut Vec<Choice>) {
             for option in options.as_array().into_iter().flatten() {
-                match option["value"].as_str() {
-                    Some(value) => {
-                        let name = option["name"].as_str().unwrap_or(value);
-                        out.push((value.to_string(), name.to_string()));
-                    }
+                match Choice::parse(option, "value") {
+                    Some(choice) => out.push(choice),
                     // A group of choices.
                     None => collect(&option["options"], out),
                 }
@@ -535,7 +540,7 @@ impl ConfigOption {
     }
 
     pub fn current_name(&self) -> &str {
-        self.choices.iter().find(|(v, _)| *v == self.current).map_or(self.current.as_str(), |(_, n)| n.as_str())
+        self.choices.iter().find(|c| c.id == self.current).map_or(self.current.as_str(), |c| c.name.as_str())
     }
 
     fn is_effort(&self) -> bool {
@@ -553,7 +558,14 @@ pub enum Setting {
 }
 
 #[derive(Debug)]
+pub struct Failure {
+    pub message: String,
+    pub detail: Option<String>,
+}
+
+#[derive(Debug)]
 pub struct Transcript {
+    pub failure: Option<Failure>,
     pub setup: Setup,
     pub question: Option<Question>,
     /// Follow-ups written while the agent works (or starts), sent in order
@@ -595,7 +607,7 @@ pub struct Transcript {
     pub plan: Vec<PlanEntry>,
     pub permission: Option<Permission>,
     pub turn: Turn,
-    pub modes: Vec<Mode>,
+    pub modes: Vec<Choice>,
     pub mode: Option<String>,
     pub commands: Vec<SlashCommand>,
     /// The workspace's files and directories, for `@` mentions.
@@ -605,15 +617,24 @@ pub struct Transcript {
     pub picker: Option<SessionPicker>,
     /// The model picker's menu, while open.
     pub model_menu: Option<ModelMenu>,
-    /// A pasted or sent image shown full size over the session.
-    pub preview: Option<Image>,
+    /// An image shown full size over the session.
+    pub preview: Option<Preview>,
+    /// The workspace's changes, in a sheet the branch chip opens; `None`
+    /// inside while they are read.
+    pub changes: Option<Option<Vec<super::git::FileDiff>>>,
+    /// The usage panel the cost in the bar opens, while open.
+    pub usage: bool,
+    /// The permissions' panel the shield opens, while open.
+    pub access: bool,
+    /// The efforts' panel the effort's ring opens, while open.
+    pub effort_menu: bool,
     /// A session being resumed: the working line says so until the agent answers.
     pub resuming: Option<String>,
     /// A first press of an exit key (when, and which), waiting for the second.
     pub exit_armed: Option<(Instant, String)>,
     /// The model, by id, and the models the agent offers (ACP's `models`).
     pub model: Option<String>,
-    pub models: Vec<Mode>,
+    pub models: Vec<Choice>,
     pub options: Vec<ConfigOption>,
     /// Context used and the window's size, in tokens.
     pub context: Option<(u64, u64)>,
@@ -621,6 +642,9 @@ pub struct Transcript {
     pub cost: Option<f64>,
     /// The subscription limits; `None` for API keys and Vertex AI, which have none.
     pub limits: Option<Limits>,
+    /// The agents' activity of the past year, once sandd sent it.
+    pub activity: Option<crate::activity::Activity>,
+    pub activity_updated_at: Option<u64>,
     /// When the turn started, and the cost then.
     turn_start: Option<(Instant, Option<f64>)>,
     /// Folds the person toggled by hand, by node key, which the view keeps
@@ -632,6 +656,7 @@ impl Default for Transcript {
     fn default() -> Self {
         Self {
             setup: Setup::new(Instant::now()),
+            failure: None,
             question: None,
             queue: Vec::new(),
             queue_paused: false,
@@ -660,6 +685,10 @@ impl Default for Transcript {
             picker: None,
             model_menu: None,
             preview: None,
+            changes: None,
+            usage: false,
+            access: false,
+            effort_menu: false,
             resuming: None,
             exit_armed: None,
             model: None,
@@ -668,6 +697,8 @@ impl Default for Transcript {
             context: None,
             cost: None,
             limits: None,
+            activity: None,
+            activity_updated_at: None,
             turn_start: None,
             folds: HashMap::new(),
         }
@@ -691,14 +722,43 @@ fn block_text(block: &Value) -> Option<String> {
 const HOST_TOOLS: [&str; 5] = ["host_run", "host_capture", "host_stop", "tern_ls", "request_mount"];
 
 /// The host tool `name` calls, from Claude Code's `mcp__<server>__<tool>`
-/// or the ACP adapter's `<server>: <tool>` title, for a server of sand's.
+/// or an ACP title (`<server>: <tool>` or Codex's `Tool: <server>/<tool>`).
 fn host_tool(name: &str) -> Option<&'static str> {
-    let (server, tool) =
-        name.strip_prefix("mcp__").and_then(|rest| rest.split_once("__")).or_else(|| name.split_once(": "))?;
+    let (server, tool) = name
+        .strip_prefix("mcp__")
+        .and_then(|rest| rest.split_once("__"))
+        .or_else(|| name.strip_prefix("Tool: ").and_then(|rest| rest.split_once('/')))
+        .or_else(|| name.split_once(": "))?;
+    sand_tool(server, tool)
+}
+
+fn sand_tool(server: &str, tool: &str) -> Option<&'static str> {
     if server != "sand" && !server.starts_with("sand-") && !server.starts_with("sand_") {
         return None;
     }
     HOST_TOOLS.into_iter().find(|t| *t == tool.trim())
+}
+
+/// Tern's ACP chat also recognizes Claude metadata and Codex MCP invocations.
+/// Prefer the structured identity over a display title that may change.
+fn host_call(fields: &Value, title: &str) -> Option<&'static str> {
+    let meta = &fields["_meta"];
+    for name in [&meta["tool_name"], &meta["claudeCode"]["toolName"], &fields["name"]] {
+        if let Some(name) = name.as_str().filter(|name| name.starts_with("mcp__")) {
+            return host_tool(name);
+        }
+    }
+    let raw = &fields["rawInput"];
+    let flagged = meta["is_mcp_tool_call"] == true;
+    if (flagged || raw.get("arguments").is_some())
+        && let (Some(server), Some(tool)) = (raw["server"].as_str(), raw["tool"].as_str())
+    {
+        return sand_tool(server, tool);
+    }
+    if flagged && let Some((server, tool)) = title.strip_prefix("mcp.").and_then(|s| s.split_once('.')) {
+        return sand_tool(server, tool);
+    }
+    fields["name"].as_str().and_then(host_tool).or_else(|| host_tool(title))
 }
 
 /// What a tool acts on, from its input or the locations it reports.
@@ -735,6 +795,7 @@ fn tool_content(content: &Value) -> Vec<ToolContent> {
     items
         .iter()
         .filter_map(|item| match item["type"].as_str()? {
+            "content" if item["content"]["type"] == "image" => Some(ToolContent::Image(Inline::acp(&item["content"]))),
             "content" => block_text(&item["content"]).map(ToolContent::Text),
             "diff" => Some(ToolContent::Diff {
                 path: item["path"].as_str().unwrap_or_default().to_string(),
@@ -747,6 +808,31 @@ fn tool_content(content: &Value) -> Vec<ToolContent> {
         .collect()
 }
 
+/// Codex reports the shell invocation as input and the script as its title.
+/// Only unwrap one launcher. Extra arguments can affect the script ($0, $1, ...).
+pub(super) fn shell_script(command: &str) -> Option<String> {
+    let words = shell_words::split(command).ok()?;
+    let [shell, flag, script] = words.as_slice() else { return None };
+    let name = shell.rsplit('/').next()?;
+    (matches!(name, "bash" | "sh" | "zsh") && matches!(flag.as_str(), "-lc" | "-c") && !script.is_empty())
+        .then(|| script.clone())
+}
+
+/// Older Codex ACP builds content from streamed chunks. Without chunks the
+/// command's captured output is only in the final rawOutput event.
+fn command_output(raw: &Value) -> Option<String> {
+    if let Some(output) = raw["aggregated_output"].as_str().filter(|s| !s.is_empty()) {
+        return Some(output.to_string());
+    }
+    let stdout = raw["stdout"].as_str().unwrap_or_default();
+    let stderr = raw["stderr"].as_str().unwrap_or_default();
+    if stdout.is_empty() && stderr.is_empty() {
+        return None;
+    }
+    let separator = if stdout.is_empty() || stdout.ends_with('\n') || stderr.is_empty() { "" } else { "\n" };
+    Some(format!("{stdout}{separator}{stderr}"))
+}
+
 impl ToolCall {
     fn new(id: &str, now: Instant) -> Self {
         Self {
@@ -757,6 +843,7 @@ impl ToolCall {
             target: None,
             description: None,
             label: None,
+            terminal: false,
             host: None,
             content: Vec::new(),
             started: now,
@@ -773,7 +860,7 @@ impl ToolCall {
         if let Some(kind) = fields["kind"].as_str() {
             self.kind = kind.to_string();
         }
-        if let Some(host) = fields["name"].as_str().and_then(host_tool).or_else(|| host_tool(&self.title)) {
+        if let Some(host) = host_call(fields, &self.title) {
             self.host = Some(host);
         }
         // A command run on the host is a command: it draws as Bash does.
@@ -783,9 +870,24 @@ impl ToolCall {
         if let Some(status) = fields["status"].as_str().and_then(ToolStatus::parse) {
             self.set_status(status, now);
         }
+        self.terminal |= fields["_meta"]["terminal_info"].is_object();
+        // Codex ACP wraps MCP arguments in its serialized McpInvocation.
+        let raw = &fields["rawInput"];
+        let input = if raw["server"].is_string() && raw["tool"].is_string() && raw["arguments"].is_object() {
+            &raw["arguments"]
+        } else {
+            raw
+        };
         if (fields.get("rawInput").is_some() || fields.get("locations").is_some())
-            && let Some(target) = target(&fields["rawInput"], &fields["locations"])
+            && let Some(mut target) = target(input, &fields["locations"])
         {
+            if self.kind == "execute"
+                && fields["_meta"]["terminal_info"].is_object()
+                && let (command, TargetKind::Command) = &mut target
+                && let Some(script) = shell_script(command)
+            {
+                *command = script;
+            }
             self.label = match &target {
                 (command, TargetKind::Command) => super::describe::describe(command),
                 _ => None,
@@ -795,7 +897,6 @@ impl ToolCall {
         // Claude Code's CLI accepts `command_description` for a command's
         // `description` (since 2.1.295), and the input keeps the key the model used;
         // sand's own MCP tools take a `reason`.
-        let input = &fields["rawInput"];
         if let Some(description) = ["description", "command_description", "reason"]
             .iter()
             .find_map(|key| input[*key].as_str().map(str::trim).filter(|d| !d.is_empty()))
@@ -805,20 +906,40 @@ impl ToolCall {
         if fields.get("content").is_some_and(|c| !c.is_null()) {
             self.content = tool_content(&fields["content"]);
         }
+        // Codex ACP sends chunks even when the client offers no terminal.
+        // The last chunk can arrive with the exit status, including on replay.
+        let meta = &fields["_meta"];
+        if let Some(chunk) = meta["terminal_output_delta"]["data"]
+            .as_str()
+            .or_else(|| meta["terminal_output"]["data"].as_str())
+            .filter(|s| !s.is_empty())
+        {
+            match self.content.last_mut() {
+                Some(ToolContent::Text(text)) => text.push_str(chunk),
+                _ => self.content.push(ToolContent::Text(chunk.to_string())),
+            }
+        }
+        if self.kind == "execute"
+            && self.content.is_empty()
+            && let Some(output) = command_output(&fields["rawOutput"])
+        {
+            self.content.push(ToolContent::Text(output));
+        }
     }
 
-    /// A command's description for its head: the agent's, else a title that
-    /// says more than the command itself, else what sand reads off the command.
+    /// Prefer the agent's explanation. For commands, fall back to a
+    /// descriptive title or the action inferred from the command.
     pub fn summary(&self) -> Option<&str> {
-        if let Some(description) = &self.description {
-            return Some(description);
+        if self.description.is_some() || self.kind != "execute" {
+            return self.description.as_deref();
         }
         let title = self.title.trim().trim_matches('`').trim();
         let command = self.target.as_ref().filter(|(_, kind)| *kind == TargetKind::Command).map(|(c, _)| c.trim());
-        let titled = !title.is_empty()
+        let titled = !self.terminal
+            && !title.is_empty()
             && command.is_some_and(|c| !c.starts_with(title))
             && !matches!(title, "Terminal" | "Bash" | "bash" | "shell");
-        if titled { Some(title) } else { self.label.as_deref() }
+        if titled { Some(title) } else { self.label.as_deref().or(command.map(|_| "Run shell command")) }
     }
 
     fn set_status(&mut self, status: ToolStatus, now: Instant) {
@@ -834,11 +955,18 @@ impl Transcript {
     pub fn apply(&mut self, update: &Value, now: Instant) {
         match update["sessionUpdate"].as_str().unwrap_or_default() {
             "agent_message_chunk" => {
-                let Some(text) = block_text(&update["content"]) else { return };
+                let block = &update["content"];
                 self.settle_thought(now);
-                match self.entries.last_mut() {
-                    Some(Entry::Agent(message)) => message.push_str(&text),
-                    _ => self.entries.push(Entry::Agent(text)),
+                if block["type"] == "image" {
+                    self.entries.push(Entry::Image(Inline::acp(block)));
+                } else if let Some(text) = block_text(block) {
+                    if let Some(Entry::Agent(reply)) = self.entries.last_mut() {
+                        reply.push(&text);
+                    } else {
+                        let mut reply = Reply::default();
+                        reply.push(&text);
+                        self.entries.push(Entry::Agent(reply));
+                    }
                 }
             }
             "user_message_chunk" => {
@@ -860,7 +988,11 @@ impl Transcript {
                 let Some(id) = update["toolCallId"].as_str() else { return };
                 self.tool_mut(id, now).merge(update, now);
                 // A resumed session's replay tells of blocks long answered.
-                if self.resuming.is_none() && update.get("content").is_some_and(|c| !c.is_null()) {
+                // Scan streamed output once at completion, not after every chunk.
+                if self.resuming.is_none()
+                    && (!update["content"].is_null()
+                        || update["status"].as_str().and_then(ToolStatus::parse).is_some_and(ToolStatus::settled))
+                {
                     self.scan_blocks(id);
                 }
             }
@@ -890,9 +1022,17 @@ impl Transcript {
                 if let Some(cost) = update["cost"]["amount"].as_f64() {
                     self.cost = Some(cost);
                 }
-                let rate_limit = &update["_meta"]["_claude/rateLimit"];
-                if rate_limit.is_object() {
-                    self.limits.get_or_insert_with(Limits::default).apply(rate_limit);
+                if let Some(window) = crate::usage::acp_window(&update["_meta"]) {
+                    let limits = self.limits.get_or_insert_with(Limits::default);
+                    if let Some(previous) = limits.windows.iter_mut().find(|w| w.seconds == window.seconds) {
+                        previous.used = window.used;
+                        previous.resets_at = window.resets_at.or(previous.resets_at);
+                    } else {
+                        limits.windows.push(window);
+                        limits.windows.sort_by_key(|w| w.seconds);
+                    }
+                    limits.fetched_at = crate::state::now();
+                    limits.stale = false;
                 }
             }
             "config_option_update" => self.set_options(&update["configOptions"]),
@@ -970,13 +1110,6 @@ impl Transcript {
     pub fn turn_ended(&mut self, stop_reason: Option<&str>, usage: &Value, now: Instant) {
         self.settle_thought(now);
         self.settle_tools(ToolStatus::Cancelled, now);
-        let stopped = match stop_reason {
-            Some("cancelled") => Some("Interrupted"),
-            Some("max_tokens") => Some("token limit reached"),
-            Some("max_turn_requests") => Some("request limit reached"),
-            Some("refusal") => Some("refused"),
-            _ => None,
-        };
         let tokens = usage["totalTokens"].as_u64().or_else(|| {
             let (input, output) = (usage["inputTokens"].as_u64(), usage["outputTokens"].as_u64());
             (input.is_some() || output.is_some()).then(|| input.unwrap_or(0) + output.unwrap_or(0))
@@ -991,7 +1124,7 @@ impl Transcript {
                 took: now.saturating_duration_since(started),
                 tokens,
                 cost: cost.filter(|c| *c > 0.0),
-                stopped: stopped.map(str::to_string),
+                stopped: (stop_reason == Some("cancelled")).then(|| "Interrupted".into()),
             }));
         }
         if self.turn != Turn::Exited {
@@ -1015,7 +1148,7 @@ impl Transcript {
             .iter()
             .filter_map(|c| match c {
                 ToolContent::Text(text) => Some(text.as_str()),
-                ToolContent::Diff { .. } => None,
+                ToolContent::Diff { .. } | ToolContent::Image(_) => None,
             })
             .collect();
         let blocks = crate::network::blocks_in(&text.join("\n"));
@@ -1059,6 +1192,8 @@ impl Transcript {
     /// Forgets the conversation (setup stays), for another session.
     pub fn reset_conversation(&mut self) {
         self.entries.clear();
+        self.failure = None;
+        self.preview = None;
         self.tools.clear();
         self.folds.clear();
         self.plan.clear();
@@ -1088,7 +1223,7 @@ impl Transcript {
     }
 
     pub fn error(&mut self, text: impl Into<String>, detail: Option<String>) {
-        self.entries.push(Entry::Error { text: text.into(), detail });
+        self.failure = Some(Failure { message: text.into(), detail });
     }
 
     /// The agent asks before running a tool; `params` are the request's.
@@ -1177,13 +1312,7 @@ impl Transcript {
     /// Takes the agent's `models` (`currentModelId` and `availableModels`).
     pub fn set_models(&mut self, models: &Value) {
         if let Some(available) = models["availableModels"].as_array() {
-            self.models = available
-                .iter()
-                .filter_map(|m| {
-                    let id = m["modelId"].as_str()?.to_string();
-                    Some(Mode { name: m["name"].as_str().map_or_else(|| id.clone(), str::to_string), id })
-                })
-                .collect();
+            self.models = available.iter().filter_map(|m| Choice::parse(m, "modelId")).collect();
         }
         if let Some(current) = models["currentModelId"].as_str() {
             self.model = Some(current.to_string());
@@ -1211,26 +1340,24 @@ impl Transcript {
         self.option(Setting::Effort).map(ConfigOption::current_name)
     }
 
-    /// The agent's choices for `setting` as (value, name), and the current value.
-    pub fn choices(&self, setting: Setting) -> (Vec<(String, String)>, Option<String>) {
-        let listed = |list: &[Mode]| list.iter().map(|m| (m.id.clone(), m.name.clone())).collect();
+    /// The agent's choices in display order and the current value.
+    pub fn choices(&self, setting: Setting) -> (&[Choice], Option<&str>) {
         match (self.option(setting), setting) {
-            (Some(option), _) => (option.choices.clone(), Some(option.current.clone())),
-            (None, Setting::Model) => (listed(&self.models), self.model.clone()),
-            (None, Setting::Mode) => (listed(&self.modes), self.mode.clone()),
-            (None, Setting::Effort) => (Vec::new(), None),
+            (Some(option), _) => (&option.choices, Some(&option.current)),
+            (None, Setting::Model) => (&self.models, self.model.as_deref()),
+            (None, Setting::Mode) => (&self.modes, self.mode.as_deref()),
+            (None, Setting::Effort) => (&[], None),
         }
     }
 
-    /// The models the open picker's search matches, as (value, name): every
-    /// word of the query found in the name or the value, ignoring case.
-    pub fn model_matches(&self) -> Vec<(String, String)> {
+    /// Every search word must occur in the model name or id, ignoring case.
+    pub fn model_matches(&self) -> Vec<&Choice> {
         let (choices, _) = self.choices(Setting::Model);
         let query = self.model_menu.as_ref().map(|m| m.query.to_lowercase()).unwrap_or_default();
         choices
-            .into_iter()
-            .filter(|(value, name)| {
-                let hay = format!("{} {}", name.to_lowercase(), value.to_lowercase());
+            .iter()
+            .filter(|choice| {
+                let hay = format!("{} {}", choice.name, choice.id).to_lowercase();
                 query.split_whitespace().all(|word| hay.contains(word))
             })
             .collect()
@@ -1248,8 +1375,8 @@ impl Transcript {
     /// The value of the mode after the current one, wrapping around.
     pub fn next_mode(&self) -> Option<String> {
         let (choices, current) = self.choices(Setting::Mode);
-        let at = choices.iter().position(|(v, _)| Some(v) == current.as_ref());
-        choices.get(at.map_or(0, |i| (i + 1) % choices.len())).map(|(v, _)| v.clone())
+        let at = choices.iter().position(|c| Some(c.id.as_str()) == current);
+        choices.get(at.map_or(0, |i| (i + 1) % choices.len())).map(|c| c.id.clone())
     }
 }
 
@@ -1386,7 +1513,7 @@ mod tests {
         let Entry::Thought(thought) = &t.entries[1] else { panic!("{:?}", t.entries[1]) };
         assert_eq!(thought.text, "Let me think");
         assert_eq!(thought.took, Some(Duration::from_secs(2)));
-        assert_eq!(t.entries[2], Entry::Agent("Hello, world".into()));
+        assert_eq!(t.entries[2], Entry::Agent(Reply { text: "Hello, world".into(), images: vec![] }));
     }
 
     #[test]
@@ -1415,6 +1542,71 @@ mod tests {
     }
 
     #[test]
+    fn host_calls_follow_acp_metadata_and_structured_invocations() {
+        for fields in [
+            json!({"_meta": {"tool_name": "mcp__sand__host_run"}}),
+            json!({"_meta": {"claudeCode": {"toolName": "mcp__sand-acp__host_run"}}}),
+            json!({"rawInput": {"server": "sand", "tool": "host_run", "arguments": {}}}),
+            json!({"title": "mcp.sand.host_run", "_meta": {"is_mcp_tool_call": true}}),
+        ] {
+            let now = Instant::now();
+            let mut tool = ToolCall::new("1", now);
+            tool.merge(&fields, now);
+            tool.merge(&json!({"status": "completed"}), now);
+            assert_eq!(tool.host, Some("host_run"));
+            assert_eq!(tool.kind, "execute");
+        }
+        let other = json!({"rawInput": {"server": "other", "tool": "host_run", "arguments": {}}});
+        assert_eq!(host_call(&other, "sand: host_run"), None);
+        assert_eq!(host_call(&json!({}), "mcp.sand.host_run"), None);
+    }
+
+    #[test]
+    fn codex_mcp_invocations_show_the_host_command_and_reason() {
+        let now = Instant::now();
+        let mut tool = ToolCall::new("1", now);
+        tool.merge(
+            &json!({"title": "Tool: sand-acp/host_run",
+            "rawInput": {"server": "sand-acp", "tool": "host_run",
+                         "arguments": {"command": "docker ps", "reason": "List containers"}}}),
+            now,
+        );
+        assert_eq!(tool.host, Some("host_run"));
+        assert_eq!(tool.kind, "execute");
+        assert_eq!(tool.target, Some(("docker ps".into(), TargetKind::Command)));
+        assert_eq!(tool.summary(), Some("List containers"));
+        assert_eq!(host_tool("Tool: other/host_run"), None);
+    }
+
+    #[test]
+    fn only_the_outer_terminal_launcher_is_removed() {
+        assert_eq!(shell_script("/bin/bash -lc 'bash -lc pwd'").as_deref(), Some("bash -lc pwd"));
+        assert_eq!(shell_script("/bin/bash -lc 'echo $0' name"), None);
+        assert_eq!(shell_script("bash script.sh"), None);
+        assert_eq!(shell_script("bash -lc 'unfinished"), None);
+    }
+
+    #[test]
+    fn codex_can_send_all_output_with_the_success_status() {
+        let (mut t, now) = (Transcript::default(), Instant::now());
+        t.apply(
+            &json!({"sessionUpdate": "tool_call", "toolCallId": "t1", "kind": "execute",
+                "status": "in_progress", "rawInput": {"command": "/bin/bash -lc 'pwd'"}}),
+            now,
+        );
+        t.apply(
+            &json!({"sessionUpdate": "tool_call_update", "toolCallId": "t1", "status": "completed",
+                "_meta": {"terminal_output_delta": {"terminal_id": "t1", "data": "/w\n"},
+                          "terminal_exit": {"terminal_id": "t1", "exit_code": 0}}}),
+            now,
+        );
+        let tool = t.tool("t1").unwrap();
+        assert_eq!(tool.content, vec![ToolContent::Text("/w\n".into())]);
+        // Without terminal_info this might be an explicit shell invocation.
+        assert_eq!(tool.target, Some(("/bin/bash -lc 'pwd'".into(), TargetKind::Command)));
+    }
+
+    #[test]
     fn tool_calls_merge_their_updates() {
         let (mut t, now) = (Transcript::default(), Instant::now());
         t.apply(
@@ -1426,6 +1618,7 @@ mod tests {
         let later = now + Duration::from_millis(1500);
         t.apply(
             &json!({"sessionUpdate": "tool_call_update", "toolCallId": "t1", "status": "completed",
+                "rawOutput": {"aggregated_output": "duplicate"},
                 "content": [{"type": "content", "content": {"type": "text", "text": "ok"}},
                             {"type": "diff", "path": "/w/a.rs", "oldText": "a", "newText": "b"},
                             {"type": "terminal", "terminalId": "x"}]}),
@@ -1520,13 +1713,18 @@ mod tests {
         assert_eq!(t.limits, None);
         let event = |kind: &str, used: f64| {
             json!({"sessionUpdate": "usage_update", "used": 1, "size": 2,
-                "_meta": {"_claude/rateLimit": {"status": "allowed", "rateLimitType": kind, "utilization": used}}})
+                "_meta": {"_claude/rateLimit": {"status": "allowed", "rateLimitType": kind, "utilization": used, "resetsAt": 1793642400}}})
         };
         t.apply(&event("five_hour", 0.235), now);
-        assert_eq!(t.limits.map(|l| (l.five_hour.map(|p| p.round()), l.seven_day)), Some((Some(24.0), None)));
+        assert_eq!(t.limits.as_ref().unwrap().windows[0].used.round(), 24.0);
+        let mut partial = event("five_hour", 0.3);
+        partial["_meta"]["_claude/rateLimit"]["resetsAt"] = Value::Null;
+        t.apply(&partial, now);
+        let window = &t.limits.as_ref().unwrap().windows[0];
+        assert_eq!((window.used, window.resets_at), (30.0, Some(1793642400)));
         t.apply(&event("seven_day", 0.9), now);
         t.apply(&event("seven_day_opus", 0.5), now);
-        assert_eq!(t.limits.unwrap().seven_day.map(|p| p.round()), Some(90.0));
+        assert_eq!(t.limits.unwrap().windows[1].used.round(), 90.0);
     }
 
     #[test]
@@ -1570,8 +1768,8 @@ mod tests {
         assert_eq!(t.plan.len(), 2);
         assert_eq!(t.plan[1], PlanEntry { content: "Fix".into(), status: "in_progress".into() });
         t.modes = vec![
-            Mode { id: "default".into(), name: "Default".into() },
-            Mode { id: "plan".into(), name: "Plan".into() },
+            Choice { description: None, id: "default".into(), name: "Default".into() },
+            Choice { description: None, id: "plan".into(), name: "Plan".into() },
         ];
         t.apply(&json!({"sessionUpdate": "current_mode_update", "currentModeId": "plan"}), now);
         assert_eq!(t.mode_name(), Some("Plan"));

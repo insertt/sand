@@ -16,9 +16,12 @@ mod client;
 mod clipboard;
 mod commands;
 mod composer;
+pub mod demo;
 mod describe;
 mod driver;
 mod files;
+mod git;
+mod images;
 mod model;
 pub mod prompts;
 mod view;
@@ -60,6 +63,8 @@ pub enum Command {
     Update(Update),
     /// Setup is done: start the agent.
     Chat(Box<ChatSpec>),
+    /// Setup failed. Keep the surface open until the person closes the dialog.
+    Failed(String),
     /// Setup ended without a chat: close the surface.
     Close,
     /// End the chat as if the person quit (sand restarts on a new image).
@@ -90,15 +95,22 @@ pub enum Command {
 /// What the status shows, as it changes.
 pub enum Update {
     Api(ApiState),
-    /// The subscription's limits, as Anthropic reports them to the host.
+    /// The subscription's limits, as the provider reports them to the host.
     Limits(Limits),
+    /// The agents' activity, as sandd read it from every sandbox's history.
+    Activity(crate::activity::Activity),
     Mcp(Vec<McpStatus>),
-    Branch(Option<String>),
+    /// The workspace's branch and changes, `None` outside a repository.
+    Git(Option<git::Git>),
+    /// The changes' diffs the changes sheet asked for.
+    Diffs(Vec<git::FileDiff>),
     Mounts(Vec<String>),
     /// The network approvals sbx has pending for the sandbox.
     Pending(Vec<crate::network::Approval>),
     /// How a newer image's download goes, or that it is ready; `None` once there is nothing to show.
     Image(Option<crate::update::Status>),
+    /// The link that opens the changes in Tern, beside sand's pane, through sand's plugin.
+    TernReview(Option<String>),
 }
 
 /// How to start the agent, and what to keep looking at while it runs.
@@ -122,6 +134,8 @@ pub struct ChatSpec {
     pub mounts: Mounts,
     /// Tells sandd, which asks for the subscription limits, that a turn ended.
     pub usage_poke: Option<Box<dyn Fn() + Send>>,
+    /// Asks sandd for the agents' activity, which comes as an `Update`.
+    pub activity_ask: Option<Box<dyn Fn() + Send>>,
 }
 
 /// Reads the host directories a sandbox mounts, as they are at the time.
@@ -161,10 +175,11 @@ pub fn eligible(
     forced: Option<bool>,
     configured: bool,
 ) -> bool {
-    !acp && !no_attach
-        && !profile.acp_command.is_empty()
-        && agent_args.is_empty()
-        && forced.unwrap_or_else(|| env::var(OPT_OUT).map_or(configured, |v| v != "0"))
+    !acp && !no_attach && !profile.acp_command.is_empty() && agent_args.is_empty() && enabled(forced, configured)
+}
+
+pub fn enabled(forced: Option<bool>, configured: bool) -> bool {
+    forced.unwrap_or_else(|| env::var(OPT_OUT).map_or(configured, |v| v != "0"))
 }
 
 /// Asks the terminal whether it speaks TSP; `None` when it does not (or TSP
@@ -206,6 +221,53 @@ pub fn start(info: Info) -> bool {
     true
 }
 
+/// Tells Tern the pane works in `dir`, as a shell does after a `cd` (OSC 7):
+/// the directory chip in the composer then names the workspace. The
+/// shell says its own again at its next prompt.
+fn report_dir(dir: &std::path::Path) -> std::io::Result<()> {
+    use std::io::Write;
+    #[cfg(unix)]
+    let host = hostname();
+    #[cfg(windows)]
+    let host = env::var("COMPUTERNAME")
+        .ok()
+        .filter(|s| s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_')))
+        .unwrap_or_default();
+    let mut out = std::io::stdout().lock();
+    write!(out, "\x1b]7;file://{host}{}\x1b\\", file_url_path(dir))?;
+    out.flush()
+}
+
+#[cfg(unix)]
+fn hostname() -> String {
+    let mut name = [0u8; 256];
+    // SAFETY: the buffer is writable for its whole length, which is passed.
+    if unsafe { libc::gethostname(name.as_mut_ptr().cast(), name.len()) } == 0 {
+        let end = name.iter().position(|&b| b == 0).unwrap_or(name.len());
+        String::from_utf8_lossy(&name[..end]).into_owned()
+    } else {
+        String::new()
+    }
+}
+
+/// A path as a `file://` URL's: `/` kept, every byte but the unreserved ones percent-encoded.
+fn file_url_path(dir: &std::path::Path) -> String {
+    let bytes = dir.as_os_str().as_encoded_bytes();
+    let mut path = String::new();
+    // Tern accepts /C:/dir for drives and //server/share for UNC paths.
+    if cfg!(windows) && bytes.get(1) == Some(&b':') {
+        path.push('/');
+    }
+    for &b in bytes {
+        match b {
+            b'\\' if cfg!(windows) => path.push('/'),
+            b'/' | b'-' | b'.' | b'_' | b'~' | b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' => path.push(b as char),
+            _ => path.push_str(&format!("%{b:02X}")),
+        }
+    }
+    path
+}
+
 /// The surface thread: connects, then draws until the chat ends or setup closes it.
 fn surface(
     info: Info,
@@ -223,6 +285,10 @@ fn surface(
         let _ = ready.send(None);
         return Ok(0);
     };
+    let mut info = info;
+    if let Some(dir) = &info.workspace_dir {
+        info.tern_chips = report_dir(dir).is_ok();
+    }
     let sf = driver::open(&mut session, &info)?;
     let _ = ready.send(Some(waker.clone()));
     let mut driver = Driver::new(info, tx, Some(waker));
@@ -386,17 +452,43 @@ pub fn chat(spec: ChatSpec) -> Option<Result<i32>> {
     Some(result)
 }
 
-/// Closes the native surface of a session that ends without a chat (it was
-/// aborted, or failed), and prints setup's log on the terminal, where it
-/// stays once the surface is gone.
-pub fn shutdown() {
-    let Some(host) = host().take() else { return };
+/// Finish setup without a chat. A successfully displayed failure replaces
+/// terminal replay. If the surface disappeared, keep the stderr fallback.
+pub fn shutdown(error: Option<&str>) -> bool {
+    let Some(host) = host().take() else { return false };
     log::set_sink(None);
-    host.send(Command::Close);
-    let _ = host.thread.join();
+    let sent = host.send(error.map_or(Command::Close, |text| Command::Failed(text.into())));
+    let shown = matches!(host.thread.join(), Ok(Ok(1)));
+    if error.is_some() && sent && shown {
+        return true;
+    }
     for line in host.lines.lock().unwrap_or_else(PoisonError::into_inner).iter() {
         log::replay(line);
     }
+    false
+}
+
+/// Errors before setup (for example an invalid config or missing sbx) have
+/// no session, sandbox or composer yet. Use the same card on its own.
+pub fn early_error(message: &str) -> Result<bool> {
+    use tern_sdk::{Event, Input, SurfaceOptions, ui};
+    let Some(mut session) = connect() else { return Ok(false) };
+    let sf = session.open(SurfaceOptions::inline().title("Sand").role("sand.error"))?;
+    session.stylesheet(sf, "sand", Some(view::STYLE))?;
+    let failure = model::Failure { message: message.into(), detail: None };
+    session.render(sf, ui::View::new().main(ui::col().child(view::failure_card(&failure, true))))?;
+    loop {
+        match session.next(None)? {
+            Some(Input::Key(key)) if key.is("enter") || key.is("escape") || key.is("ctrl+c") || key.is("ctrl+d") => {
+                break;
+            }
+            Some(Input::Msg(Msg::DismissFailure, _)) => break,
+            Some(Input::Event(Event::Gone(_) | Event::Error(_))) => return Ok(false),
+            _ => {}
+        }
+    }
+    session.close()?;
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -545,21 +637,21 @@ mod tests {
             let init = next(&mut seen).unwrap();
             say(json!({"jsonrpc": "2.0", "id": init["id"], "result": {"protocolVersion": 1}}));
             let new = next(&mut seen).unwrap();
-            let options = |current: &str| {
+            let options = |current: &str, effort: &str| {
                 json!([
                 {"id": "model", "name": "Model", "category": "model", "type": "select", "currentValue": current,
-                 "options": [{"value": "opus", "name": "Opus 5.5"}, {"value": "haiku", "name": "Haiku 5.5"}]},
-                {"id": "effort", "name": "Effort", "category": "thought_level", "type": "select", "currentValue": "high",
+                 "options": [{"value": "opus", "name": "Opus 5.5", "description": "Complex tasks"}, {"value": "haiku", "name": "Haiku 5.5", "description": "Quick tasks"}]},
+                {"id": "effort", "name": "Effort", "category": "thought_level", "type": "select", "currentValue": effort,
                  "options": [{"value": "low", "name": "low"}, {"value": "high", "name": "high"}]}])
             };
             say(
-                json!({"jsonrpc": "2.0", "id": new["id"], "result": {"sessionId": "S", "configOptions": options("opus"),
+                json!({"jsonrpc": "2.0", "id": new["id"], "result": {"sessionId": "S", "configOptions": options("opus","high"),
                 "modes": {"currentModeId": "default", "availableModes": [{"id": "default", "name": "Default"}]}}}),
             );
-            let set = next(&mut seen).unwrap();
-            say(
-                json!({"jsonrpc": "2.0", "id": set["id"], "result": {"configOptions": options(set["params"]["value"].as_str().unwrap())}}),
-            );
+            for (model, effort) in [("opus", "low"), ("haiku", "low")] {
+                let set = next(&mut seen).unwrap();
+                say(json!({"jsonrpc": "2.0", "id": set["id"], "result": {"configOptions": options(model, effort)}}));
+            }
             let prompt = next(&mut seen).unwrap();
             say(chunk("Hel"));
             thread::sleep(Duration::from_millis(300));
@@ -581,6 +673,20 @@ mod tests {
         })
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn windows_workspaces_use_file_url_drives_and_shares() {
+        use std::path::Path;
+        assert_eq!(file_url_path(Path::new(r"C:\Users\me\My Repo")), "/C%3A/Users/me/My%20Repo");
+        assert_eq!(file_url_path(Path::new(r"\\server\share\dir")), "//server/share/dir");
+    }
+
+    #[test]
+    fn the_workspace_goes_to_tern_as_a_file_url_path() {
+        assert_eq!(file_url_path(std::path::Path::new("/home/me/dev/sand")), "/home/me/dev/sand");
+        assert_eq!(file_url_path(std::path::Path::new("/home/me/my app/ü#1")), "/home/me/my%20app/%C3%BC%231");
+    }
+
     #[test]
     fn the_command_line_forces_native_sessions_on_or_off() {
         let profile = Profile::resolve("claude", &crate::config::Config::default()).unwrap();
@@ -590,6 +696,25 @@ mod tests {
         assert!(!eligible(false, false, &profile, &["--continue".into()], Some(true), true));
         assert!(!eligible(true, false, &profile, &[], Some(true), true));
     }
+    #[test]
+    fn setup_failure_waits_for_dismissal_and_exits_unsuccessfully() {
+        let output = Rc::new(RefCell::new(String::new()));
+        let pane = Pane::new(&output, vec![after("Directory missing", "\r")]);
+        let mut session = session(pane);
+        let info = Info { product: "Codex".into(), sandbox: "demo".into(), ..Info::default() };
+        let sf = driver::open(&mut session, &info).unwrap();
+        let (tx, rx) = mpsc::channel();
+        tx.send(Command::Log(Line::Step("Starting the sandbox".into()))).unwrap();
+        tx.send(Command::Log(Line::Output("Directory missing\n".into()))).unwrap();
+        tx.send(Command::Failed("Sandbox failed to start".into())).unwrap();
+        let mut driver = Driver::new(info, tx, session.waker());
+        assert_eq!(driver.run(&mut session, sf, &rx).unwrap(), 1);
+        let frames = output.borrow();
+        assert!(frames.contains("Sandbox failed to start"));
+        assert!(frames.contains("x-circle"));
+        assert!(!frames.contains(r#""k":"code""#));
+    }
+
     #[test]
     fn a_native_session_shows_setup_asks_then_chats() {
         let output = Rc::new(RefCell::new(String::new()));
@@ -601,9 +726,19 @@ mod tests {
                 // The model chip is a picker of the agent's models.
                 after(
                     r#""sendable":true"#,
-                    event(json!({"ev": "change", "sf": "s1", "id": "dock.composer.bar.model", "value": "haiku"})),
+                    event(json!({"ev":"action","sf":"s1","id":"dock.composer.bar.model.pick","act":"click"})),
                 ),
-                after(r#""value":"haiku""#, "hi\r"),
+                after(
+                    "sand.models.slider",
+                    event(json!({"ev":"change","sf":"s1","id":"layer.models.body.reasoning.slider","value":0})),
+                ),
+                after(
+                    r#""level":"low""#,
+                    event(
+                        json!({"ev":"select","sf":"s1","id":"layer.models.body.list","item":"layer.models.body.list.m1"}),
+                    ),
+                ),
+                after("Haiku 5.5", "hi\r"),
                 // The tool waits for permission: Approve, over the composer.
                 after(
                     r#""role":"sand.approval""#,
@@ -664,12 +799,23 @@ mod tests {
         assert_eq!(answer, Some(1), "the second answer was picked with 2");
         assert_eq!(code, 0, "the person quit with Ctrl+D");
         let methods: Vec<&str> = seen.iter().map(|m| m["method"].as_str().unwrap_or("(response)")).collect();
-        assert_eq!(methods, ["initialize", "session/new", "session/set_config_option", "session/prompt", "(response)"]);
-        assert_eq!(seen[1]["params"]["cwd"], "/w");
-        assert_eq!(seen[2]["params"], json!({"sessionId": "S", "configId": "model", "value": "haiku"}));
-        assert_eq!(seen[3]["params"]["prompt"], json!([{"type": "text", "text": "hi"}]));
         assert_eq!(
-            seen[4],
+            methods,
+            [
+                "initialize",
+                "session/new",
+                "session/set_config_option",
+                "session/set_config_option",
+                "session/prompt",
+                "(response)"
+            ]
+        );
+        assert_eq!(seen[1]["params"]["cwd"], "/w");
+        assert_eq!(seen[2]["params"], json!({"sessionId":"S","configId":"effort","value":"low"}));
+        assert_eq!(seen[3]["params"], json!({"sessionId": "S", "configId": "model", "value": "haiku"}));
+        assert_eq!(seen[4]["params"]["prompt"], json!([{"type": "text", "text": "hi"}]));
+        assert_eq!(
+            seen[5],
             json!({"jsonrpc": "2.0", "id": "perm",
             "result": {"outcome": {"outcome": "selected", "optionId": "allow-1"}}})
         );
@@ -772,8 +918,7 @@ mod tests {
         // The first list is the welcome card's quiet lookup, the second the picker's.
         assert_eq!(methods, ["initialize", "session/new", "session/list", "session/list", "session/load"]);
         assert_eq!(seen[3]["params"], json!({"cwd": "/w"}));
-        let tools = json!({"claudeCode": {"options": {"tools": client::CLAUDE_TOOLS}}});
-        assert_eq!(seen[4]["params"], json!({"sessionId": "S2", "cwd": "/w", "mcpServers": [], "_meta": tools}));
+        assert_eq!(seen[4]["params"], json!({"sessionId": "S2", "cwd": "/w", "mcpServers": []}));
         assert!(!seen.iter().any(|m| m["method"] == "session/prompt"), "sand's commands never reach the agent");
 
         let output = output.borrow();

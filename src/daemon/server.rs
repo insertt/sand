@@ -11,8 +11,10 @@
 //!   every session of it, and listed for the mod in `pending.json`;
 //! - a question for the agent's own UI (`question.json`) names the session
 //!   that asks, and its answer goes back to that session alone;
-//! - the subscription limits are asked of Anthropic once for all sessions,
+//! - the subscription limits are asked once per provider and login,
 //!   cached, and backed off when the endpoint says so;
+//! - the agents' activity (`crate::activity`) is read from every sandbox's
+//!   history here, and only what the transcripts gained since is read again;
 //! - the oldest session of a sandbox is its primary (it watches for newer
 //!   images, and asks about approvals no UI shows); when it ends the next is.
 //!
@@ -42,6 +44,7 @@ use super::{LATEST_FILE, Latest, VERSION};
 use crate::network;
 use crate::paths::Dirs;
 use crate::sbx::Sbx;
+use crate::usage::Source;
 
 /// How long the daemon stays without sessions before it ends.
 const IDLE: Duration = Duration::from_secs(300);
@@ -66,13 +69,15 @@ const LINGER: Duration = Duration::from_secs(15);
 /// How often the daemon looks at its executable (replaced: upgraded) and its data directory.
 const LOOK_EVERY: Duration = Duration::from_secs(3);
 
-/// Subscription limits: how often they are asked for, how soon again after a
-/// turn, and how long they may be before they show as out of date.
-const USAGE_EVERY: Duration = Duration::from_secs(180);
-const USAGE_AFTER_TURN: Duration = Duration::from_secs(30);
-const USAGE_STALE: Duration = Duration::from_secs(15 * 60);
-const BACKOFF_MIN: Duration = Duration::from_secs(60);
+/// All sessions sharing a login share this cooldown, even on panel opens.
+const USAGE_COOLDOWN: Duration = Duration::from_secs(2 * 60);
+const USAGE_EVERY: Duration = Duration::from_secs(5 * 60);
+const USAGE_STALE: Duration = Duration::from_secs(10 * 60);
+const BACKOFF_MIN: Duration = USAGE_COOLDOWN;
 const BACKOFF_MAX: Duration = Duration::from_secs(15 * 60);
+
+/// How many days of activity a session is sent: a year of whole weeks, and today's.
+const ACTIVITY_DAYS: i32 = 53 * 7;
 
 /// The log is cut over to `sandd.log.1` beyond this.
 const LOG_MAX: u64 = 1 << 20;
@@ -142,8 +147,8 @@ struct Conn {
     session: Option<SessionInfo>,
     /// Whether it has been told it is primary.
     primary: AtomicBool,
-    /// The Claude login it wants the limits of.
-    usage: Mutex<Option<String>>,
+    /// The login it wants the limits of.
+    usage: Mutex<Option<Source>>,
 }
 
 impl Conn {
@@ -203,13 +208,34 @@ struct Sandbox {
 #[derive(Default)]
 struct Usage {
     /// The login directory, and its limits as last read.
-    cached: HashMap<String, Limits>,
-    asked: HashMap<String, Instant>,
-    /// Not asked again before.
-    backoff_until: HashMap<String, (Instant, Duration)>,
+    cached: HashMap<Source, Limits>,
+    attempts: HashMap<Source, Attempt>,
     /// Why they are out of date, when the last ask did not get them.
-    trouble: HashMap<String, String>,
-    poked: bool,
+    trouble: HashMap<Source, String>,
+    poked: HashSet<Source>,
+}
+
+/// Persist unsuccessful attempts too, so restarting sandd respects Retry-After.
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
+struct Attempt {
+    finished_at: u64,
+    backoff: Option<Duration>,
+}
+
+impl Usage {
+    /// A burst of turns and panel opens leaves one pending refresh. Consume
+    /// it only when the request starts so a poke during the fetch is retained.
+    fn take_due(&mut self, source: &Source, at: u64) -> bool {
+        if let Some(last) = self.attempts.get(source) {
+            let elapsed = Duration::from_secs(at.saturating_sub(last.finished_at));
+            let interval = if self.poked.contains(source) { USAGE_COOLDOWN } else { USAGE_EVERY };
+            if elapsed < interval.max(last.backoff.unwrap_or_default()) {
+                return false;
+            }
+        }
+        self.poked.remove(source);
+        true
+    }
 }
 
 pub struct Daemon {
@@ -228,6 +254,8 @@ pub struct Daemon {
     conns: Mutex<HashMap<u64, Arc<Conn>>>,
     sandboxes: Mutex<HashMap<String, Sandbox>>,
     usage: Mutex<Usage>,
+    /// The agents' activity read so far; held while it is read.
+    activity: Arc<Mutex<crate::activity::Ledger>>,
     /// Set once the daemon is to end, with why.
     ending: Mutex<Option<String>>,
     outdated: AtomicBool,
@@ -302,6 +330,7 @@ impl Daemon {
             conns: Mutex::new(HashMap::new()),
             sandboxes: Mutex::new(HashMap::new()),
             usage: Mutex::new(Usage::default()),
+            activity: Arc::default(),
             ending: Mutex::new(None),
             outdated: AtomicBool::new(false),
             idle_since: Mutex::new(Some(Instant::now())),
@@ -482,16 +511,16 @@ impl Daemon {
     }
 
     fn join(self: &Arc<Self>, conn: &Arc<Conn>) {
+        // A running inbox may send to this session as soon as it is visible.
+        // The client must read Welcome first.
+        conn.send(&ToClient::Welcome {
+            protocol: PROTOCOL,
+            version: VERSION.to_string(),
+            pid: std::process::id(),
+            primary: false,
+        });
         lock(&self.conns).insert(conn.id, Arc::clone(conn));
-        let Some(info) = &conn.session else {
-            conn.send(&ToClient::Welcome {
-                protocol: PROTOCOL,
-                version: VERSION.to_string(),
-                pid: std::process::id(),
-                primary: false,
-            });
-            return;
-        };
+        let Some(info) = &conn.session else { return };
         note(format!(
             "session {} of '{}' (pid {}, sand {}) attached",
             info.session, info.sandbox, conn.pid, conn.version
@@ -506,12 +535,6 @@ impl Daemon {
             }
             sandbox.pending.clone()
         };
-        conn.send(&ToClient::Welcome {
-            protocol: PROTOCOL,
-            version: VERSION.to_string(),
-            pid: std::process::id(),
-            primary: false,
-        });
         if let Some(approvals) = pending {
             conn.send(&ToClient::Pending { approvals });
         }
@@ -586,14 +609,19 @@ impl Daemon {
                 }
                 self.write_question(sandbox);
             }
-            ToDaemon::Usage { config_dir } => {
-                let limits = self.limits_of(&config_dir);
-                *lock(&conn.usage) = Some(config_dir);
+            ToDaemon::Usage { source } => {
+                let limits = self.limits_of(&source);
+                *lock(&conn.usage) = Some(source);
                 if let Some(limits) = limits {
                     conn.send(&ToClient::Limits { limits });
                 }
             }
-            ToDaemon::UsagePoke => lock(&self.usage).poked = true,
+            ToDaemon::UsagePoke => {
+                if let Some(source) = lock(&conn.usage).clone() {
+                    lock(&self.usage).poked.insert(source);
+                }
+            }
+            ToDaemon::Activity => self.send_activity(conn),
         }
         true
     }
@@ -661,12 +689,9 @@ impl Daemon {
 
     /// The session that answers requests naming no session (or one not here).
     fn primary_of(&self, sandbox: &str) -> Option<Arc<Conn>> {
-        let sessions = self.sessions_of(sandbox);
-        sessions
-            .iter()
-            .find(|c| c.bridge() && c.primary.load(Ordering::Relaxed))
-            .or_else(|| sessions.iter().find(|c| c.bridge()))
-            .cloned()
+        // During takeover the first bridge back may not own the request.
+        // Leave it in the inbox until its session returns or a primary is elected.
+        self.sessions_of(sandbox).into_iter().find(|c| c.bridge() && c.primary.load(Ordering::Relaxed))
     }
 
     /// Starts the thread that serves `sandbox`'s requests, unless it runs.
@@ -731,6 +756,31 @@ impl Daemon {
         }
     }
 
+    // --- activity ----------------------------------------------------------------
+
+    /// Reads what the agents' transcripts gained and sends `conn` the year's
+    /// activity, on a thread of its own: the first read of a long history takes
+    /// a while, and the connection's other messages do not wait for it. Asks
+    /// that come meanwhile wait for the read before them and find little new.
+    fn send_activity(&self, conn: &Arc<Conn>) {
+        let (ledger, sandboxes, conn) = (Arc::clone(&self.activity), self.dirs.sandboxes_dir(), Arc::clone(conn));
+        let spawned = thread::Builder::new().name("sandd-activity".into()).spawn(move || {
+            let started = Instant::now();
+            let activity = {
+                let mut ledger = lock(&ledger);
+                ledger.scan(&sandboxes);
+                ledger.activity(crate::activity::today(), ACTIVITY_DAYS)
+            };
+            if started.elapsed() > Duration::from_secs(1) {
+                note(format!("read the agents' activity in {:.1}s", started.elapsed().as_secs_f64()));
+            }
+            conn.send(&ToClient::Activity { activity });
+        });
+        if let Err(err) = spawned {
+            note(format!("could not read the agents' activity: {err}"));
+        }
+    }
+
     // --- subscription limits -------------------------------------------------
 
     fn usage_file(&self) -> PathBuf {
@@ -738,7 +788,7 @@ impl Daemon {
     }
 
     /// The limits the last daemon read, so that a restart neither shows
-    /// nothing nor asks again at once. Only percentages: no login is kept.
+    /// nothing nor asks again at once. No credentials are kept.
     fn load_usage(&self) {
         let Some(saved) =
             fs::read_to_string(self.usage_file()).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok())
@@ -746,31 +796,41 @@ impl Daemon {
             return;
         };
         let mut usage = lock(&self.usage);
-        if let Ok(cached) = serde_json::from_value::<HashMap<String, Limits>>(saved["cached"].clone()) {
-            usage.cached = cached;
+        if let Ok(cached) = serde_json::from_value::<Vec<(Source, Limits)>>(saved["cached"].clone()) {
+            usage.cached = cached.into_iter().collect();
         }
-        // Asked recently: not asked again before its time.
-        let since = |at: u64| Duration::from_secs(now().saturating_sub(at));
-        let cached: Vec<(String, u64)> = usage.cached.iter().map(|(k, v)| (k.clone(), v.fetched_at)).collect();
-        for (dir, at) in cached {
-            if let Some(at) = Instant::now().checked_sub(since(at)) {
-                usage.asked.insert(dir, at);
-            }
-        }
+        usage.attempts = match serde_json::from_value::<Vec<(Source, Attempt)>>(saved["attempts"].clone()) {
+            Ok(attempts) => attempts.into_iter().collect(),
+            // Older caches only recorded successful checks.
+            Err(_) => usage
+                .cached
+                .iter()
+                .map(|(source, limits)| (source.clone(), Attempt { finished_at: limits.fetched_at, backoff: None }))
+                .collect(),
+        };
     }
 
     fn save_usage(&self) {
-        let cached = lock(&self.usage).cached.clone();
-        let _ = network::write_json(&self.usage_file(), &json!({ "cached": cached }));
+        let saved = {
+            let usage = lock(&self.usage);
+            json!({
+                "cached": usage.cached.iter().collect::<Vec<_>>(),
+                "attempts": usage.attempts.iter().collect::<Vec<_>>(),
+            })
+        };
+        let _ = network::write_json(&self.usage_file(), &saved);
     }
 
-    /// The limits read with the login in `dir`, marked out of date when they are.
-    fn limits_of(&self, dir: &str) -> Option<Limits> {
+    /// The limits read with the login in `source`, marked out of date when they are.
+    fn limits_of(&self, source: &Source) -> Option<Limits> {
         let usage = lock(&self.usage);
-        let mut limits = usage.cached.get(dir)?.clone();
+        let mut limits = usage.cached.get(source)?.clone();
         let age = Duration::from_secs(now().saturating_sub(limits.fetched_at));
-        limits.stale = match usage.trouble.get(dir) {
+        limits.stale = match usage.trouble.get(source) {
             Some(why) => Some(why.clone()),
+            None if usage.attempts.get(source).is_some_and(|last| last.backoff.is_some()) => {
+                Some("waiting to retry the quota check".into())
+            }
             None if age > USAGE_STALE => Some("not read for a while".into()),
             None => None,
         };
@@ -785,80 +845,75 @@ impl Daemon {
             if lock(&self.ending).is_some() {
                 return;
             }
-            let wanted: HashSet<String> = lock(&self.conns).values().filter_map(|c| lock(&c.usage).clone()).collect();
-            let poked = std::mem::take(&mut lock(&self.usage).poked);
-            for dir in wanted {
-                let due = {
-                    let usage = lock(&self.usage);
-                    let waited = usage.asked.get(&dir).map(Instant::elapsed);
-                    let backed_off = usage.backoff_until.get(&dir).is_some_and(|(until, _)| Instant::now() < *until);
-                    !backed_off && waited.is_none_or(|w| w >= USAGE_EVERY || (poked && w >= USAGE_AFTER_TURN))
-                };
+            let wanted: HashSet<Source> = lock(&self.conns).values().filter_map(|c| lock(&c.usage).clone()).collect();
+            for source in wanted {
+                let due = lock(&self.usage).take_due(&source, now());
                 if due {
-                    self.ask_usage(&dir);
+                    self.ask_usage(&source);
                 }
             }
         }
     }
 
-    fn ask_usage(&self, dir: &str) {
-        lock(&self.usage).asked.insert(dir.to_string(), Instant::now());
-        let fetched = crate::usage::fetch(&crate::usage::Credentials::new(Path::new(dir)));
-        let trouble = {
+    fn ask_usage(&self, source: &Source) {
+        let fetched = source.fetch();
+        let mut cleared = false;
+        {
             let mut usage = lock(&self.usage);
-            match fetched {
-                crate::usage::Fetched::Limits(limits) => {
-                    usage.backoff_until.remove(dir);
-                    usage.trouble.remove(dir);
-                    usage.cached.insert(
-                        dir.to_string(),
-                        Limits {
-                            five_hour: limits.five_hour,
-                            seven_day: limits.seven_day,
-                            fetched_at: now(),
-                            stale: None,
-                        },
-                    );
+            let last = usage.attempts.get(source).and_then(|a| a.backoff);
+            let mut attempt = Attempt { finished_at: now(), backoff: None };
+            let trouble = match fetched {
+                crate::usage::Fetched::Limits(windows) => {
+                    usage.cached.insert(source.clone(), Limits::new(windows, now()));
                     None
                 }
-                crate::usage::Fetched::NoLogin => return,
-                crate::usage::Fetched::Expired => {
-                    Some("the Claude login on this computer has expired; running `claude` on it renews it".to_string())
+                crate::usage::Fetched::NoLogin => {
+                    // Clear a previous subscription after sign-out or a switch to an API key.
+                    cleared = usage.cached.remove(source).is_some();
+                    None
+                }
+                crate::usage::Fetched::Expired(err) => {
+                    let wait = backoff(last, None);
+                    note(format!("usage endpoint: login expired: {err:#}; waiting {}s", wait.as_secs()));
+                    attempt.backoff = Some(wait);
+                    Some("the subscription login on this computer has expired".to_string())
                 }
                 crate::usage::Fetched::RateLimited(retry) => {
-                    let last = usage.backoff_until.get(dir).map(|(_, d)| *d);
                     let wait = backoff(last, retry);
                     note(format!("usage endpoint: asked too often; waiting {}s", wait.as_secs()));
-                    usage.backoff_until.insert(dir.to_string(), (Instant::now() + wait, wait));
-                    Some("Anthropic asked sand to ask for the limits less often".to_string())
+                    attempt.backoff = Some(wait);
+                    Some("the provider asked sand to ask for the limits less often".to_string())
                 }
                 crate::usage::Fetched::Failed(err) => {
                     note(format!("usage endpoint: {err:#}"));
                     Some("sand could not read the limits lately".to_string())
                 }
-            }
-        };
-        {
-            let mut usage = lock(&self.usage);
+            };
+            usage.attempts.insert(source.clone(), attempt);
             match trouble {
-                Some(why) => usage.trouble.insert(dir.to_string(), why),
-                None => usage.trouble.remove(dir),
+                Some(why) => usage.trouble.insert(source.clone(), why),
+                None => usage.trouble.remove(source),
             };
         }
-        let Some(limits) = self.limits_of(dir) else { return };
+        self.save_usage();
+        let limits = match self.limits_of(source) {
+            Some(limits) => limits,
+            None if cleared => Limits::new(Vec::new(), now()),
+            None => return,
+        };
         let conns: Vec<Arc<Conn>> = lock(&self.conns).values().cloned().collect();
-        for conn in conns.iter().filter(|c| lock(&c.usage).as_deref() == Some(dir)) {
+        for conn in conns.iter().filter(|c| lock(&c.usage).as_ref() == Some(source)) {
             conn.send(&ToClient::Limits { limits: limits.clone() });
         }
-        self.save_usage();
     }
 }
 
 /// How long to wait after the endpoint said "too many requests": what it
 /// asks, and twice as long as the last wait each time it says so again.
 fn backoff(last: Option<Duration>, retry: Option<Duration>) -> Duration {
-    let doubled = last.map_or(Duration::ZERO, |d| d * 2);
-    retry.unwrap_or_default().max(doubled).clamp(BACKOFF_MIN, BACKOFF_MAX)
+    // Cap our own exponential delay, never a longer wait from the provider.
+    let doubled = last.unwrap_or_default().saturating_mul(2);
+    doubled.clamp(BACKOFF_MIN, BACKOFF_MAX).max(retry.unwrap_or_default())
 }
 
 /// Checks a session's hello: everything in it becomes a path or a log line.
@@ -1146,6 +1201,33 @@ mod tests {
     }
 
     #[test]
+    fn a_reconnecting_session_keeps_its_requests_until_it_returns() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(tmp.path()).unwrap();
+        let dirs = Dirs { home: root.join("home"), data: root.join("data"), config_file: root.join("c.toml") };
+        let inbox = dirs.requests_dir("claude-proj");
+        // Keep the election pending while the two sessions reconnect in a known order.
+        let daemon = Daemon::start(&dirs, Sbx::with_bin("/nonexistent/sbx"), IDLE, Duration::MAX).unwrap();
+        put(&inbox, "r1", json!({"host": "a.com", "session": "200"}));
+        put(&inbox, "r2", json!({"host": "b.com", "session": "100"}));
+        let next = |session| {
+            let info = info("claude-proj", session);
+            let mut conn = crate::daemon::connect(&dirs, Role::Session, Some(info), false).unwrap();
+            conn.reader.get_ref().set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let Some(ToClient::Request { id, .. }) = proto::read(&mut conn.reader).unwrap() else {
+                panic!("expected a request for {session}");
+            };
+            (conn, id)
+        };
+        let (_first, id) = next("100");
+        assert_eq!(id, "r2");
+        let (_second, id) = next("200");
+        assert_eq!(id, "r1");
+        daemon.stop("done");
+        daemon.main_loop();
+    }
+
+    #[test]
     fn requests_go_to_the_session_that_filed_them_and_survive_a_daemon_restart() {
         let tmp = tempfile::tempdir().unwrap();
         let root = dunce::canonicalize(tmp.path()).unwrap();
@@ -1240,6 +1322,47 @@ mod tests {
         });
         until("answered", || result(&dirs, "r1").is_some());
         assert!(result(&dirs, "r1").unwrap()["message"].as_str().unwrap().contains("ended"));
+        daemon.stop("done");
+        main.join().unwrap();
+    }
+
+    #[test]
+    fn quota_pokes_coalesce_until_the_login_is_due() {
+        let mut usage = Usage::default();
+        let source = Source::new("codex", Path::new("shared")).unwrap();
+        let other = Source::new("claude", Path::new("shared")).unwrap();
+        assert!(usage.take_due(&source, 1000));
+        usage.attempts.insert(source.clone(), Attempt { finished_at: 1000, backoff: None });
+        for at in [1001, 1002, 1119] {
+            usage.poked.insert(source.clone());
+            assert!(!usage.take_due(&source, at));
+        }
+        assert!(usage.take_due(&other, 1119));
+        assert!(usage.take_due(&source, 1120));
+        usage.attempts.insert(source.clone(), Attempt { finished_at: 1120, backoff: None });
+        assert!(!usage.take_due(&source, 1419));
+        assert!(usage.take_due(&source, 1420));
+    }
+
+    #[test]
+    fn provider_wait_survives_restart_even_without_a_cached_quota() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dirs = Dirs { home: tmp.path().into(), data: tmp.path().join("data"), config_file: tmp.path().join("c") };
+        let (daemon, main) = daemon(&dirs);
+        let source = Source::new("codex", tmp.path()).unwrap();
+        let retry = Duration::from_secs(3600);
+        let wait = backoff(None, Some(retry));
+        assert_eq!(wait, retry);
+        lock(&daemon.usage).attempts.insert(source.clone(), Attempt { finished_at: 1000, backoff: Some(wait) });
+        daemon.save_usage();
+        *lock(&daemon.usage) = Usage::default();
+        daemon.load_usage();
+        {
+            let mut usage = lock(&daemon.usage);
+            usage.poked.insert(source.clone());
+            assert!(!usage.take_due(&source, 4599));
+            assert!(usage.take_due(&source, 4600));
+        }
         daemon.stop("done");
         main.join().unwrap();
     }

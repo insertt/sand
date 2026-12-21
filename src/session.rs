@@ -36,6 +36,7 @@ use crate::paths::{Dirs, POLICY_DIR_NAME, REQUESTS_DIR_NAME, RUNTIME_DIR_NAME, c
 use crate::registry;
 use crate::runtime::{self, ApiState};
 use crate::sbx::{KeepAlive, Sbx, shell_quote};
+use crate::signin;
 use crate::state::{self, InternalMount, Kind, SandboxState};
 use crate::sync;
 use crate::template;
@@ -736,7 +737,7 @@ fn apply_plan(sbx: &Sbx, dirs: &Dirs, state: &mut SandboxState, plan: Plan) -> R
 /// history directories.
 /// With `worktrees`, also the directory of the session worktrees, at the same
 /// path as on the host. The bridge is mounted once something in the session
-/// files requests for sand: the mod, or over ACP (`acp`) sand's MCP server.
+/// files requests for sand through a UI mod or the MCP server.
 fn ensure_internal_mounts(
     sbx: &Sbx,
     dirs: &Dirs,
@@ -1146,6 +1147,32 @@ pub fn run(args: RunArgs, dirs: &Dirs, config: &Config) -> Result<i32> {
         current = None;
     }
 
+    // Before the sandbox is created, which is when sbx gives the agent its credential.
+    // ACP mode has no one to ask.
+    if !args.acp
+        && signin::ensure(&sbx, profile, exists.then_some(req.name.as_str()), select)? == signin::Outcome::Recreate
+    {
+        if lock::sessions(dirs, &req.name).is_empty() {
+            log::step(format!("Recreating '{}' to pick up the sign-in", req.name));
+            if let Some(state) = current.as_ref() {
+                req.mounts = mounts::plan(&state.mounts, &req.mounts, Strategy::Merge).result;
+                for server in &state.mcp {
+                    if !req.mcp.contains(server) {
+                        req.mcp.push(server.clone());
+                    }
+                }
+            }
+            remove_sandbox(&sbx, dirs, &req.name, true)?;
+            exists = false;
+            current = None;
+        } else {
+            log::warn(format!(
+                "other sessions use '{}', so it is kept; `sand {} --recreate` creates it again once they end",
+                req.name, profile.name
+            ));
+        }
+    }
+
     mcp::ensure_registered(&sbx, config, &req.mcp)?;
 
     // --- decide ---------------------------------------------------------------
@@ -1413,12 +1440,12 @@ fn opens_shell(args: &RunArgs, config: &Config, harness: &str) -> bool {
     config.attach(harness) == Attach::Shell
 }
 
-/// The host's Claude login, for the native surface to ask how much of the
-/// subscription's limits is spent. Only for Claude Code signed in through sbx:
-/// Vertex AI has no such limits. The login stays on the host.
-fn usage_credentials(profile: &Profile, dirs: &Dirs, config: &Config) -> Option<crate::usage::Credentials> {
-    let wanted = profile.name == "claude" && profile.vertex.is_none() && config.usage_limits.unwrap_or(true);
-    wanted.then(|| sync::host_config_dir(profile, &dirs.home)).flatten().map(|dir| crate::usage::Credentials::new(&dir))
+/// Select the host login without reading credentials in the session.
+fn usage_source(profile: &Profile, dirs: &Dirs, config: &Config) -> Option<crate::usage::Source> {
+    if profile.vertex.is_some() || !config.usage_limits.unwrap_or(true) {
+        return None;
+    }
+    crate::usage::Source::new(&profile.name, &sync::host_config_dir(profile, &dirs.home)?)
 }
 
 /// What the native surface shows about the session before the sandbox is set up.
@@ -1434,15 +1461,19 @@ fn native_info(req: &Request, dirs: &Dirs) -> native::Info {
         product: crate::tern::product_name(&profile.name).to_string(),
         sandbox: req.name.clone(),
         workspace: req.mounts.primary.as_ref().map(|m| tilde(&m.path, &dirs.home)),
+        workspace_dir: req.mounts.primary.as_ref().map(|m| m.path.clone()),
         mounts: req.mounts.describe(),
         mcp: req.mcp.iter().map(|name| mcp::McpStatus { name: name.clone(), state: mcp::McpState::Unknown }).collect(),
         api: None,
         api_host,
         vertex: profile.vertex.is_some(),
-        branch: None,
+        git: None,
         model,
         effort,
         image: None,
+        tern_review: None,
+        tern_chips: false,
+        checkout_shown: false,
         agent: None,
         verbose: crate::log::verbose(),
         prompts: Some(dirs.history_dir(&req.name).join(native::prompts::FILE)),
@@ -1522,14 +1553,19 @@ fn attach_native(
     let (prompts, bridged) = (profile.network_prompts, profile.bridged(true));
     let answers = hooks.is_some() || bridged || prompts;
     let link = link(dirs, state, description, answers, Vec::new());
-    let credentials = usage_credentials(profile, dirs, config);
-    if let (Some(credentials), Some(send)) = (&credentials, native::updates()) {
-        link.watch_limits(credentials.config_dir().to_string_lossy().into_owned(), move |limits| {
+    let source = usage_source(profile, dirs, config);
+    if let (Some(source), Some(send)) = (source.clone(), native::updates()) {
+        link.watch_limits(source, move |limits| {
             send(native::Update::Limits(native::Limits {
-                five_hour: limits.five_hour,
-                seven_day: limits.seven_day,
+                windows: limits.windows,
+                fetched_at: limits.fetched_at,
                 stale: limits.stale.is_some(),
             }));
+        });
+    }
+    if let Some(send) = native::updates() {
+        link.on_activity(move |activity| {
+            send(native::Update::Activity(activity));
         });
     }
     let workspace = workdir.map(Path::to_path_buf).or_else(|| state.mounts.primary.as_ref().map(|m| m.path.clone()));
@@ -1558,9 +1594,13 @@ fn attach_native(
                 state.map(|s| s.mounts.all().map(|m| m.path.clone()).collect()).unwrap_or_default()
             })
         },
-        usage_poke: credentials.is_some().then(|| {
+        usage_poke: source.is_some().then(|| {
             let handle = link.handle();
             Box::new(move || handle.poke_limits()) as Box<dyn Fn() + Send>
+        }),
+        activity_ask: Some({
+            let handle = link.handle();
+            Box::new(move || handle.ask_activity())
         }),
     };
     // While this session is the sandbox's primary, it looks for newer images.
@@ -1605,8 +1645,18 @@ fn acp_launch(profile: &Profile, state: &SandboxState, workdir: Option<&Path>) -
         cmd.extend(args!["--workdir", dir]);
     }
     let env = vertex_env(profile, &state.name).map(|pair| format!("{} ", shell_quote(&pair))).unwrap_or_default();
-    cmd.extend(args![&state.name, "bash", "-lc", format!("{env}exec {command}")]);
+    cmd.extend(args![&state.name, "bash", "-lc", format!("{}{env}exec {command}", npm_prefix_guard(profile))]);
     cmd
+}
+
+/// For an ACP command run through npx: creates `$NPM_CONFIG_PREFIX/lib`
+/// first. The codex template's prefix holds only `bin/`, and its npm 9 then
+/// fails every npx with `ENOENT: lstat '<prefix>/lib'`.
+fn npm_prefix_guard(profile: &Profile) -> &'static str {
+    match profile.acp_command.first().map(String::as_str) {
+        Some("npx") => r#"[ -n "$NPM_CONFIG_PREFIX" ] && mkdir -p "$NPM_CONFIG_PREFIX/lib" 2>/dev/null; "#,
+        _ => "",
+    }
 }
 
 fn log_summary(summary: &network::Summary) {
@@ -1711,9 +1761,17 @@ fn attach(
                 cmd.extend(args!["-e", "SAND_ASK_ON_HOST=1"]);
             }
         }
-        let extra = agent_args(profile, &args.agent_args);
+        let extra = if profile.codex_tools() {
+            // Leading flags keep sbx's default bypass flags even with a bare prompt.
+            let home = config.context("missing Codex sandbox configuration")?.sandbox_home();
+            let mut flags = vec!["-c".to_owned(), network::codex_server(home)?];
+            flags.extend(args.agent_args.iter().cloned());
+            flags
+        } else {
+            agent_args(profile, &args.agent_args)
+        };
         if !extra.is_empty() {
-            if profile.bypass_args.is_empty() && !args.agent_args[0].starts_with('-') {
+            if profile.bypass_args.is_empty() && !extra[0].starts_with('-') {
                 log::warn(
                     "agent arguments that start with a bare word replace sbx's default flags; sand does not know this harness's bypass flag",
                 );
@@ -1753,7 +1811,7 @@ fn attach(
     };
     // Host actions as the person left them in this sandbox's last session, with
     // the toggle that turns that off again, where sand asks about them in Tern.
-    if ui_mod.is_some() && network::remember_auto_approve(dirs, &state.name) {
+    if !args.acp && bridged && network::remember_auto_approve(dirs, &state.name) {
         panes::AutoToggle::show();
     }
     if !args.acp {

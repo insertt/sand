@@ -20,7 +20,7 @@ const STARTER: &str = r#"# sand configuration. Everything is optional; the READM
 # nightly = true                       # create sandboxes from nightly harness images
 # nightly_updates = "auto"             # download newer nightly images without asking ("ask", "off")
 # tern_native = false                  # keep the agent's terminal UI in Tern
-# usage_limits = false                 # don't read the host's Claude login for the 5h/7d limits
+# usage_limits = false                 # don't ask for subscription limits using host logins
 # attach = "shell"                     # open a shell in the sandbox instead of the agent
 
 # [harness.claude]
@@ -134,8 +134,8 @@ pub struct Config {
     /// Draw sessions natively in Tern when it can (default: true); false keeps
     /// the agent's terminal UI. `SAND_TERN_NATIVE` overrides it when set.
     pub tern_native: Option<bool>,
-    /// Show Claude subscription limits in Tern's native surface by asking
-    /// Anthropic from the host with the host's Claude login (default: true).
+    /// Ask supported providers for subscription quotas using their host logins
+    /// in Tern's native surface (default: true).
     /// The token never enters the sandbox.
     pub usage_limits: Option<bool>,
     /// What a session opens once the sandbox is set up (default: harness).
@@ -180,6 +180,7 @@ pub struct HarnessOverride {
     /// Ask whether to allow hosts the network policy blocked: through sand's
     /// mod in the agent's UI (Claude Code, OpenCode), which also gives the
     /// agent sand's tools, or else on the host about sbx's approvals.
+    /// Also enables sand's session-local MCP server in the Codex CLI.
     pub network_prompts: Option<bool>,
     /// Give the agent sand's MCP server when sand runs it over ACP.
     pub acp_tools: Option<bool>,

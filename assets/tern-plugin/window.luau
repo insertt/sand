@@ -9,17 +9,35 @@
 -- as `<n>.sand-view`; auto (the auto-approve toggle at the top right) as the
 -- toggle's own `<n>.sand-answer`. Names made from the request's, never a path a link
 -- names; a link without the request's own secret token does nothing.
+-- `sand-review://beside/<workspace path, hex>`, from sand's branch chip, opens a
+-- git block on that workspace beside sand's pane.
 
 local SUFFIX = ".sand-ask"
 
-tern.route.link(function(link, _cx)
+local function unhex(hex: string): string
+	return (hex:gsub("%x%x", function(h: string): string
+		return string.char(tonumber(h, 16) :: number)
+	end))
+end
+
+tern.route.link(function(link, cx)
+	-- sand's branch chip in its native pane: Tern's git block on the
+	-- workspace (its working tree's changes, file by file), split beside
+	-- sand's pane rather than over the tab. It only opens a view, so it needs
+	-- no token; one already open for that repository takes the focus.
+	local repo = link.url:match("^sand%-review://beside/(%x+)$")
+	if repo then
+		pcall(function()
+			cx.layout:focus(link.pane)
+			cx.git:open(unhex(repo), { how = "beside" })
+		end)
+		return { handled = true }
+	end
 	local said, token, hex = link.url:match("^sand%-answer://(%a+)/(%x+)/(%x+)$")
 	if not said then
 		return nil
 	end
-	local path = hex:gsub("%x%x", function(h: string): string
-		return string.char(tonumber(h, 16) :: number)
-	end)
+	local path = unhex(hex)
 	local file = ({ allow = ".sand-answer", pane = ".sand-answer", deny = ".sand-answer", auto = ".sand-answer", always = ".sand-answer", allpane = ".sand-answer", hide = ".sand-view", show = ".sand-view" })[said]
 	if file and path:sub(-#SUFFIX) == SUFFIX then
 		local ok, request = pcall(function(): any

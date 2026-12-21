@@ -77,6 +77,8 @@ pub struct Composer {
     pub draft: String,
     /// The caret, in chars.
     cursor: usize,
+    /// Fixed end of a keyboard selection, in chars.
+    anchor: Option<usize>,
     /// The completion highlighted, and whether Esc put the completions away.
     pub pick: usize,
     pub dismissed: bool,
@@ -100,9 +102,45 @@ pub struct Composer {
     /// The draft (and caret) that was there before the first ↑, which ↓ past
     /// the newest brings back.
     stash: Option<(String, usize)>,
+    /// What was just tried here and refused, shown above the composer.
+    alert: Option<Alert>,
+}
+
+/// A refusal of what was just tried in the composer (one image too many, a
+/// command that cannot run). It stays above the composer only while the
+/// draft and its images are what they were when it came, or until dismissed.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Alert {
+    pub text: String,
+    /// `error` or `warning`.
+    pub tone: &'static str,
+    draft: String,
+    images: usize,
 }
 
 impl Composer {
+    /// Says what was just refused, in place of what was said before.
+    pub fn refuse(&mut self, text: impl Into<String>, tone: &'static str) {
+        let (draft, images) = (self.draft.clone(), self.images.len());
+        self.alert = Some(Alert { text: text.into(), tone, draft, images });
+    }
+
+    pub fn alert(&self) -> Option<&Alert> {
+        self.alert.as_ref()
+    }
+
+    pub fn dismiss_alert(&mut self) {
+        self.alert = None;
+    }
+
+    /// Drops the refusal once the draft or its images changed: it was about
+    /// what is no longer there.
+    pub fn settle_alert(&mut self) {
+        if self.alert.as_ref().is_some_and(|a| a.draft != self.draft || a.images != self.images.len()) {
+            self.alert = None;
+        }
+    }
+
     fn byte(&self, chars: usize) -> usize {
         self.draft.char_indices().nth(chars).map_or(self.draft.len(), |(i, _)| i)
     }
@@ -136,6 +174,19 @@ impl Composer {
         self.draft.chars().take(self.cursor).map(char::len_utf16).sum()
     }
 
+    pub fn has_selection(&self) -> bool {
+        self.anchor.is_some()
+    }
+
+    pub fn anchor_utf16(&self) -> Option<usize> {
+        self.anchor.map(|at| self.draft.chars().take(at).map(char::len_utf16).sum())
+    }
+
+    fn selection(&self) -> std::ops::Range<usize> {
+        let anchor = self.anchor.unwrap_or(self.cursor);
+        anchor.min(self.cursor)..anchor.max(self.cursor)
+    }
+
     /// Whether the caret sits at the end of the draft.
     pub fn at_end(&self) -> bool {
         self.cursor == self.len()
@@ -155,6 +206,7 @@ impl Composer {
     /// A new draft brings the completions back, from the top, and ends a walk
     /// through the messages sent.
     fn edited(&mut self) {
+        self.anchor = None;
         self.pick = 0;
         self.dismissed = false;
         self.recall = None;
@@ -265,10 +317,10 @@ impl Composer {
 
     /// ↑: the line above, at the same column; on the first line the message
     /// sent before, or else the draft's start.
-    fn up(&mut self) {
+    fn up(&mut self, recall: bool) {
         let (start, _) = self.line();
         if start == 0 {
-            if !self.older() {
+            if !recall || !self.older() {
                 self.cursor = 0;
             }
             return;
@@ -281,10 +333,10 @@ impl Composer {
 
     /// ↓: the line below, at the same column; on the last line the message
     /// sent after the one showing, or else the draft's end.
-    fn down(&mut self) {
+    fn down(&mut self, recall: bool) {
         let (start, end) = self.line();
         if end == self.len() {
-            if !self.newer() {
+            if !recall || !self.newer() {
                 self.cursor = end;
             }
             return;
@@ -297,9 +349,9 @@ impl Composer {
 
     fn insert_typed(&mut self, text: &str, typing: bool) {
         self.remember(typing);
-        let at = self.byte(self.cursor);
-        self.draft.insert_str(at, text);
-        self.cursor += text.chars().count();
+        let range = self.selection();
+        self.draft.replace_range(self.byte(range.start)..self.byte(range.end), text);
+        self.cursor = range.start + text.chars().count();
         self.edited();
     }
 
@@ -329,7 +381,8 @@ impl Composer {
     /// Pasting the same text again expands its placeholder in place.
     pub fn paste(&mut self, text: &str) {
         let text = text.replace("\r\n", "\n").replace('\r', "\n").replace('\t', "    ");
-        if self.last_paste.is_some_and(|id| self.pastes[id - 1] == text) && self.expand_last() {
+        if self.anchor.is_none() && self.last_paste.is_some_and(|id| self.pastes[id - 1] == text) && self.expand_last()
+        {
             return;
         }
         let breaks = text.matches('\n').count();
@@ -413,6 +466,8 @@ impl Composer {
             self.draft.replace_range(start..end, text);
             self.edited();
         }
+        self.anchor = None;
+        self.typing = false;
         self.cursor = self.char_at(cursor);
     }
 
@@ -445,34 +500,108 @@ impl Composer {
         }
     }
 
+    /// Treat identifiers and punctuation as separate runs. Ctrl+Right
+    /// lands at the next start, Option+Right at the end of the word.
+    fn word(&self, left: bool, next_start: bool) -> usize {
+        fn run(chars: impl Iterator<Item = char>, next_start: bool) -> usize {
+            let mut chars = chars.peekable();
+            let mut count = 0;
+            if !next_start {
+                while chars.next_if(|c| c.is_whitespace()).is_some() {
+                    count += 1;
+                }
+            }
+            let ident = |c: char| c.is_alphanumeric() || c == '_';
+            if let Some(&first) = chars.peek() {
+                while chars.next_if(|&c| !c.is_whitespace() && ident(c) == ident(first)).is_some() {
+                    count += 1;
+                }
+            }
+            if next_start {
+                while chars.next_if(|c| c.is_whitespace()).is_some() {
+                    count += 1;
+                }
+            }
+            count
+        }
+
+        let (before, after) = self.draft.split_at(self.byte(self.cursor));
+        if left { self.cursor - run(before.chars().rev(), false) } else { self.cursor + run(after.chars(), next_start) }
+    }
+
+    fn navigate(&mut self, key: &Key) {
+        self.typing = false;
+        let old = self.cursor;
+        let left = key.name == "left";
+        match key.name.as_str() {
+            "up" if key.ctrl || key.meta => self.cursor = 0,
+            "down" if key.ctrl || key.meta => self.cursor = self.len(),
+            "up" => self.up(key.is("up")),
+            "down" => self.down(key.is("down")),
+            "home" => self.cursor = 0,
+            "end" => self.cursor = self.len(),
+            _ if key.meta => {
+                let (start, end) = self.line();
+                self.cursor = if left { start } else { end };
+            }
+            _ if key.ctrl || key.alt => self.cursor = self.word(left, key.ctrl),
+            _ if !key.shift && self.anchor.is_some() => {
+                let range = self.selection();
+                self.cursor = if left { range.start } else { range.end };
+            }
+            "left" => self.cursor = self.cursor.saturating_sub(1),
+            _ => self.cursor = (self.cursor + 1).min(self.len()),
+        }
+        let anchor = self.anchor.unwrap_or(old);
+        self.anchor = (key.shift && anchor != self.cursor).then_some(anchor);
+    }
+
+    fn delete(&mut self, key: &Key) -> bool {
+        let mut range = self.selection();
+        if range.is_empty() {
+            let left = key.name == "backspace" || key.is("ctrl+w");
+            let target = if key.meta {
+                let (start, end) = self.line();
+                if left { start } else { end }
+            } else if key.ctrl || key.alt {
+                self.word(left, false)
+            } else if left {
+                self.cursor.saturating_sub(1)
+            } else {
+                (self.cursor + 1).min(self.len())
+            };
+            range = self.cursor.min(target)..self.cursor.max(target);
+        }
+        if range.is_empty() {
+            return false;
+        }
+        let mut bytes = self.byte(range.start)..self.byte(range.end);
+        // Deleting into a paste from either side takes the placeholder whole.
+        for (span, id) in placeholders(&self.draft) {
+            if (1..=self.pastes.len()).contains(&id) && bytes.start < span.end && bytes.end > span.start {
+                bytes.start = bytes.start.min(span.start);
+                bytes.end = bytes.end.max(span.end);
+            }
+        }
+        self.remember(false);
+        self.cursor = self.draft[..bytes.start].chars().count();
+        self.draft.replace_range(bytes, "");
+        self.edited();
+        true
+    }
+
     /// Applies an editing key; false for a key that edits nothing.
     pub fn key(&mut self, key: &Key) -> bool {
         match key.name.as_str() {
             "enter" if key.shift || key.alt => self.insert("\n"),
-            "backspace" if self.cursor > 0 => {
-                self.remember(false);
-                let end = self.byte(self.cursor);
-                // A paste's placeholder goes whole.
-                let start = placeholders(&self.draft[..end])
-                    .last()
-                    .filter(|(range, id)| range.end == end && (1..=self.pastes.len()).contains(id))
-                    .map_or_else(|| self.byte(self.cursor - 1), |(range, _)| range.start);
-                self.cursor -= self.draft[start..end].chars().count();
-                self.draft.replace_range(start..end, "");
-                self.edited();
+            "backspace" | "delete" => return self.delete(key),
+            "w" if key.is("ctrl+w") => return self.delete(key),
+            "left" | "right" | "up" | "down" | "home" | "end" => self.navigate(key),
+            "a" if key.is("ctrl+a") || key.is("meta+a") => {
+                self.typing = false;
+                self.cursor = self.len();
+                self.anchor = (self.cursor > 0).then_some(0);
             }
-            "delete" if self.cursor < self.len() => {
-                self.remember(false);
-                let at = self.byte(self.cursor);
-                self.draft.remove(at);
-                self.edited();
-            }
-            "left" => self.cursor = self.cursor.saturating_sub(1),
-            "right" => self.cursor = (self.cursor + 1).min(self.len()),
-            "up" if !(key.shift || key.alt || key.ctrl || key.meta) => self.up(),
-            "down" if !(key.shift || key.alt || key.ctrl || key.meta) => self.down(),
-            "home" => self.cursor = 0,
-            "end" => self.cursor = self.len(),
             "u" if key.ctrl => {
                 self.remember(false);
                 let at = self.byte(self.cursor);
@@ -504,6 +633,60 @@ mod tests {
 
     fn typed(text: &str) -> Key {
         Key { text: Some(text.into()), ..Key::named(text) }
+    }
+
+    #[test]
+    fn ctrl_arrows_move_between_word_starts_and_break_undo_groups() {
+        let mut c = Composer::default();
+        c.key(&typed("café_2.rs  世界"));
+        let mut decoder = tern_sdk::keys::Decoder::new();
+        let keys = decoder.feed(b"\x1b[1;5D\x1b[1;5D\x1b[1;5D\x1b[1;5D\x1b[1;5C");
+        assert_eq!(keys.len(), 5);
+        for (key, at) in keys.iter().zip([11, 7, 6, 0, 6]) {
+            assert!(c.key(key));
+            assert_eq!(c.cursor, at);
+        }
+        c.key(&typed("x"));
+        c.undo();
+        assert_eq!((c.draft.as_str(), c.cursor), ("café_2.rs  世界", 6));
+    }
+
+    #[test]
+    fn selections_collapse_and_are_replaced_by_typing_paste_or_delete() {
+        let mut c = Composer::default();
+        c.set("😀 two");
+        let select = Key { ctrl: true, shift: true, ..key("left") };
+        c.key(&select);
+        c.key(&key("right"));
+        assert!(c.at_end() && !c.has_selection());
+        c.key(&select);
+        c.key(&typed("三"));
+        assert_eq!(c.draft, "😀 三");
+        assert!(!c.has_selection());
+        c.key(&Key { ctrl: true, ..key("a") });
+        c.paste("hello");
+        assert_eq!(c.draft, "hello");
+        c.key(&select);
+        c.key(&key("delete"));
+        assert!(c.is_empty());
+        c.undo();
+        assert_eq!(c.draft, "hello");
+    }
+
+    #[test]
+    fn word_deletion_respects_unicode_and_paste_placeholders() {
+        let mut c = Composer::default();
+        c.set("😀  café");
+        c.key(&Key { ctrl: true, ..key("backspace") });
+        assert_eq!(c.draft, "😀  ");
+        c.paste("a\nb\nc\nd");
+        c.key(&Key { alt: true, ..key("backspace") });
+        assert_eq!(c.draft, "😀  ");
+        c.undo();
+        assert_eq!(c.expand(&c.draft), "😀  a\nb\nc\nd");
+        c.key(&key("home"));
+        c.key(&Key { ctrl: true, ..key("delete") });
+        assert_eq!(c.expand(&c.draft), "  a\nb\nc\nd");
     }
 
     #[test]
@@ -691,7 +874,9 @@ mod tests {
         c.undo();
         assert_eq!(c.draft, "one!");
         // With a modifier the arrows do not walk.
-        assert!(!c.key(&Key { shift: true, ..key("up") }));
+        assert!(c.key(&Key { shift: true, ..key("up") }));
+        assert_eq!(c.draft, "one!");
+        assert_eq!(c.selection(), 0..4);
     }
 
     #[test]

@@ -21,8 +21,9 @@ use super::client::{self, Call, Client, Incoming};
 use super::commands::{self, Builtin};
 use super::composer::Composer;
 use super::files;
+use super::git;
 use super::model::{
-    Approval, Entry, Image, Mode, ModelMenu, Prompt, Question, SessionEntry, SessionPicker, Setting, Transcript, Turn,
+    Approval, Choice, Entry, Image, ModelMenu, Prompt, Question, SessionEntry, SessionPicker, Setting, Transcript, Turn,
 };
 use super::prompts;
 use super::view::{Completion, EDITOR, Info, Msg, STYLE, completions, view};
@@ -95,12 +96,13 @@ pub struct Driver {
     /// The directory above it last listed for an `@../` mention, and when.
     above_listed: Option<(String, Instant)>,
     /// Where those are listed: the sandbox, its workspace there and its mounts.
-    above_from: Option<(Sbx, String, String, Mounts)>,
+    sandbox_files: Option<(Sbx, String, String, Mounts)>,
     /// The host directories the sandbox mounts: an `@` mention leaving the
     /// workspace names something only in one of them.
     mounts: Vec<PathBuf>,
-    /// Images pasted so far, for their names.
-    pasted_count: usize,
+    /// Images pasted so far, for their ids.
+    pasted_count: u64,
+    images: super::images::Loader,
     /// A message forced past the running turn: sent once its stop is confirmed.
     forced: Option<Prompt>,
     can_resume: bool,
@@ -113,8 +115,13 @@ pub struct Driver {
     commands: Sender<Command>,
     waker: Option<Waker>,
     stop_probes: Arc<AtomicBool>,
+    /// Tern reads and shows the workspace's checkout itself: the probes stop
+    /// reading it, as Tern's `checkout` event asks.
+    tern_checkout: Arc<AtomicBool>,
     /// Tells sandd a turn ended, for the limits to be asked for again.
     usage_poke: Option<Box<dyn Fn() + Send>>,
+    /// Asks sandd for the agents' activity, for the usage panel.
+    activity_ask: Option<Box<dyn Fn() + Send>>,
     /// Where the answers to the person's questions go, oldest first.
     confirm_replies: Vec<Sender<ConfirmAnswer>>,
     /// Where answers to sbx's network approvals, and to blocked hosts, go.
@@ -161,9 +168,10 @@ impl Driver {
             workspace: None,
             files_listed: None,
             above_listed: None,
-            above_from: None,
+            sandbox_files: None,
             mounts: Vec::new(),
             pasted_count: 0,
+            images: Default::default(),
             forced: None,
             can_resume: false,
             can_fork: false,
@@ -172,7 +180,9 @@ impl Driver {
             commands,
             waker,
             stop_probes: Arc::new(AtomicBool::new(false)),
+            tern_checkout: Arc::new(AtomicBool::new(false)),
             usage_poke: None,
+            activity_ask: None,
             confirm_replies: Vec::new(),
             approvals: None,
             agent_notes: Vec::new(),
@@ -211,6 +221,7 @@ impl Driver {
         rx: &Receiver<Command>,
         poll: Option<Duration>,
     ) -> Result<()> {
+        let mut next_countdown = None;
         while !self.quit {
             let mut changed = false;
             loop {
@@ -233,13 +244,24 @@ impl Driver {
             }
             changed |= self.drain_agent();
             changed |= self.upload_thumbnails(session);
+            changed |= self.images.poll(
+                &mut self.t.entries,
+                session,
+                self.sandbox_files.as_ref().map(|(sbx, sandbox, ..)| (sbx, sandbox.as_str())),
+                self.waker.as_ref(),
+            );
+            // Wake when a displayed countdown rolls over, even on an idle terminal.
+            let now = crate::state::now();
+            changed |= next_countdown.is_some_and(|at| at <= now);
+            next_countdown = super::view::next_countdown_change(&self.t, now);
             if changed {
                 session.render(sf, view(&self.t, &self.composer, &self.info))?;
             }
             if self.quit {
                 break;
             }
-            match session.next(poll)? {
+            let timeout = poll.or_else(|| next_countdown.map(|at| Duration::from_secs(at - now)));
+            match session.next(timeout)? {
                 None => continue,
                 Some(Input::Key(key)) => {
                     // Ctrl+C twice stops setup, as one would on a terminal.
@@ -345,11 +367,25 @@ impl Driver {
                 self.t.entries.push(Entry::Notice(format!("Tern: {}", error.msg)));
                 true
             }
+            // Tern shows the pane's branch, changes and pull request in the
+            // bar (or stopped): sand's branch chip stands down, and the probes
+            // stop reading what Tern reads, while that is the workspace's.
+            Event::Checkout(checkout) => {
+                self.info.checkout_shown = checkout.shown;
+                self.tern_checkout.store(checkout.shown && self.info.tern_chips, Ordering::Relaxed);
+                true
+            }
             _ => false,
         }
     }
 
     pub fn command(&mut self, command: Command) {
+        self.apply_command(command);
+        // A refusal goes once what it was about changed.
+        self.composer.settle_alert();
+    }
+
+    fn apply_command(&mut self, command: Command) {
         let now = Instant::now();
         match command {
             Command::Log(line) if self.t.turn == Turn::Setup => self.t.setup.log(line, now),
@@ -363,6 +399,15 @@ impl Driver {
             }
             Command::Update(update) => self.update(update),
             Command::Chat(spec) => self.start(*spec, now),
+            Command::Failed(message) => {
+                let output = self.t.setup.fail(now);
+                let detail = output
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty() && *text != message)
+                    .map(str::to_owned);
+                self.t.exited(message, detail, now);
+            }
             Command::Close => self.closed = true,
             Command::Quit => self.quit(),
             Command::Confirm { ask, reply } => {
@@ -388,11 +433,22 @@ impl Driver {
         match update {
             Update::Api(api) => self.info.api = Some(api),
             // The host's figures are the ones with percentages: they replace the agent's.
-            Update::Limits(limits) => self.t.limits = Some(limits),
+            Update::Limits(limits) => self.t.limits = (!limits.windows.is_empty()).then_some(limits),
+            Update::Activity(activity) => {
+                self.t.activity = Some(activity);
+                self.t.activity_updated_at = Some(crate::state::now());
+            }
             Update::Mcp(mcp) => self.info.mcp = mcp,
-            Update::Branch(branch) => self.info.branch = branch,
+            Update::Git(git) => self.info.git = git,
+            // Only while the sheet that asked is open.
+            Update::Diffs(diffs) => {
+                if let Some(changes) = self.t.changes.as_mut() {
+                    *changes = Some(diffs);
+                }
+            }
             Update::Mounts(mounts) => self.info.mounts = mounts,
             Update::Image(image) => self.info.image = image,
+            Update::TernReview(link) => self.info.tern_review = link,
             Update::Pending(pending) => {
                 let new: Vec<String> = pending
                     .iter()
@@ -415,14 +471,38 @@ impl Driver {
     fn start(&mut self, spec: ChatSpec, now: Instant) {
         self.t.setup.finish(now);
         self.t.turn = Turn::Starting;
-        let ChatSpec { sbx, launch, log, paths, cwd, profile, sandbox, mcp, servers, workspace, mounts, usage_poke } =
-            spec;
+        // Host access as the person left it in this sandbox's last session,
+        // which sand reads from its record once set up, after this surface opened.
+        self.t.auto_approve = crate::network::auto_approve();
+        self.t.auto_in_pane = crate::network::auto_in_pane();
+        let ChatSpec {
+            sbx,
+            launch,
+            log,
+            paths,
+            cwd,
+            profile,
+            sandbox,
+            mcp,
+            servers,
+            workspace,
+            mounts,
+            usage_poke,
+            activity_ask,
+        } = spec;
         self.workspace = workspace.clone();
         self.mounts = mounts();
-        self.above_from = Some((sbx.clone(), sandbox.clone(), cwd.clone(), mounts));
+        self.sandbox_files = Some((sbx.clone(), sandbox.clone(), cwd.clone(), mounts));
         self.list_files();
         self.probe(sbx.clone(), profile, sandbox, mcp, workspace);
         self.usage_poke = usage_poke;
+        self.activity_ask = activity_ask;
+        // The usage panel, opened while setting up, gets what it waits for.
+        if self.t.usage
+            && let Some(ask) = &self.activity_ask
+        {
+            ask();
+        }
         let spawned = (|| -> Result<Child> {
             if let Some(parent) = log.parent() {
                 fs::create_dir_all(parent)?;
@@ -475,6 +555,7 @@ impl Driver {
         workspace: Option<PathBuf>,
     ) {
         let (tx, waker, stop) = (self.commands.clone(), self.waker.clone(), Arc::clone(&self.stop_probes));
+        let tern_checkout = Arc::clone(&self.tern_checkout);
         thread::spawn(move || {
             let send = |update: Update| {
                 let sent = tx.send(Command::Update(update)).is_ok();
@@ -483,10 +564,17 @@ impl Driver {
                 }
                 sent
             };
+            // Whether a click on the branch opens Tern's git block: asked
+            // once, as it may install sand's plugin.
+            if let Some(dir) = &workspace
+                && !send(Update::TernReview(crate::panes::tern_reviews().then(|| crate::panes::review_link(dir))))
+            {
+                return;
+            }
             let mut probed = Instant::now();
             loop {
-                if let Some(dir) = &workspace
-                    && !send(Update::Branch(branch(dir)))
+                if let Some(dir) = workspace.as_ref().filter(|_| !tern_checkout.load(Ordering::Relaxed))
+                    && !send(Update::Git(git::status(dir)))
                 {
                     return;
                 }
@@ -508,6 +596,22 @@ impl Driver {
                     }
                     thread::sleep(Duration::from_millis(200));
                 }
+            }
+        });
+    }
+
+    /// Opens the changes sheet, or reads them again in it: the diffs are read
+    /// off the surface's thread, the sheet saying so meanwhile.
+    fn show_changes(&mut self) {
+        let Some(dir) = self.workspace.clone() else { return };
+        self.t.changes = Some(None);
+        let (tx, waker) = (self.commands.clone(), self.waker.clone());
+        thread::spawn(move || {
+            let changes = git::status(&dir).map(|g| g.changes).unwrap_or_default();
+            if tx.send(Command::Update(Update::Diffs(git::diffs(&dir, &changes)))).is_ok()
+                && let Some(waker) = &waker
+            {
+                waker.wake();
             }
         });
     }
@@ -560,7 +664,7 @@ impl Driver {
         }
     }
 
-    fn response(&mut self, call: Call, result: Result<Value, String>, now: Instant) {
+    pub(super) fn response(&mut self, call: Call, result: Result<Value, String>, now: Instant) {
         match (call, result) {
             (Call::Initialize, Ok(result)) => {
                 let caps = &result["agentCapabilities"];
@@ -642,11 +746,28 @@ impl Driver {
                 }
             }
             (Call::Initialize | Call::NewSession, Err(err)) => {
-                self.t.exited(format!("{} could not start a session: {err}", self.info.product), None, now);
+                let product = &self.info.product;
+                let detail = err.to_lowercase().contains("authentication required").then(|| {
+                    format!(
+                        "{product} is not signed in. Start the session again and sand offers to sign it in through sbx \
+                         (it may recreate the sandbox to pick the sign-in up; history is kept)."
+                    )
+                });
+                self.t.exited(format!("{product} could not start a session: {err}"), detail, now);
             }
             (Call::Prompt, Ok(result)) => {
                 let stop = result["stopReason"].as_str();
                 self.t.turn_ended(stop, &result["usage"], now);
+                // ACP can report a model failure as a successful response with a stop reason.
+                let failure = match stop {
+                    Some("max_tokens") => Some("Token limit reached"),
+                    Some("max_turn_requests") => Some("Request limit reached"),
+                    Some("refusal") => Some("The model refused the request"),
+                    _ => None,
+                };
+                if let Some(message) = failure {
+                    self.composer.refuse(message, "error");
+                }
                 if let Some(poke) = &self.usage_poke {
                     poke();
                 }
@@ -663,14 +784,15 @@ impl Driver {
                         self.flush_queue();
                     }
                     Some(reason) => {
-                        self.t.note(format!("{product} stopped ({})", reason.replace('_', " ")), "warning");
+                        if failure.is_none() {
+                            self.t.note(format!("{product} stopped ({})", reason.replace('_', " ")), "warning");
+                        }
                         self.pause_queue();
                     }
                 }
             }
             (Call::Prompt, Err(err)) => {
-                self.t.note(format!("{} failed: {err}", self.info.product), "error");
-                self.t.error(err, None);
+                self.composer.refuse(err, "error");
                 self.t.turn_ended(None, &Value::Null, now);
                 // A forced message waits at the head of the paused queue.
                 if let Some(prompt) = self.forced.take() {
@@ -683,11 +805,11 @@ impl Driver {
             (Call::SetConfig, Ok(result)) => self.t.set_options(&result["configOptions"]),
             (Call::SetModel | Call::SetConfig, Err(err)) => {
                 self.asked_model = None;
-                self.t.error(format!("The setting could not be changed: {err}"), None);
+                self.composer.refuse(format!("The setting could not be changed: {err}"), "error");
             }
             (Call::SetMode, Err(err)) => {
                 self.asked_mode = None;
-                self.t.error(format!("The mode could not be changed: {err}"), None);
+                self.composer.refuse(format!("The mode could not be changed: {err}"), "error");
             }
         }
     }
@@ -727,7 +849,7 @@ impl Driver {
         }
         if !self.composer.images.is_empty() && !self.can_image && self.session.is_some() {
             let product = &self.info.product;
-            self.t.error(format!("{product} does not take images over ACP; remove them to send"), None);
+            self.composer.refuse(format!("{product} does not take images over ACP; remove them to send"), "error");
             return;
         }
         let draft = self.composer.take();
@@ -753,14 +875,7 @@ impl Driver {
     fn ready(&mut self, result: &Value) {
         let modes = &result["modes"];
         if let Some(available) = modes["availableModes"].as_array() {
-            self.t.modes = available
-                .iter()
-                .filter_map(|m| {
-                    let id = m["id"].as_str()?.to_string();
-                    let name = m["name"].as_str().map_or_else(|| id.clone(), str::to_string);
-                    Some(Mode { id, name })
-                })
-                .collect();
+            self.t.modes = available.iter().filter_map(|m| Choice::parse(m, "id")).collect();
         }
         if let Some(mode) = modes["currentModeId"].as_str() {
             self.t.mode = Some(mode.to_string());
@@ -843,15 +958,15 @@ impl Driver {
             }
             Builtin::Fork => self.fork(),
             Builtin::Mount(None) => {
-                self.t.error("Say which directory: /mount <dir>, or <dir>:ro for read-only".to_string(), None);
+                self.composer.refuse("Say which directory: /mount <dir>, or <dir>:ro for read-only", "error");
             }
             Builtin::Mount(Some(dir)) => match &self.approvals {
                 Some(answers) if answers.send(Answered::Mount(dir.clone())).is_ok() => {
                     self.t.entries.push(Entry::Notice(format!("Mounting {dir}…")));
                 }
-                _ => {
-                    self.t.error(format!("sand cannot mount from here; run `sand mount {dir}` on this computer"), None)
-                }
+                _ => self
+                    .composer
+                    .refuse(format!("sand cannot mount from here; run `sand mount {dir}` on this computer"), "error"),
             },
             Builtin::Help => {
                 let agent = self.t.commands.iter().map(|c| format!("/{}", c.name)).collect::<Vec<_>>().join(" ");
@@ -872,7 +987,7 @@ impl Driver {
         self.t.picker = None;
         if !self.can_load && !self.can_resume {
             let product = &self.info.product;
-            self.t.error(format!("{product} cannot resume sessions over ACP"), None);
+            self.composer.refuse(format!("{product} cannot resume sessions over ACP"), "error");
             return;
         }
         self.previous = self.session.replace(session.id.clone());
@@ -888,11 +1003,11 @@ impl Driver {
     fn fork(&mut self) {
         let product = &self.info.product;
         if !self.can_fork {
-            self.t.error(format!("{product} cannot fork sessions over ACP"), None);
+            self.composer.refuse(format!("{product} cannot fork sessions over ACP"), "error");
             return;
         }
         let Some(session) = self.session.clone() else {
-            self.t.error("There is no session to fork yet".to_string(), None);
+            self.composer.refuse("There is no session to fork yet", "error");
             return;
         };
         self.previous = Some(session.clone());
@@ -943,7 +1058,7 @@ impl Driver {
         }
         if !self.composer.images.is_empty() && !self.can_image && self.session.is_some() {
             let product = &self.info.product;
-            self.t.error(format!("{product} does not take images over ACP; remove them to send"), None);
+            self.composer.refuse(format!("{product} does not take images over ACP; remove them to send"), "error");
             return;
         }
         // Pastes' placeholders go as what was pasted; a draft kept keeps them.
@@ -969,8 +1084,10 @@ impl Driver {
                 } else {
                     self.composer.set(&draft);
                     self.composer.images = prompt.images;
-                    self.t
-                        .error(format!("{QUEUE} follow-ups are waiting already; this one stays in the composer"), None);
+                    self.composer.refuse(
+                        format!("{QUEUE} follow-ups are waiting already; this one stays in the composer"),
+                        "warning",
+                    );
                 }
             }
         }
@@ -1004,13 +1121,18 @@ impl Driver {
         match clip {
             Ok(Clip::Text(text)) => self.composer.paste(&text),
             Ok(Clip::Image(..)) if self.composer.images.len() >= MAX_IMAGES => {
-                self.t.error(format!("{MAX_IMAGES} images is as many as one message takes"), None);
+                self.composer.refuse(format!("{MAX_IMAGES} images is as many as one message takes"), "warning");
             }
             Ok(Clip::Image(data, mime)) => {
                 let dims = super::clipboard::png_size(&data);
-                let name = format!("Image {}", self.pasted_count + 1);
                 self.pasted_count += 1;
+                // The lowest number no image in the composer has.
+                let name = (1..)
+                    .map(|n| format!("Image {n}"))
+                    .find(|name| self.composer.images.iter().all(|i| &i.name != name))
+                    .unwrap_or_default();
                 self.composer.images.push(Image {
+                    id: self.pasted_count,
                     data: std::sync::Arc::new(data),
                     mime: mime.to_string(),
                     name,
@@ -1018,7 +1140,7 @@ impl Driver {
                     blob: None,
                 });
             }
-            Err(why) => self.t.entries.push(Entry::Notice(format!("Nothing pasted: {why}"))),
+            Err(why) => self.composer.refuse(format!("Nothing pasted: {why}"), "warning"),
         }
     }
 
@@ -1054,7 +1176,7 @@ impl Driver {
     /// Lists what the sandbox has in `dir` above the workspace, off this
     /// thread, unless it was just listed.
     fn list_above(&mut self, dir: String) {
-        let Some((sbx, sandbox, cwd, mounts)) = self.above_from.clone() else { return };
+        let Some((sbx, sandbox, cwd, mounts)) = self.sandbox_files.clone() else { return };
         if self.above_listed.as_ref().is_some_and(|(d, at)| *d == dir && at.elapsed() < FILES_EVERY) {
             return;
         }
@@ -1139,7 +1261,7 @@ impl Driver {
             return;
         }
         let (choices, current) = self.t.choices(Setting::Model);
-        let active = choices.iter().position(|(value, _)| Some(value) == current.as_ref()).unwrap_or(0);
+        let active = choices.iter().position(|c| Some(c.id.as_str()) == current).unwrap_or(0);
         self.t.model_menu = Some(ModelMenu { query: String::new(), active });
     }
 
@@ -1148,6 +1270,15 @@ impl Driver {
     fn model_menu_key(&mut self, key: &Key) {
         let matches = self.t.model_matches();
         let count = matches.len();
+        if key.is("enter") || key.is("tab") {
+            let active = self.t.model_menu.as_ref().map_or(0, |menu| menu.active);
+            let picked = matches.get(active.min(count.saturating_sub(1))).map(|m| m.id.clone());
+            self.t.model_menu = None;
+            if let Some(value) = picked {
+                self.pick(Setting::Model, &value);
+            }
+            return;
+        }
         let Some(menu) = self.t.model_menu.as_mut() else { return };
         if key.is("escape") || key.is("ctrl+c") {
             self.t.model_menu = None;
@@ -1155,12 +1286,6 @@ impl Driver {
             menu.active = (menu.active + count - 1) % count;
         } else if key.is("down") && count > 0 {
             menu.active = (menu.active + 1) % count;
-        } else if key.is("enter") || key.is("tab") {
-            let picked = matches.into_iter().nth(menu.active.min(count.saturating_sub(1))).map(|(value, _)| value);
-            self.t.model_menu = None;
-            if let Some(value) = picked {
-                self.pick(Setting::Model, &value);
-            }
         } else if key.is("backspace") {
             menu.query.pop();
             menu.active = 0;
@@ -1222,6 +1347,31 @@ impl Driver {
     }
 
     pub fn msg(&mut self, msg: Msg) {
+        self.apply_msg(msg);
+        // A refusal goes once what it was about changed.
+        self.composer.settle_alert();
+    }
+
+    fn apply_msg(&mut self, msg: Msg) {
+        // Tern runs the panel's `outside` only for presses outside the
+        // composer: any other control the person uses, a chip of the bar
+        // included, closes it here, so what that control opens shows. The
+        // panel's own choices, and typing, leave it open.
+        if self.t.access
+            && !matches!(
+                msg,
+                Msg::AccessMenu(_) | Msg::HostAccess(_) | Msg::Pick(Setting::Mode, _) | Msg::Edit { .. } | Msg::Focus
+            )
+        {
+            self.t.access = false;
+        }
+        if !matches!(msg, Msg::ModelMenu(_) | Msg::Pick(Setting::Effort, _) | Msg::Edit { .. }) {
+            self.t.model_menu = None;
+        }
+        // So does the efforts' panel; a pick in it closes it too.
+        if self.t.effort_menu && !matches!(msg, Msg::EffortMenu(_) | Msg::Edit { .. } | Msg::Focus) {
+            self.t.effort_menu = false;
+        }
         match msg {
             // Tern's own send runs what the composer would: a command, or a prompt.
             Msg::Send(text) => {
@@ -1241,12 +1391,7 @@ impl Driver {
                 self.t.folds.insert(key, collapsed);
             }
             Msg::Choose(choice) => self.choose(Some(choice)),
-            Msg::Pick(setting, value) => {
-                if setting == Setting::Model {
-                    self.t.model_menu = None;
-                }
-                self.pick(setting, &value);
-            }
+            Msg::Pick(setting, value) => self.pick(setting, &value),
             Msg::ModelMenu(open) => self.open_model_menu(open),
             Msg::Complete(index) => self.accept(index, true),
             Msg::Session(item) => {
@@ -1290,6 +1435,9 @@ impl Driver {
                 self.t.queue_paused = false;
             }
             Msg::DismissNotes => self.t.notes.clear(),
+            Msg::DismissAlert => self.composer.dismiss_alert(),
+            Msg::DismissFailure if self.t.turn == Turn::Exited => self.quit(),
+            Msg::DismissFailure => self.t.failure = None,
             Msg::OfferImage => crate::update::offer_again(),
             Msg::SeenNotices(seen) => {
                 for key in seen {
@@ -1311,22 +1459,29 @@ impl Driver {
                         blocked.sent = true;
                     }
                 }
-                _ => self.t.error(
+                _ => self.composer.refuse(
                     format!(
                         "sand cannot change the network policy from here; allow {host} with `sbx policy allow network`"
                     ),
-                    None,
+                    "error",
                 ),
             },
             Msg::DismissHost(host) => self.t.blocked.retain(|b| b.host != host),
-            Msg::AutoApprove => {
-                let on = !self.t.auto_approve;
-                crate::network::set_auto_approve(on);
-                self.t.auto_approve = on;
-                let said = match (on, self.t.auto_in_pane) {
-                    (true, true) => AUTO_ON_PANE,
-                    (true, false) => AUTO_ON,
-                    (false, _) => "Host actions ask first again",
+            Msg::HostAccess(access) => {
+                if self.t.auto_approve.then_some(self.t.auto_in_pane) == access {
+                    return;
+                }
+                // Kept in the sandbox's record, for its next sessions too.
+                match access {
+                    Some(in_pane) => crate::network::approve_all(in_pane),
+                    None => crate::network::set_auto_approve(false),
+                }
+                self.t.auto_approve = access.is_some();
+                self.t.auto_in_pane = access.unwrap_or(self.t.auto_in_pane);
+                let said = match access {
+                    Some(true) => AUTO_ON_PANE,
+                    Some(false) => AUTO_ON,
+                    None => "Host actions ask first again",
                 };
                 self.t.entries.push(Entry::Notice(said.to_string()));
             }
@@ -1360,13 +1515,25 @@ impl Driver {
                     self.resume(session);
                 }
             }
-            Msg::RemoveImage(index) => {
-                if index < self.composer.images.len() {
-                    self.composer.images.remove(index);
+            // By id, so a `remove` that comes twice takes out only its own image.
+            Msg::RemoveImage(id) => self.composer.images.retain(|i| i.id != id),
+            Msg::PreviewImage(image) => self.t.preview = Some(image),
+            Msg::ClosePreview => self.t.preview = None,
+            Msg::ShowChanges => self.show_changes(),
+            Msg::CloseChanges => self.t.changes = None,
+            Msg::AccessMenu(open) => self.t.access = open,
+            Msg::EffortMenu(open) => self.t.effort_menu = open,
+            Msg::ShowUsage => {
+                self.t.usage = true;
+                // Opening the panel and clicking Refresh both request fresh data.
+                if let Some(poke) = &self.usage_poke {
+                    poke();
+                }
+                if let Some(ask) = &self.activity_ask {
+                    ask();
                 }
             }
-            Msg::PreviewImage(image) => self.t.preview = Some(*image),
-            Msg::ClosePreview => self.t.preview = None,
+            Msg::CloseUsage => self.t.usage = false,
             Msg::Suggest(prompt) => {
                 self.composer.set(&prompt);
                 self.submit();
@@ -1376,6 +1543,12 @@ impl Driver {
     }
 
     pub fn key(&mut self, key: &Key) {
+        self.apply_key(key);
+        // A refusal goes once what it was about changed.
+        self.composer.settle_alert();
+    }
+
+    fn apply_key(&mut self, key: &Key) {
         // Any other key takes back a first press of the exit keys.
         if !is_interrupt(key) && !key.is("ctrl+d") {
             self.t.exit_armed = None;
@@ -1384,6 +1557,30 @@ impl Driver {
         if self.t.preview.is_some() && !is_interrupt(key) && !key.is("ctrl+d") {
             if key.is("escape") || key.is("enter") {
                 self.t.preview = None;
+            }
+            return;
+        }
+        // So is the changes sheet.
+        if self.t.changes.is_some() && !is_interrupt(key) && !key.is("ctrl+d") {
+            if key.is("escape") {
+                self.t.changes = None;
+            }
+            return;
+        }
+        // The permissions' panel takes only Esc: the keys still type.
+        if self.t.access && key.is("escape") {
+            self.t.access = false;
+            return;
+        }
+        // So does the efforts' panel.
+        if self.t.effort_menu && key.is("escape") {
+            self.t.effort_menu = false;
+            return;
+        }
+        // So is the usage panel.
+        if self.t.usage && !is_interrupt(key) && !key.is("ctrl+d") {
+            if key.is("escape") {
+                self.t.usage = false;
             }
             return;
         }
@@ -1532,24 +1729,6 @@ fn log_tail(path: Option<&Path>) -> Option<String> {
     (!tail.is_empty()).then_some(tail)
 }
 
-/// The branch checked out in `dir` (or the commit, detached), as the status line shows it.
-fn branch(dir: &Path) -> Option<String> {
-    let git = |args: &[&str]| {
-        let out = std::process::Command::new("git")
-            .arg("--no-optional-locks")
-            .arg("-C")
-            .arg(dir)
-            .args(args)
-            .stdin(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .output()
-            .ok()?;
-        let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        (out.status.success() && !text.is_empty()).then_some(text)
-    };
-    git(&["symbolic-ref", "--quiet", "--short", "HEAD"]).or_else(|| git(&["rev-parse", "--short", "HEAD"]))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1580,7 +1759,7 @@ mod tests {
             d.key(&Key { text: Some(ch.into()), ..Key::named(ch.to_lowercase()) });
         }
         assert_eq!(d.t.model_menu.as_ref().map(|m| m.query.as_str()), Some("Ha"));
-        assert_eq!(d.t.model_matches(), vec![("haiku".to_string(), "Haiku 5.5".to_string())]);
+        assert_eq!(d.t.model_matches().iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["haiku"]);
         assert!(d.composer.is_empty());
         d.key(&Key::named("backspace"));
         d.key(&Key::named("backspace"));
@@ -1589,7 +1768,7 @@ mod tests {
         for ch in ["5", " ", "s", "o"] {
             d.key(&Key { text: Some(ch.into()), ..Key::named(if ch == " " { "space" } else { ch }) });
         }
-        assert_eq!(d.t.model_matches(), vec![("sonnet".to_string(), "Sonnet 5.5".to_string())]);
+        assert_eq!(d.t.model_matches().iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["sonnet"]);
         d.key(&Key::named("escape"));
         assert!(d.t.model_menu.is_none());
         // Enter picks and closes; the keys are the composer's again.
@@ -1848,11 +2027,14 @@ mod tests {
     fn allow_all_approves_waiting_host_actions_and_the_toggle_flips_it() {
         let mut d = idle();
         assert!(!d.t.auto_approve, "off at first");
-        // The toggle is there from the start: it turns approving on, and off again.
-        d.msg(Msg::AutoApprove);
-        assert!(d.t.auto_approve && crate::network::auto_approve());
-        d.msg(Msg::AutoApprove);
+        // The permissions' menu is there from the start: it turns approving on, and off again.
+        d.msg(Msg::HostAccess(Some(false)));
+        assert!(d.t.auto_approve && !d.t.auto_in_pane && crate::network::auto_approve());
+        d.msg(Msg::HostAccess(None));
         assert!(!d.t.auto_approve && !crate::network::auto_approve());
+        let notices = d.t.entries.len();
+        d.msg(Msg::HostAccess(None));
+        assert_eq!(d.t.entries.len(), notices, "picking what it is says nothing");
         let mut replies = Vec::new();
         for ask in [
             "Sandbox 'x' asks to mount a directory:\n\n/src/lib\n\nMount it?",
@@ -1872,8 +2054,8 @@ mod tests {
         assert_eq!(d.t.confirms.len(), 1);
         assert!(d.t.auto_approve);
         assert!(crate::network::auto_approve());
-        d.msg(Msg::AutoApprove);
-        assert!(!d.t.auto_approve, "the toggle turns it off");
+        d.msg(Msg::HostAccess(None));
+        assert!(!d.t.auto_approve, "the menu turns it off");
         assert!(!crate::network::auto_approve());
 
         // Allow all in pane: commands, and the reads waiting, answered "in pane".
@@ -1891,9 +2073,11 @@ mod tests {
         assert_eq!(replies[1].try_recv().unwrap(), ConfirmAnswer::AllowInPane, "the waiting host action too");
         assert!(d.t.auto_approve && d.t.auto_in_pane);
         assert!(crate::network::auto_approve() && crate::network::auto_in_pane());
-        d.msg(Msg::AutoApprove);
-        d.msg(Msg::AutoApprove);
-        assert!(crate::network::auto_approve() && crate::network::auto_in_pane(), "off and on again: still in pane");
+        d.msg(Msg::HostAccess(None));
+        d.msg(Msg::HostAccess(Some(false)));
+        assert!(crate::network::auto_approve() && !crate::network::auto_in_pane(), "in the background, as picked");
+        d.msg(Msg::HostAccess(Some(true)));
+        assert!(d.t.auto_in_pane && crate::network::auto_in_pane());
         crate::network::set_auto_approve(false);
     }
 
@@ -1945,7 +2129,9 @@ mod tests {
         assert!(d.agent_notes[0].contains("allowed pypi.org"), "the agent hears with the next message");
         let failed = Outcome { ok: false, allowed: false, message: "evil.test: sbx refused: no".into(), text: None };
         d.command(Command::Told(Asked::Host("evil.test".into()), failed));
-        assert!(matches!(d.t.entries.last(), Some(Entry::Error { .. })));
+        assert_eq!(d.t.failure.as_ref().unwrap().message, "evil.test: sbx refused: no");
+        d.msg(Msg::DismissFailure);
+        assert!(d.t.failure.is_none());
         assert_eq!(d.agent_notes.len(), 1, "a host that stays blocked needs no word to the agent");
 
         let mounted =
@@ -1962,7 +2148,8 @@ mod tests {
         assert!(matches!(d.t.entries.last(), Some(Entry::Notice(t)) if t == "Mounting ~/notes:ro…"));
         d.composer.set("/mount");
         d.key(&Key::named("enter"));
-        assert!(matches!(d.t.entries.last(), Some(Entry::Error { .. })));
+        assert!(d.composer.alert().is_some_and(|a| a.text.starts_with("Say which directory")), "said in the composer");
+        assert!(matches!(d.t.entries.last(), Some(Entry::Notice(_))), "not in the chat");
         assert_eq!(d.agent_notes[2], "[sand] The directory ~/x was not mounted: mounting /h/x: declined on the host.");
     }
 
@@ -1975,7 +2162,7 @@ mod tests {
         assert_eq!(d.composer.images.len(), 1);
         assert_eq!((d.composer.images[0].name.as_str(), d.composer.images[0].dims), ("Image 1", Some((640, 480))));
         d.command(Command::Pasted(Err("the clipboard is empty".into())));
-        assert!(matches!(d.t.entries.last(), Some(Entry::Notice(t)) if t.contains("empty")));
+        assert!(d.composer.alert().is_some_and(|a| a.text.contains("empty") && a.tone == "warning"));
         // Text on the clipboard pastes as text, beside the image.
         d.command(Command::Pasted(Ok(Clip::Text("hi\r\n".into()))));
         assert_eq!((d.composer.draft.as_str(), d.composer.images.len()), ("hi\n", 1));
@@ -1991,22 +2178,166 @@ mod tests {
         d.composer.insert("look");
         d.key(&Key::named("enter"));
         assert_eq!((d.composer.images.len(), d.composer.draft.as_str()), (1, "look"));
-        d.msg(Msg::RemoveImage(0));
+        let id = d.composer.images[0].id;
+        d.msg(Msg::RemoveImage(id));
         assert!(d.composer.images.is_empty());
+
+        // Removing one of two takes only that one, even sent twice, and a
+        // new paste takes the lowest free number.
+        let mut d = working();
+        for _ in 0..2 {
+            d.command(Command::Pasted(Ok(Clip::Image(b"png!".to_vec(), "image/png"))));
+        }
+        let first = d.composer.images[0].id;
+        d.msg(Msg::RemoveImage(first));
+        d.msg(Msg::RemoveImage(first));
+        let names = |d: &Driver| d.composer.images.iter().map(|i| i.name.clone()).collect::<Vec<_>>();
+        assert_eq!(names(&d), ["Image 2"]);
+        d.command(Command::Pasted(Ok(Clip::Image(b"png!".to_vec(), "image/png"))));
+        assert_eq!(names(&d), ["Image 2", "Image 1"]);
+        assert_ne!(d.composer.images[1].id, first, "a new id, so Tern keeps nothing of the removed chip's");
 
         // A preview opens over the session, takes the keys, and Esc closes it.
         let mut d = working();
         d.command(Command::Pasted(Ok(Clip::Image(b"png!".to_vec(), "image/png"))));
-        d.msg(Msg::PreviewImage(Box::new(d.composer.images[0].clone())));
+        let preview = Msg::PreviewImage(super::super::images::Preview {
+            name: d.composer.images[0].name.clone(),
+            blob: "test".into(),
+            dims: None,
+        });
+        d.msg(preview.clone());
         assert!(d.t.preview.is_some());
         d.composer.insert("look");
         d.key(&Key::named("enter"));
         assert_eq!((d.t.preview.is_none(), d.composer.draft.as_str()), (true, "look"), "Enter closes, not sends");
-        d.msg(Msg::PreviewImage(Box::new(d.composer.images[0].clone())));
+        d.msg(preview);
         d.key(&Key::named("escape"));
         assert!(d.t.preview.is_none());
     }
 
+    #[test]
+    fn the_permissions_panel_closes_on_esc_and_leaves_the_typing_alone() {
+        let mut d = working();
+        d.msg(Msg::AccessMenu(true));
+        d.key(&Key { text: Some("x".into()), ..Key::named("x") });
+        assert_eq!((d.t.access, d.composer.draft.as_str()), (true, "x"), "the keys still type");
+        d.msg(Msg::HostAccess(Some(true)));
+        assert!(d.t.access && d.t.auto_approve, "open while both are set");
+        d.key(&Key::named("escape"));
+        assert!(!d.t.access);
+        d.msg(Msg::HostAccess(None));
+    }
+
+    #[test]
+    fn the_efforts_panel_closes_on_a_pick_esc_or_another_control() {
+        let mut d = working();
+        d.msg(Msg::EffortMenu(true));
+        d.msg(Msg::Pick(Setting::Effort, "high".into()));
+        assert!(!d.t.effort_menu, "a pick closes it");
+        d.msg(Msg::EffortMenu(true));
+        d.key(&Key::named("escape"));
+        assert!(!d.t.effort_menu);
+        d.msg(Msg::EffortMenu(true));
+        d.msg(Msg::AccessMenu(true));
+        assert!(!d.t.effort_menu && d.t.access, "one panel at a time");
+        d.msg(Msg::EffortMenu(true));
+        assert!(d.t.effort_menu && !d.t.access);
+    }
+
+    #[test]
+    fn another_control_of_the_composer_closes_the_permissions_panel() {
+        let mut d = working();
+        d.msg(Msg::AccessMenu(true));
+        d.msg(Msg::Pick(Setting::Mode, "default".into()));
+        assert!(d.t.access, "its own choices keep it open");
+        // A chip of the bar: Tern sends no `outside` for it, but what it opens shows.
+        d.msg(Msg::ShowUsage);
+        assert!(!d.t.access && d.t.usage);
+        d.msg(Msg::CloseUsage);
+        d.msg(Msg::AccessMenu(true));
+        d.msg(Msg::ModelMenu(true));
+        assert!(!d.t.access);
+        // A menu of the bar opening says so with its toggle.
+        d.msg(Msg::AccessMenu(true));
+        d.msg(Msg::AccessMenu(false));
+        assert!(!d.t.access);
+    }
+
+    #[test]
+    fn opening_the_usage_panel_asks_for_the_activity_which_it_then_shows() {
+        let mut d = working();
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = Arc::clone(&asked);
+        d.activity_ask = Some(Box::new(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+        }));
+        let poked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = Arc::clone(&poked);
+        d.usage_poke = Some(Box::new(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+        }));
+        d.msg(Msg::ShowUsage);
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+        assert_eq!(d.t.activity_updated_at, None);
+        let activity = crate::activity::Activity { today: 7, days: vec![] };
+        d.update(Update::Activity(activity.clone()));
+        let updated = d.t.activity_updated_at.unwrap();
+        d.msg(Msg::ShowUsage); // Refresh while the panel is open.
+        assert_eq!(asked.load(Ordering::SeqCst), 2);
+        assert_eq!(poked.load(Ordering::SeqCst), 2);
+        assert!(d.t.usage);
+        assert_eq!(d.t.activity_updated_at, Some(updated));
+        assert_eq!(d.t.activity, Some(activity));
+    }
+
+    #[test]
+    fn the_usage_panel_takes_the_keys_until_esc() {
+        let mut d = working();
+        d.composer.insert("x");
+        d.msg(Msg::ShowUsage);
+        assert!(d.t.usage);
+        d.key(&Key::named("enter"));
+        assert_eq!((d.t.usage, d.composer.draft.as_str()), (true, "x"), "Enter neither closes nor sends");
+        d.key(&Key::named("escape"));
+        assert_eq!((d.t.usage, d.composer.draft.as_str()), (false, "x"));
+        d.msg(Msg::ShowUsage);
+        d.msg(Msg::CloseUsage);
+        assert!(!d.t.usage);
+    }
+
+    #[test]
+    fn tern_showing_the_checkout_stops_the_probes_reading_it_only_for_the_workspace() {
+        let checkout =
+            |shown: bool| Event::Checkout(serde_json::from_value(serde_json::json!({"shown": shown})).unwrap());
+        let mut d = working();
+        assert!(d.event(&checkout(true), "s1"));
+        assert!(d.info.checkout_shown);
+        assert!(!d.tern_checkout.load(Ordering::Relaxed), "started elsewhere: Tern's checkout is not the workspace's");
+        d.info.tern_chips = true;
+        d.event(&checkout(true), "s1");
+        assert!(d.tern_checkout.load(Ordering::Relaxed));
+        d.event(&checkout(false), "s1");
+        assert!(!d.info.checkout_shown && !d.tern_checkout.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn the_changes_sheet_is_read_off_the_thread_and_esc_closes_it() {
+        let mut d = working();
+        // No workspace: nothing to open.
+        d.msg(Msg::ShowChanges);
+        assert!(d.t.changes.is_none());
+        d.workspace = Some(std::env::temp_dir());
+        d.msg(Msg::ShowChanges);
+        assert_eq!(d.t.changes, Some(None), "reading");
+        d.update(Update::Diffs(Vec::new()));
+        assert_eq!(d.t.changes, Some(Some(Vec::new())));
+        d.composer.insert("x");
+        d.key(&Key::named("escape"));
+        assert_eq!((d.t.changes.is_none(), d.composer.draft.as_str()), (true, "x"));
+        // Diffs arriving after it closed open nothing.
+        d.update(Update::Diffs(Vec::new()));
+        assert!(d.t.changes.is_none());
+    }
     #[test]
     fn force_send_stops_the_turn_and_goes_first() {
         let mut d = working();
@@ -2037,10 +2368,64 @@ mod tests {
     }
 
     #[test]
+    fn model_failures_appear_only_in_the_composer() {
+        for (stop, message) in [
+            (None, "Usage limit exceeded"),
+            (Some("max_tokens"), "Token limit reached"),
+            (Some("max_turn_requests"), "Request limit reached"),
+            (Some("refusal"), "The model refused the request"),
+        ] {
+            let mut d = working();
+            type_and_send(&mut d, "go");
+            d.t.hidden = true;
+            d.composer.set("next draft");
+            match stop {
+                Some(reason) => end_turn(&mut d, reason),
+                None => d.response(Call::Prompt, Err(message.into()), Instant::now()),
+            }
+            let alert = d.composer.alert().unwrap();
+            assert_eq!((alert.text.as_str(), alert.tone), (message, "error"));
+            assert!(d.t.notes.is_empty());
+            assert!(d.t.failure.is_none());
+            assert!(matches!(d.t.entries.last(), Some(Entry::TurnEnd(usage)) if usage.stopped.is_none()));
+            assert_eq!(d.t.turn, Turn::Idle);
+            d.msg(Msg::DismissAlert);
+            assert!(d.composer.alert().is_none());
+            assert_eq!(d.composer.draft, "next draft");
+        }
+    }
+
+    #[test]
+    fn a_refusal_shows_in_the_composer_until_what_it_was_about_changes() {
+        let mut d = working();
+        d.can_image = true;
+        for _ in 0..=MAX_IMAGES {
+            d.command(Command::Pasted(Ok(Clip::Image(b"png!".to_vec(), "image/png"))));
+        }
+        let entries = d.t.entries.len();
+        assert!(d.composer.alert().is_some_and(|a| a.text.contains("as many as one message takes")));
+        // The same refusal again stays one; nothing goes into the chat.
+        d.command(Command::Pasted(Ok(Clip::Image(b"png!".to_vec(), "image/png"))));
+        assert_eq!(d.t.entries.len(), entries);
+        // Taking out an image answers it.
+        let id = d.composer.images[0].id;
+        d.msg(Msg::RemoveImage(id));
+        assert!(d.composer.alert().is_none());
+
+        // Typing puts it away too, and so does its ✕.
+        d.command(Command::Pasted(Err("the clipboard is empty".into())));
+        d.msg(Msg::Edit { from: 0, to: 0, text: "x".into(), cursor: 1, len: 0 });
+        assert!(d.composer.alert().is_none());
+        d.command(Command::Pasted(Err("the clipboard is empty".into())));
+        d.msg(Msg::DismissAlert);
+        assert!(d.composer.alert().is_none());
+    }
+
+    #[test]
     fn fork_goes_on_in_a_copy_and_keeps_the_conversation() {
         let mut d = working();
         type_and_send(&mut d, "/fork");
-        assert!(matches!(d.t.entries.last(), Some(Entry::Error { .. })), "only an agent that can fork");
+        assert!(d.composer.alert().is_some_and(|a| a.text.contains("cannot fork")), "only an agent that can fork");
         assert_eq!(d.session.as_deref(), Some("S"));
 
         d.can_fork = true;
