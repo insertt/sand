@@ -28,6 +28,7 @@ mod status;
 mod sync;
 mod template;
 mod tern;
+mod transcript;
 mod update;
 mod usage;
 mod vertex;
@@ -64,6 +65,10 @@ fn dispatch(cli: Cli, native_default: &mut bool) -> Result<i32> {
     match cli.command {
         None => {
             let code = session::run(cli.run, &dirs, &config)?;
+            // The person chose to continue a session of another harness in that harness.
+            if let Some(switch) = native::switch_requested() {
+                return session::switch(switch, &dirs);
+            }
             // The person chose to restart on a newer nightly image the session downloaded.
             match update::restart_requested() {
                 Some(digest) => update::restart(&digest),
@@ -71,6 +76,7 @@ fn dispatch(cli: Cli, native_default: &mut bool) -> Result<i32> {
             }
         }
         Some(Command::Status(args)) => status::status(args, &dirs, &config),
+        Some(Command::Sessions(args)) => transcript::list(args, &dirs, &config),
         Some(Command::Allow(args)) => policy::allow(args, &dirs, &config),
         Some(Command::Mount(args)) => session::change_mounts(args, true, &dirs, &config),
         Some(Command::Umount(args)) => session::change_mounts(args, false, &dirs, &config),

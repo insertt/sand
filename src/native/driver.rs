@@ -110,6 +110,14 @@ pub struct Driver {
     can_fork: bool,
     /// The session to go back to if resuming (or forking) another fails.
     previous: Option<String>,
+    /// What `--from` asked for: a session of this agent to resume, and a
+    /// prompt that carries one over from its transcript, sent with the
+    /// first new session (also when resuming fails).
+    start_resume: Option<(String, Option<String>)>,
+    start_prompt: Option<String>,
+    /// Where the other harnesses' sessions are found, and those found.
+    others: Option<super::Others>,
+    discovered: Vec<crate::transcript::Session>,
     /// Where the answer to the question on screen goes.
     reply: Option<Sender<Option<usize>>>,
     /// Commands, for the probes started with the chat.
@@ -177,6 +185,10 @@ impl Driver {
             can_resume: false,
             can_fork: false,
             previous: None,
+            start_resume: None,
+            start_prompt: None,
+            others: None,
+            discovered: Vec::new(),
             reply: None,
             commands,
             waker,
@@ -407,6 +419,10 @@ impl Driver {
             }
             Command::Close => self.closed = true,
             Command::Quit => self.quit(),
+            Command::Discovered(sessions) => {
+                self.discovered = sessions;
+                self.merge_discovered();
+            }
             Command::Confirm { ask, reply } => {
                 let first = ask.question.lines().next().unwrap_or_default().to_string();
                 self.t.note(first, "warning");
@@ -486,7 +502,13 @@ impl Driver {
             mounts,
             usage_poke,
             activity_ask,
+            first_prompt,
+            resume,
+            others,
         } = spec;
+        self.start_prompt = first_prompt;
+        self.start_resume = resume;
+        self.others = others;
         self.workspace = workspace.clone();
         self.mounts = mounts();
         self.sandbox_files = Some((sbx.clone(), sandbox.clone(), cwd.clone(), mounts));
@@ -679,15 +701,17 @@ impl Driver {
                 if let Some(client) = self.client() {
                     client.system_prompt = system_prompt;
                 }
-                let cwd = self.agent.as_ref().map(|a| a.cwd.clone()).unwrap_or_default();
-                let sent = self.client().map(|c| c.new_session(&cwd));
-                self.check(sent);
+                match self.start_resume.take().filter(|_| self.can_load || self.can_resume) {
+                    Some((id, title)) => self.resume(SessionEntry { id, title, ..SessionEntry::default() }),
+                    None => self.start_new_session(),
+                }
             }
             (Call::NewSession, Ok(result)) => {
                 self.session = result["sessionId"].as_str().map(str::to_string);
                 self.ready(&result);
             }
             (Call::LoadSession | Call::ResumeSession, Ok(result)) => {
+                self.start_prompt = None;
                 let title = self.t.resuming.take().unwrap_or_default();
                 self.t.entries.push(Entry::Resumed(title));
                 self.ready(&result);
@@ -696,7 +720,13 @@ impl Driver {
                 self.t.resuming = None;
                 self.session = self.previous.take();
                 self.t.error(format!("The session could not be resumed: {err}"), None);
-                self.t.turn = Turn::Idle;
+                // Resuming was how the chat started (`--from`): it starts anew, from the transcript.
+                if self.session.is_none() {
+                    self.t.turn = Turn::Starting;
+                    self.start_new_session();
+                } else {
+                    self.t.turn = Turn::Idle;
+                }
             }
             (Call::ForkSession, Ok(result)) => {
                 let original = self.previous.take().unwrap_or_default();
@@ -735,6 +765,7 @@ impl Driver {
                             .as_array()
                             .map(|all| all.iter().filter_map(SessionEntry::parse).collect())
                             .unwrap_or_default();
+                        self.merge_discovered();
                     }
                     Err(err) => {
                         let product = &self.info.product;
@@ -943,8 +974,9 @@ impl Driver {
                 let cwd = self.cwd();
                 let sent = self.client().map(|c| c.list_sessions(&cwd));
                 self.check(sent);
+                self.discover();
             }
-            Builtin::Resume(Some(id)) => self.resume(SessionEntry { id, title: None, cwd: None, updated: None }),
+            Builtin::Resume(Some(id)) => self.resume(SessionEntry { id, ..SessionEntry::default() }),
             Builtin::New => {
                 self.t.reset_conversation();
                 self.session = None;
@@ -982,6 +1014,10 @@ impl Driver {
     /// Leaves this session for `session`, which the agent loads (replaying
     /// its conversation) or resumes.
     fn resume(&mut self, session: SessionEntry) {
+        // Another harness's session: this agent continues it from its transcript.
+        if session.harness.is_some() {
+            return self.carry(&session);
+        }
         self.t.picker = None;
         if !self.can_load && !self.can_resume {
             let product = &self.info.product;
@@ -995,6 +1031,115 @@ impl Driver {
         let (cwd, load) = (session.cwd.unwrap_or_else(|| self.cwd()), self.can_load);
         let sent = self.client().map(|c| c.open_session(&session.id, &cwd, load));
         self.check(sent);
+    }
+
+    /// Starts a new session, sending the prompt `--from` left for it first.
+    fn start_new_session(&mut self) {
+        if let Some(text) = self.start_prompt.take() {
+            self.t.queue.insert(0, Prompt { text, ..Prompt::default() });
+        }
+        let cwd = self.cwd();
+        let sent = self.client().map(|c| c.new_session(&cwd));
+        self.check(sent);
+    }
+
+    /// Looks for the other harnesses' sessions, off the surface's thread.
+    fn discover(&self) {
+        let Some(others) = self.others.clone() else { return };
+        let (tx, waker) = (self.commands.clone(), self.waker.clone());
+        thread::spawn(move || {
+            if tx.send(Command::Discovered(others.finder.sessions())).is_ok()
+                && let Some(waker) = &waker
+            {
+                waker.wake();
+            }
+        });
+    }
+
+    /// Adds what the transcripts say to the picker, once the agent has listed
+    /// its own sessions: the model each last used, and the sessions of the
+    /// other harnesses in this workspace.
+    fn merge_discovered(&mut self) {
+        let harness = self.info.harness.clone();
+        let mut places = vec![self.cwd()];
+        places.extend(self.workspace.as_ref().map(|w| crate::paths::container_path(&w.to_string_lossy())));
+        places.retain(|p| !p.is_empty());
+        let Some(picker) = self.t.picker.as_mut().filter(|p| !p.loading) else { return };
+        for entry in picker.sessions.iter_mut().filter(|s| s.harness.is_none() && s.model.is_none()) {
+            entry.model = self
+                .discovered
+                .iter()
+                .find(|d| d.kind.harness() == harness && d.id == entry.id)
+                .and_then(|d| d.model.clone());
+        }
+        for found in &self.discovered {
+            let kind = found.kind.harness();
+            let listed = picker.sessions.iter().any(|s| s.id == found.id && s.harness.as_deref() == Some(kind));
+            if kind == harness || listed || !places.iter().any(|p| found.in_workspace(p)) {
+                continue;
+            }
+            picker.sessions.push(SessionEntry {
+                id: found.id.clone(),
+                title: found.title.clone(),
+                cwd: found.cwd.clone(),
+                updated: Some(crate::transcript::iso(found.updated)),
+                model: found.model.clone(),
+                harness: Some(kind.to_string()),
+            });
+        }
+        picker.sort_newest_first();
+    }
+
+    /// The transcript behind another harness's session in the picker.
+    fn found(&self, session: &SessionEntry) -> Option<crate::transcript::Session> {
+        let harness = session.harness.as_deref()?;
+        self.discovered.iter().find(|d| d.kind.harness() == harness && d.id == session.id).cloned()
+    }
+
+    /// Continues another harness's session in this agent: a new session that
+    /// starts by reading its transcript, as `--from` does.
+    fn carry(&mut self, session: &SessionEntry) {
+        let staged = match (self.found(session), &self.others) {
+            (Some(found), Some(others)) => crate::transcript::stage(&found, &others.runtime, &others.sandbox_home)
+                .map(|prompt| (found.label(), prompt))
+                .map_err(|err| format!("{err:#}")),
+            _ => Err("sand no longer finds that session's transcript".to_string()),
+        };
+        match staged {
+            Ok((label, prompt)) => {
+                self.t.picker = None;
+                self.t.reset_conversation();
+                self.t.entries.push(Entry::Notice(format!("Continuing {label} here, from its transcript")));
+                self.session = None;
+                self.t.turn = Turn::Starting;
+                self.start_prompt = Some(prompt);
+                self.start_new_session();
+            }
+            Err(err) => {
+                if let Some(picker) = self.t.picker.as_mut() {
+                    picker.error = Some(err);
+                }
+            }
+        }
+    }
+
+    /// Continues another harness's session in that harness: the chat ends and
+    /// sand starts again with it, in its sandbox, resuming the session.
+    fn switch(&mut self, session: &SessionEntry) {
+        let Some(found) = self.found(session) else {
+            if let Some(picker) = self.t.picker.as_mut() {
+                picker.error = Some("sand no longer finds that session's transcript".to_string());
+            }
+            return;
+        };
+        super::request_switch(super::Switch {
+            harness: found.kind.harness().to_string(),
+            sandbox: found.sandbox.clone(),
+            session: found.id.clone(),
+            workspace: self.workspace.clone(),
+        });
+        self.t.picker = None;
+        self.quit();
     }
 
     /// Goes on in a copy of this session, its conversation kept on screen.
@@ -1226,6 +1371,10 @@ impl Driver {
             if let Some(session) = picker.chosen().cloned() {
                 self.resume(session);
             }
+        } else if key.is("tab") {
+            if let Some(session) = picker.chosen().filter(|s| s.harness.is_some()).cloned() {
+                self.switch(&session);
+            }
         } else if key.is("backspace") {
             picker.query.pop();
             picker.selected = 0;
@@ -1419,6 +1568,11 @@ impl Driver {
             Msg::ResumeChosen => {
                 if let Some(session) = self.t.picker.as_ref().and_then(SessionPicker::chosen).cloned() {
                     self.resume(session);
+                }
+            }
+            Msg::SwitchChosen => {
+                if let Some(session) = self.t.picker.as_ref().and_then(SessionPicker::chosen).cloned() {
+                    self.switch(&session);
                 }
             }
             Msg::ClosePicker => self.t.picker = None,
@@ -2467,6 +2621,127 @@ mod tests {
         d.command(Command::Pasted(Err("the clipboard is empty".into())));
         d.msg(Msg::DismissAlert);
         assert!(d.composer.alert().is_none());
+    }
+
+    /// A Codex session of the workspace, its rollout in `dir`.
+    fn codex_session(dir: &Path) -> crate::transcript::Session {
+        let file = dir.join("rollout.jsonl");
+        let lines = [
+            serde_json::json!({"type": "session_meta", "payload": {"id": "0199-codex", "cwd": "/w"}}),
+            serde_json::json!({"type": "turn_context", "payload": {"model": "astra"}}),
+            serde_json::json!({"type": "event_msg", "payload": {"type": "user_message", "message": "fix the login"}}),
+        ];
+        fs::write(&file, lines.iter().map(|l| format!("{l}\n")).collect::<String>()).unwrap();
+        crate::transcript::Session {
+            kind: crate::transcript::Kind::Codex,
+            id: "0199-codex".into(),
+            cwd: Some("/w".into()),
+            title: Some("fix the login".into()),
+            model: Some("astra".into()),
+            updated: 1_797_851_710,
+            path: file,
+            sandbox: Some("codex-w".into()),
+        }
+    }
+
+    fn with_others(dir: &Path) -> Driver {
+        let mut d = working();
+        d.info.harness = "claude".into();
+        d.info.product = "Claude Code".into();
+        d.workspace = Some(PathBuf::from("/w"));
+        d.others = Some(super::super::Others {
+            finder: Default::default(),
+            runtime: dir.join("runtime"),
+            sandbox_home: "/home/agent".into(),
+        });
+        d.builtin(Builtin::Sessions);
+        let listed = serde_json::json!({"sessions": [
+            {"sessionId": "C1", "title": "Mine", "cwd": "/w", "updatedAt": "2026-12-01T00:00:00Z"}
+        ]});
+        d.response(Call::ListSessions, Ok(listed), Instant::now());
+        let mut mine = codex_session(dir);
+        mine.kind = crate::transcript::Kind::Claude;
+        mine.id = "C1".into();
+        mine.model = Some("claude-opus-5-5".into());
+        let mut elsewhere = codex_session(dir);
+        elsewhere.id = "other-dir".into();
+        elsewhere.cwd = Some("/elsewhere".into());
+        d.command(Command::Discovered(vec![codex_session(dir), mine, elsewhere]));
+        d
+    }
+
+    #[test]
+    fn the_picker_lists_other_harnesses_sessions_with_their_models() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = with_others(dir.path());
+        let picker = d.t.picker.as_ref().unwrap();
+        let rows: Vec<(&str, Option<&str>, Option<&str>)> =
+            picker.sessions.iter().map(|s| (s.id.as_str(), s.harness.as_deref(), s.model.as_deref())).collect();
+        assert_eq!(rows, [("0199-codex", Some("codex"), Some("astra")), ("C1", None, Some("claude-opus-5-5"))]);
+    }
+
+    #[test]
+    fn another_harnesss_session_continues_here_from_its_transcript() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut d = with_others(dir.path());
+        d.key(&Key::named("enter"));
+        assert!(d.t.picker.is_none());
+        assert_eq!((d.session.as_deref(), d.t.turn), (None, Turn::Starting));
+        assert!(matches!(d.t.entries.last(), Some(Entry::Notice(t)) if t.contains("Codex session 0199-cod")));
+        let prompt = &d.t.queue[0].text;
+        assert!(prompt.contains("/home/agent/.sand/transcripts/codex-0199-codex.md"), "{prompt}");
+        assert!(
+            fs::read_to_string(dir.path().join("runtime/transcripts/codex-0199-codex.md"))
+                .unwrap()
+                .contains("fix the login")
+        );
+    }
+
+    #[test]
+    fn tab_switches_to_the_sessions_own_harness() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut d = with_others(dir.path());
+        d.key(&Key::named("tab"));
+        assert!(d.quit && d.t.picker.is_none());
+        let switch = super::super::switch_requested().unwrap();
+        assert_eq!(
+            switch,
+            super::super::Switch {
+                harness: "codex".into(),
+                sandbox: Some("codex-w".into()),
+                session: "0199-codex".into(),
+                workspace: Some(PathBuf::from("/w")),
+            }
+        );
+        // This harness's own session has nothing to switch to.
+        let mut d = with_others(dir.path());
+        d.key(&Key::named("down"));
+        d.key(&Key::named("tab"));
+        assert!(!d.quit && super::super::switch_requested().is_none());
+    }
+
+    #[test]
+    fn from_resumes_its_own_harnesss_session_or_falls_back_to_the_transcript() {
+        let caps = |load: bool| serde_json::json!({"agentCapabilities": {"loadSession": load}});
+        let start = || {
+            let mut d = idle();
+            d.t.turn = Turn::Starting;
+            d.start_resume = Some(("S7".into(), Some("Fix the login".into())));
+            d.start_prompt = Some("read the transcript".into());
+            d
+        };
+        let mut d = start();
+        d.response(Call::Initialize, Ok(caps(true)), Instant::now());
+        assert_eq!((d.session.as_deref(), d.t.resuming.as_deref()), (Some("S7"), Some("Fix the login")));
+        assert!(d.t.queue.is_empty(), "resuming sends no prompt");
+        // It could not be resumed: a new session, from the transcript.
+        d.response(Call::LoadSession, Err("gone".into()), Instant::now());
+        assert_eq!((d.session.as_deref(), d.t.turn), (None, Turn::Starting));
+        assert_eq!(d.t.queue[0].text, "read the transcript");
+
+        let mut d = start();
+        d.response(Call::Initialize, Ok(caps(false)), Instant::now());
+        assert!(d.t.resuming.is_none() && d.t.queue[0].text == "read the transcript", "an agent that cannot load");
     }
 
     #[test]

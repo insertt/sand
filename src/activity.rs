@@ -27,8 +27,8 @@ mod codex;
 /// Where the agents' transcripts are, in a sandbox's history directory
 /// (`.claude/projects` and `.codex/sessions`, as `session` names their host
 /// directories).
-const CLAUDE_PROJECTS: &str = ".claude_projects";
-const CODEX_SESSIONS: &str = ".codex_sessions";
+pub(crate) const CLAUDE_PROJECTS: &str = ".claude_projects";
+pub(crate) const CODEX_SESSIONS: &str = ".codex_sessions";
 /// Whose transcript a file is.
 #[derive(Clone, Copy, PartialEq)]
 enum Agent {
@@ -46,7 +46,7 @@ struct Source {
 }
 
 /// A transcript line longer than this is not one: it is skipped.
-const MAX_LINE: usize = 16 << 20;
+pub(crate) const MAX_LINE: usize = 16 << 20;
 /// How deep transcripts are looked for under a projects directory
 /// (`<project>/<session>/subagents/<agent>.jsonl` is 3).
 const MAX_DEPTH: usize = 4;
@@ -228,7 +228,7 @@ impl Ledger {
 }
 
 /// The `.jsonl` files under `dir`, real directories only.
-fn transcripts(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+pub(crate) fn transcripts(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
     let Ok(entries) = fs::read_dir(dir) else { return };
     for entry in entries.flatten() {
         let Ok(kind) = entry.file_type() else { continue };
@@ -244,7 +244,7 @@ fn transcripts(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
 /// Reads one line into `line` (without its newline): the bytes it took, and
 /// whether it ended with one. A line beyond `MAX_LINE` is consumed but left
 /// empty.
-fn read_line(reader: &mut impl BufRead, line: &mut Vec<u8>) -> std::io::Result<Option<(usize, bool)>> {
+pub(crate) fn read_line(reader: &mut impl BufRead, line: &mut Vec<u8>) -> std::io::Result<Option<(usize, bool)>> {
     line.clear();
     let mut taken = 0;
     let mut too_long = false;

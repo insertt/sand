@@ -687,6 +687,9 @@ pub enum Msg {
     HoverSession(String),
     /// The session picker's Resume: the highlighted session.
     ResumeChosen,
+    /// The session picker's Switch: continue the highlighted session, another
+    /// harness's, in that harness.
+    SwitchChosen,
     ClosePicker,
     /// Native editing: UTF-16 `[from, to)` of the draft replaced with `text`.
     Edit {
@@ -1136,7 +1139,19 @@ fn session_picker(picker: &SessionPicker, info: &Info) -> Node<Msg> {
         if let Some(cwd) = session.cwd.as_deref().filter(|_| cwds.len() > 1) {
             facts.insert("cwd".to_string(), json!(cwd.rsplit('/').find(|p| !p.is_empty()).unwrap_or(cwd)));
         }
-        ui::PickerItem { facts, ..ui::PickerItem::new(session.id.clone(), session.label()) }
+        if let Some(model) = &session.model {
+            facts.insert("model".to_string(), json!(model));
+        }
+        // Led by the logo of the model it last used, or else of its harness's maker.
+        let harness = session.harness.as_deref().unwrap_or(&info.harness);
+        let model = session.model.as_deref().unwrap_or_default();
+        let badges = session.harness.iter().map(|h| ui::BadgeSpec::new(crate::tern::product_name(h))).collect();
+        ui::PickerItem {
+            facts,
+            icon: Some(ui::Icon::from(model_icon(harness, model, model))),
+            badges,
+            ..ui::PickerItem::new(session.id.clone(), session.label())
+        }
     });
     let mut columns = vec![ui::PickerColumn {
         id: "updated".into(),
@@ -1145,6 +1160,15 @@ fn session_picker(picker: &SessionPicker, info: &Info) -> Node<Msg> {
         priority: Some(2.0),
         min: None,
     }];
+    if picker.sessions.iter().any(|s| s.model.is_some()) {
+        columns.push(ui::PickerColumn {
+            id: "model".into(),
+            head: Some("Model".into()),
+            format: Some(ui::ColumnFormat::Dim),
+            priority: Some(1.5),
+            min: None,
+        });
+    }
     if cwds.len() > 1 {
         columns.push(ui::PickerColumn {
             id: "cwd".into(),
@@ -1169,6 +1193,16 @@ fn session_picker(picker: &SessionPicker, info: &Info) -> Node<Msg> {
         disabled: (primary && matches.is_empty()).then(|| json!(true)),
         ..ui::PickerAction::default()
     };
+    // Another harness's session: continued here from its transcript, or in its own harness.
+    let mut actions = vec![action("close", "Close", "esc", false)];
+    match picker.chosen().and_then(|s| s.harness.as_deref()) {
+        Some(harness) => {
+            let theirs = crate::tern::product_name(harness);
+            actions.push(action("switch", &format!("Switch to {theirs}"), "tab", false));
+            actions.push(action("resume", &format!("Continue in {}", info.product), "enter", true));
+        }
+        None => actions.push(action("resume", "Resume", "enter", true)),
+    }
     let project = info.workspace.as_deref().and_then(|w| w.rsplit('/').find(|p| !p.is_empty()));
     let (state, empty) = match (&picker.error, picker.loading) {
         (Some(_), _) => (ui::PickerState::Error, String::new()),
@@ -1197,11 +1231,12 @@ fn session_picker(picker: &SessionPicker, info: &Info) -> Node<Msg> {
         .hits(hits)
         .current(picker.current.iter().cloned().collect::<Vec<_>>())
         .columns(columns)
-        .actions(vec![action("close", "Close", "esc", false), action("resume", "Resume", "enter", true)])
+        .actions(actions)
         .on_select(|item| Msg::HoverSession(item.to_string()))
         .on_activate(|item| Msg::Session(item.to_string()))
         .on_action("close", Msg::ClosePicker)
-        .on_action("resume", Msg::ResumeChosen);
+        .on_action("resume", Msg::ResumeChosen)
+        .on_action("switch", Msg::SwitchChosen);
     if let Some(chosen) = picker.chosen() {
         sheet = sheet.selected(chosen.id.clone());
     }
@@ -4939,6 +4974,7 @@ mod tests {
             title: Some(title.into()),
             cwd: Some(cwd.into()),
             updated: Some(updated.into()),
+            ..Default::default()
         };
         t.picker = Some(SessionPicker {
             sessions: vec![
@@ -4978,6 +5014,42 @@ mod tests {
         assert_eq!(props["order"], json!([]));
         assert_eq!(props["empty"], "No sessions match “nothing”");
         assert_eq!(props["actions"][1]["disabled"], true, "nothing to resume");
+
+        // Each session leads with its last model's logo; another harness's says whose
+        // it is, and can be continued here or in its own harness.
+        let mut theirs = entry("0199aaaa", "Fix the login", "/w", "2026-11-02T11:30:00Z");
+        theirs.harness = Some("codex".into());
+        theirs.model = Some("astra".into());
+        let mut mine = entry("abcdef123456", "Fix the build", "/w", "2026-11-02T11:04:00Z");
+        mine.model = Some("claude-opus-5-5".into());
+        let plain = entry("fedcba654321", "Write the docs", "/w", "2026-11-02T00:00:00Z");
+        t.picker = Some(SessionPicker { sessions: vec![theirs, mine, plain], ..SessionPicker::default() });
+        let v = view(&t, &Composer::default(), &info());
+        let props = region(&v, 2)[0].props().clone();
+        let items = props["items"].as_array().unwrap();
+        assert_eq!(items[0]["icon"], "provider:openai");
+        assert_eq!(items[0]["badges"], json!([{"text": "Codex"}]));
+        assert_eq!(items[0]["facts"]["model"], "astra");
+        assert_eq!(items[1]["icon"], "provider:anthropic");
+        assert!(items[1].get("badges").is_none());
+        assert_eq!(items[2]["icon"], "provider:anthropic", "no model known: its harness's maker");
+        assert!(props["columns"].as_array().unwrap().iter().any(|c| c["id"] == "model"));
+        let labels: Vec<(&str, &str)> = props["actions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| (a["id"].as_str().unwrap(), a["label"].as_str().unwrap()))
+            .collect();
+        assert_eq!(labels, [("close", "Close"), ("switch", "Switch to Codex"), ("resume", "Continue in Claude Code")]);
+        t.picker.as_mut().unwrap().selected = 1;
+        let v = view(&t, &Composer::default(), &info());
+        let ids: Vec<String> = region(&v, 2)[0].props()["actions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a["id"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(ids, ["close", "resume"], "this harness's own session resumes");
 
         t.picker = Some(SessionPicker { loading: true, ..SessionPicker::default() });
         let v = view(&t, &Composer::default(), &info());
@@ -5042,8 +5114,7 @@ mod tests {
         t.last_session = Some(super::super::model::SessionEntry {
             id: "S9".into(),
             title: Some("Fix the build".into()),
-            cwd: None,
-            updated: None,
+            ..Default::default()
         });
         let v = view(&t, &Composer::default(), &info());
         let starters = find(v.regions()[0].unwrap().child_nodes(), "agent.starters").unwrap();

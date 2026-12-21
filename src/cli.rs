@@ -17,6 +17,8 @@ Examples:
   sand claude --force-recreate               rebuild it from the command line alone
   sand codex --no-attach                     set the sandbox up without opening the agent
   sand claude --shell                        set the sandbox up and open a shell in it
+  sand claude --from codex                   continue this directory's last Codex session in Claude Code
+  sand sessions                              sessions of this directory that --from can continue
   sand claude --worktree                     another session, in its own git worktree
   sand claude --worktree=fix-login           …on branch fix-login, or carrying on in its worktree
   sand worktree ls                           worktrees of this directory's sandbox
@@ -65,6 +67,8 @@ pub enum Command {
     /// Show a sandbox: what sand recorded about it, whether it is running, and agent API and MCP server status
     #[command(alias = "describe")]
     Status(StatusArgs),
+    /// List the sessions of a directory, of any harness, that `--from` can continue
+    Sessions(SessionsArgs),
     /// Allow a sandbox network access to hosts its policy blocked
     Allow(AllowArgs),
     /// Mount directories into an existing sandbox, also while a session runs
@@ -211,6 +215,11 @@ pub struct RunArgs {
     #[arg(long, conflicts_with_all = ["acp", "dedicated_scratch", "agent_args"])]
     pub no_attach: bool,
 
+    /// Continue a session of another harness (or another sandbox): HARNESS for the workspace's latest,
+    /// HARNESS:ID or ID (the start of an id is enough; see `sand sessions`)
+    #[arg(long, value_name = "SESSION", conflicts_with_all = ["acp", "no_attach", "shell", "agent_args"])]
+    pub from: Option<String>,
+
     /// Open a login shell in the sandbox instead of the agent, whatever `attach` says
     #[arg(long, conflicts_with_all = ["no_shell", "acp", "native", "no_attach", "agent_args"])]
     pub shell: bool,
@@ -268,6 +277,17 @@ impl RunArgs {
             None
         }
     }
+}
+
+#[derive(Debug, Args)]
+pub struct SessionsArgs {
+    /// Harness whose sessions to list (claude, codex; default: both) and directory (default: the current one)
+    #[arg(value_name = "HARNESS] [DIR")]
+    pub targets: Vec<String>,
+
+    /// List the sessions of every directory
+    #[arg(long)]
+    pub all: bool,
 }
 
 #[derive(Debug, Args)]
@@ -387,6 +407,10 @@ mod tests {
         let a = run(&["claude", ".", "--", "--continue", "fix it"]);
         assert_eq!(a.targets, ["claude", "."]);
         assert_eq!(a.agent_args, ["--continue", "fix it"]);
+        let a = run(&["claude", "--from", "codex:0199ab", "--native"]);
+        assert_eq!(a.from.as_deref(), Some("codex:0199ab"));
+        let cli = Cli::try_parse_from(["sand", "sessions", "codex", "--all"]).unwrap();
+        assert!(matches!(cli.command, Some(Command::Sessions(ref s)) if s.targets == ["codex"] && s.all));
     }
 
     #[test]
@@ -415,6 +439,10 @@ mod tests {
             &["codex", "--worktree", "--dedicated-scratch"],
             &["codex", "--worktree", "--no-attach"],
             &["codex", "--worktree", "--acp"],
+            &["claude", "--from", "codex", "--acp"],
+            &["claude", "--from", "codex", "--shell"],
+            &["claude", "--from", "codex", "--no-attach"],
+            &["claude", "--from", "codex", "--", "fix it"],
         ];
         for args in bad {
             assert!(Cli::try_parse_from(std::iter::once("sand").chain(args.iter().copied())).is_err(), "{args:?}");

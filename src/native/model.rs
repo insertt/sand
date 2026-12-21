@@ -73,20 +73,31 @@ pub struct Note {
     pub tone: &'static str,
 }
 
-/// A session the agent can resume (ACP's `session/list`).
-#[derive(Clone, Debug, PartialEq)]
+/// A session the agent can resume (ACP's `session/list`), or one of another
+/// harness, which it can continue from its transcript.
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct SessionEntry {
     pub id: String,
     pub title: Option<String>,
     pub cwd: Option<String>,
     /// When it last changed, as the agent says (ISO 8601).
     pub updated: Option<String>,
+    /// The model it last used, from its transcript.
+    pub model: Option<String>,
+    /// Another harness's (`codex` in Claude Code), whose session this agent cannot resume.
+    pub harness: Option<String>,
 }
 
 impl SessionEntry {
     pub fn parse(session: &Value) -> Option<Self> {
         let text = |key: &str| session[key].as_str().filter(|v| !v.is_empty()).map(str::to_string);
-        Some(Self { id: text("sessionId")?, title: text("title"), cwd: text("cwd"), updated: text("updatedAt") })
+        Some(Self {
+            id: text("sessionId")?,
+            title: text("title"),
+            cwd: text("cwd"),
+            updated: text("updatedAt"),
+            ..Self::default()
+        })
     }
 
     pub fn label(&self) -> String {
@@ -126,10 +137,15 @@ impl SessionPicker {
                     match find_ignoring_case(&label, word) {
                         Some(hit) => hits.push(hit),
                         None => {
-                            let elsewhere = [session.cwd.as_deref(), Some(&session.id)]
-                                .into_iter()
-                                .flatten()
-                                .any(|hay| find_ignoring_case(hay, word).is_some());
+                            let elsewhere = [
+                                session.cwd.as_deref(),
+                                Some(&session.id),
+                                session.harness.as_deref(),
+                                session.model.as_deref(),
+                            ]
+                            .into_iter()
+                            .flatten()
+                            .any(|hay| find_ignoring_case(hay, word).is_some());
                             if !elsewhere {
                                 return None;
                             }
@@ -140,6 +156,23 @@ impl SessionPicker {
                 Some((i, hits))
             })
             .collect()
+    }
+
+    /// Puts the sessions newest first, those of every harness together. A
+    /// highlight the person moved stays on its session; else it stays on top.
+    pub fn sort_newest_first(&mut self) {
+        let chosen = self.chosen().filter(|_| self.selected > 0).map(|s| (s.id.clone(), s.harness.clone()));
+        let at = |s: &SessionEntry| s.updated.as_deref().and_then(unix_seconds).unwrap_or(i64::MIN);
+        self.sessions.sort_by_key(|s| std::cmp::Reverse(at(s)));
+        // The highlight stays on the session it was on.
+        if let Some(chosen) = chosen
+            && let Some(row) = self
+                .matches()
+                .iter()
+                .position(|(i, _)| (&self.sessions[*i].id, &self.sessions[*i].harness) == (&chosen.0, &chosen.1))
+        {
+            self.selected = row;
+        }
     }
 
     /// The highlighted session, if any matches.
@@ -1451,6 +1484,40 @@ mod tests {
             title: title.map(str::to_string),
             cwd: Some(cwd.into()),
             updated: Some(updated.into()),
+            ..SessionEntry::default()
+        }
+    }
+
+    #[test]
+    fn sessions_of_every_harness_sort_together_and_keep_the_highlight() {
+        let mut p = SessionPicker {
+            sessions: vec![
+                session("a", Some("Mine"), "/w", "2026-11-02T10:00:00Z"),
+                SessionEntry {
+                    harness: Some("codex".into()),
+                    model: Some("astra".into()),
+                    ..session("b", Some("Theirs"), "/w", "2026-11-02T11:00:00Z")
+                },
+            ],
+            ..SessionPicker::default()
+        };
+        let mut moved = p.clone();
+        p.sort_newest_first();
+        assert_eq!(p.sessions[0].id, "b");
+        assert_eq!(p.chosen().unwrap().id, "b", "an untouched highlight stays on top");
+        moved.sessions.push(session("c", Some("Oldest"), "/w", "2026-11-01T10:00:00Z"));
+        moved.selected = 1;
+        moved.sort_newest_first();
+        assert_eq!(moved.sessions[0].id, "b");
+        assert_eq!(
+            (moved.selected, moved.chosen().unwrap().id.as_str()),
+            (0, "b"),
+            "a moved highlight follows its session"
+        );
+        // The harness and the model are searched too.
+        for query in ["codex", "astra"] {
+            p.query = query.into();
+            assert_eq!(p.matches().len(), 1, "{query}");
         }
     }
 
