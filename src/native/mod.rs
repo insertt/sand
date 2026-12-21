@@ -213,8 +213,7 @@ pub fn start(info: Info) -> bool {
 }
 
 /// Tells Tern the pane works in `dir`, as a shell does after a `cd` (OSC 7):
-/// the chips Tern adds to the composer's bar, the directory, the branch and
-/// its pull request, are then the workspace's wherever sand started. The
+/// the directory chip in the composer then names the workspace. The
 /// shell says its own again at its next prompt.
 fn report_dir(dir: &std::path::Path) -> std::io::Result<()> {
     use std::io::Write;

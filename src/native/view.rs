@@ -672,9 +672,8 @@ pub struct Info {
     /// The link with which the branch chip opens Tern's git block beside
     /// sand's pane (else sand's sheet).
     pub tern_review: Option<String>,
-    /// sand told Tern the pane works in the workspace (OSC 7): Tern's own
-    /// chips in the bar, the directory, the branch and its pull request, are
-    /// the workspace's. Else sand shows the directory and branch itself.
+    /// sand reported the workspace via OSC 7 so Tern can show its directory.
+    /// Otherwise sand shows both the directory and the branch itself.
     pub tern_chips: bool,
     /// Tern draws the pane's checkout in the bar (its `checkout` event):
     /// sand's probes stop reading it.
@@ -2490,9 +2489,8 @@ fn approval(t: &Transcript, permission: &Permission) -> Option<Node<Msg>> {
     Some(node.child(actions).into())
 }
 
-/// Providers Tern ships a logo for, as `provider:<id>` names them (the list
-/// omp keeps, from Tern's icon set: Tern has no query for it). Another id
-/// would draw initials.
+/// Tern v1.0.1's app/tern-icons/svg/provider-*.svg and the aliases in
+/// app/tern-surface/src/icons.rs. Unknown providers fall back to the harness.
 const PROVIDER_LOGOS: &[&str] = &[
     "openai",
     "openai-codex",
@@ -2589,22 +2587,31 @@ const PROVIDER_LOGOS: &[&str] = &[
     "lm-studio",
     "llama-cpp",
     "vllm",
+    "exa",
+    "kagi",
+    "parallel",
+    "tavily",
+    "xai-oauth",
+    // Aliases in Tern's PROVIDERS.
+    "apple",
+    "bedrock-mantle",
+    "cloudflare-workers-ai",
+    "google-ai-ultra",
 ];
 
 /// Model families by the words in their ids and names, and their maker's logo.
 const MODEL_FAMILIES: &[(&[&str], &str)] = &[
     (&["claude", "opus", "sonnet", "haiku", "fable", "anthropic"], "anthropic"),
     (&["gpt", "codex", "openai", "astra", "chatgpt"], "openai"),
-    (&["gemini"], "gemini"),
-    (&["gemma", "google"], "google"),
-    (&["grok", "xai"], "xai"),
+    (&["gemini", "gemma", "google"], "gemini"),
+    (&["grok", "xai", "x-ai"], "xai"),
     (&["mistral", "codestral", "devstral", "magistral", "ministral", "pixtral"], "mistral"),
     (&["deepseek"], "deepseek"),
     (&["llama"], "meta"),
-    (&["kimi", "moonshot"], "moonshot"),
-    (&["glm", "zhipu"], "zai"),
+    (&["kimi", "moonshot"], "kimi-code"),
+    (&["glm", "zhipu", "z.ai", "z-ai", "zai"], "zai"),
     (&["minimax"], "minimax"),
-    (&["qwen", "qwq"], "qwen-portal"),
+    (&["qwen", "qwq", "alibaba", "dashscope"], "qwen-portal"),
     (&["command-r", "command-a", "cohere"], "cohere"),
     (&["sonar", "perplexity"], "perplexity"),
     (&["nemotron"], "nvidia"),
@@ -2617,15 +2624,20 @@ const MODEL_FAMILIES: &[(&[&str], &str)] = &[
 /// for an agent whose models are all one maker's (Claude Code's `default`).
 /// Otherwise Tern's sparkle.
 fn model_icon(harness: &str, value: &str, name: &str) -> String {
-    let text = format!("{value} {name}").to_lowercase();
-    let words: Vec<&str> = text.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).collect();
-    // OpenAI's reasoning models are bare `o1`, `o3`, `o4-mini`.
-    let o_series = words.iter().any(|w| matches!(*w, "o1" | "o3" | "o4"));
-    let family = MODEL_FAMILIES
-        .iter()
-        .find(|(keys, _)| keys.iter().any(|k| text.contains(k)))
-        .map(|(_, logo)| *logo)
-        .or(o_series.then_some("openai"));
+    // As in Tern's Icon::of_model, check the last path segment before the
+    // host. The display name may repeat the whole qualified id.
+    let family = |id: &str| {
+        let text = id.to_ascii_lowercase();
+        let o_series = text.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| matches!(w, "o1" | "o3" | "o4"));
+        MODEL_FAMILIES
+            .iter()
+            .find(|(keys, _)| keys.iter().any(|k| text.contains(k)))
+            .map(|(_, logo)| *logo)
+            .or(o_series.then_some("openai"))
+    };
+    let maker = family(value.rsplit('/').next().unwrap_or(value))
+        .or_else(|| family(name.rsplit('/').next().unwrap_or(name)))
+        .or_else(|| family(value));
     let provider = || {
         let (prefix, _) = value.split_once('/')?;
         let id = prefix.to_lowercase().replace(|c: char| !c.is_ascii_alphanumeric() && c != '-', "-");
@@ -2637,7 +2649,7 @@ fn model_icon(harness: &str, value: &str, name: &str) -> String {
         "gemini" => Some("gemini"),
         _ => None,
     };
-    match family.or_else(provider).or_else(by_harness) {
+    match maker.or_else(provider).or_else(by_harness) {
         Some(logo) => format!("provider:{logo}"),
         None => "sparkle".to_string(),
     }
@@ -3269,14 +3281,13 @@ fn mcp_menu(mcp: &[McpStatus]) -> Node<Msg> {
 }
 
 /// The composer's bar, as omp's: the model, effort and mode pickers and the
-/// auto-approve toggle; where the session runs (Tern's own chips for the
-/// directory, the branch and its pull request, then sand's sandbox and MCP
-/// servers); and at the right the subscription's limits, sand's bell, the
+/// auto-approve toggle, the directory, branch, sandbox and MCP servers.
+/// At the right are the subscription's limits, sand's bell, the
 /// cost, which opens the usage panel, and send.
 fn bar(t: &Transcript, info: &Info) -> Node<Msg> {
     let mut row = ui::row().key("bar").role("sand.composer.bar").prop("composerPart", "bar").align("center");
-    // Tern's chips read the pane's directory, the workspace's only when sand
-    // started there; else sand says where it runs itself, below.
+    // Tern reads the pane's directory from OSC 7. If sand could not report
+    // the workspace, hide the pane's chips and supply our own below.
     if !info.tern_chips {
         row = row.prop("hostChips", Vec::<&str>::new());
     }
@@ -3311,8 +3322,8 @@ fn bar(t: &Transcript, info: &Info) -> Node<Msg> {
     // which leaves the rest at the right.
     let mut extras =
         ui::row().key("where").role("sand.composer.where").prop("composerPart", "extras").align("center").grow(1.0);
-    // Beside Tern's directory, until Tern says it shows the checkout itself
-    // (it may not, for a program it does not read it for): sand's branch.
+    // Tern v1.0.1's Session::shows_checkout requires an omp.* surface.
+    // sand.session supplies its own branch unless the host signals otherwise.
     if info.tern_chips
         && !info.checkout_shown
         && let Some(git) = &info.git
@@ -3427,7 +3438,7 @@ mod tests {
         assert_eq!(extras(&info), ["sand.composer.branch", "sand.composer.sandbox", "sand.composer.mcp"]);
         info.checkout_shown = true;
         assert_eq!(extras(&info), ["sand.composer.sandbox", "sand.composer.mcp"]);
-        // Started elsewhere, Tern's chips would name the pane's directory: sand's own, however Tern shows the checkout.
+        // Without OSC 7, show our own directory and branch even if Tern reports a checkout.
         info.tern_chips = false;
         let (shown, chips) = roles(&info);
         assert_eq!(chips, Some(json!([])));
@@ -3565,6 +3576,11 @@ mod tests {
         assert_eq!(icon("opencode", "google/gemini-3-pro", "Gemini 3 Pro"), "provider:gemini");
         assert_eq!(icon("opencode", "xai/grok-5", "Grok 5"), "provider:xai");
         assert_eq!(icon("opencode", "groq/some-model", "Some model"), "provider:groq", "by the provider it names");
+        let hosted = "openai-compatible/deepseek-v3";
+        assert_eq!(icon("opencode", hosted, hosted), "provider:deepseek");
+        assert_eq!(icon("opencode", "google/gemma", "Gemma"), "provider:gemini");
+        assert_eq!(icon("opencode", "moonshot/kimi", "Kimi"), "provider:kimi-code");
+        assert_eq!(icon("opencode", "apple/local", "Local"), "provider:apple");
         assert_eq!(icon("opencode", "big-pickle", "Big Pickle"), "sparkle");
         assert_eq!(icon("copilot", "auto", "Auto"), "sparkle");
     }
