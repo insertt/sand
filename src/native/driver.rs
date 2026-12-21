@@ -511,6 +511,7 @@ impl Driver {
         self.others = others;
         self.workspace = workspace.clone();
         self.mounts = mounts();
+        let mod_tools = profile.shipped_mod().is_some();
         self.sandbox_files = Some((sbx.clone(), sandbox.clone(), cwd.clone(), mounts));
         self.list_files();
         self.probe(sbx.clone(), profile, sandbox, mcp, workspace);
@@ -545,6 +546,7 @@ impl Driver {
         });
         let mut client = Client::new(Box::new(child.stdin.take().expect("piped")), paths);
         client.servers = servers;
+        client.mod_tools = mod_tools;
         self.attach(client, rx, Some(child), Some(log), cwd);
     }
 
