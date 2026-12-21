@@ -726,7 +726,7 @@ pub enum Completion {
 /// The completions of the draft, unless Esc put them away: a `/command`
 /// being typed, or the `@` mention at the caret.
 pub fn completions(t: &Transcript, composer: &Composer) -> Vec<Completion> {
-    if composer.dismissed {
+    if composer.dismissed || composer.has_selection() {
         return Vec::new();
     }
     let commands = commands::complete(&composer.draft, &t.commands);
@@ -2375,6 +2375,10 @@ fn composer_node(t: &Transcript, composer: &Composer, info: &Info) -> Node<Msg> 
         .on_edit(|e| Msg::Edit { from: e.from, to: e.to, text: e.text.clone(), cursor: e.cursor, len: e.len })
         .on_undo(Msg::Undo)
         .on_focus(Msg::Focus);
+    let editor = match composer.anchor_utf16() {
+        Some(anchor) => editor.anchor(anchor),
+        None => editor,
+    };
     // A command typed whole, marked as one that runs: no completion says so.
     let mut decor = Vec::new();
     if let Some(range) = commands::recognized(&composer.draft, &t.commands) {
@@ -2388,7 +2392,11 @@ fn composer_node(t: &Transcript, composer: &Composer, info: &Info) -> Node<Msg> 
     }
     let editor = if decor.is_empty() { editor } else { editor.decor(decor) };
     // The rest of the highlighted command, faint after the caret.
-    let completions = if composer.dismissed { Vec::new() } else { commands::complete(&composer.draft, &t.commands) };
+    let completions = if composer.dismissed || composer.has_selection() {
+        Vec::new()
+    } else {
+        commands::complete(&composer.draft, &t.commands)
+    };
     let editor = match completions.get(composer.pick.min(completions.len().saturating_sub(1))) {
         Some(command) if composer.at_end() => {
             let typed = composer.draft.trim_start_matches('/').len();
@@ -3637,6 +3645,18 @@ mod tests {
         let version = format!("{:?}", find(std::slice::from_ref(header), "sand.header.version").unwrap().props());
         assert!(version.contains("Claude Agent v0.116.0"), "{version}");
         assert!(version.contains(&format!("sand v{}", env!("CARGO_PKG_VERSION"))), "{version}");
+    }
+
+    #[test]
+    fn the_editor_receives_both_ends_of_a_keyboard_selection_in_utf16() {
+        let mut composer = Composer::default();
+        composer.set("😀 two");
+        composer.key(&tern_sdk::Key { ctrl: true, shift: true, ..tern_sdk::Key::named("left") });
+        let v = view(&Transcript::default(), &composer, &info());
+        let node = find(region(&v, 1), "sand.composer").unwrap();
+        let editor = node.child_nodes().iter().find(|n| n.kind() == "editor").unwrap();
+        assert_eq!(editor.props()["anchor"], 6);
+        assert_eq!(editor.props()["cursor"], 3);
     }
 
     #[test]

@@ -740,6 +740,12 @@ host tools through the `sand-acp` MCP server in native chat. Set `acp_tools = fa
 under the harness to leave it out. Mount requests ask in a card too. Sand
 notes incoming requests when the pane is hidden.
 
+In the composer, Ctrl+Left and Ctrl+Right move between word starts. Hold
+Shift with the arrows to select text, or use Ctrl+A to select the whole
+draft. Ctrl+Backspace and Ctrl+Delete remove a word in either direction.
+On macOS, Option+Left and Option+Right move by word and Cmd+Left and
+Cmd+Right jump to the beginning and end of the line.
+
 You can type during setup; the first message is sent once the agent is ready.
 Enter sends, Shift+Enter starts a new line and Esc stops a turn. As in
 Claude Code, Ctrl+C stops a turn or clears the draft first, and otherwise
