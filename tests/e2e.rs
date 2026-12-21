@@ -628,7 +628,7 @@ fn codex_mount_returns_the_confirmed_result_to_the_tool() {
     let session = env
         .command(&["codex"])
         .env("FAKE_SBX_RUN_WAIT", &gate)
-        .env("SAND_CONFIRM", "/bin/true")
+        .env("SAND_CONFIRM", "true")
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
