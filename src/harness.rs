@@ -59,6 +59,10 @@ pub struct Profile {
     pub history: Vec<String>,
     /// Flags that put the agent in bypass-permissions mode.
     pub bypass_args: Vec<String>,
+    /// How the agent's terminal UI takes a first prompt on its command line:
+    /// the arguments before it (none: a positional prompt). `None` when it
+    /// takes none, so that `--from` needs the native surface.
+    pub prompt_args: Option<Vec<String>>,
     pub statusline: StatuslineKind,
     /// Command that speaks ACP on stdio inside the sandbox.
     pub acp_command: Vec<String>,
@@ -142,6 +146,7 @@ impl Profile {
             overlay: json!({}),
             history: vec![],
             bypass_args: vec![],
+            prompt_args: None,
             statusline: StatuslineKind::None,
             acp_command: vec![],
             api_check_url: None,
@@ -187,6 +192,7 @@ impl Profile {
                 }),
                 history: strings(&[".claude/projects", ".claude/todos", ".claude/file-history"]),
                 bypass_args: strings(&["--dangerously-skip-permissions"]),
+                prompt_args: Some(vec![]),
                 statusline: StatuslineKind::Claude,
                 acp_command: strings(&["npx", "-y", "@agentclientprotocol/claude-agent-acp"]),
                 api_check_url: Some("https://api.anthropic.com/v1/models".into()),
@@ -230,6 +236,7 @@ impl Profile {
                 }),
                 history: strings(&[".codex/sessions"]),
                 bypass_args: strings(&["--dangerously-bypass-approvals-and-sandbox"]),
+                prompt_args: Some(vec![]),
                 statusline: StatuslineKind::Codex,
                 acp_command: strings(&["npx", "-y", "@agentclientprotocol/codex-acp"]),
                 api_check_url: Some("https://api.openai.com/v1/models".into()),
@@ -271,6 +278,7 @@ impl Profile {
                 overlay: json!({ "permission": "allow" }),
                 history: strings(&[".local/share/opencode"]),
                 acp_command: strings(&["opencode", "acp"]),
+                prompt_args: Some(strings(&["--prompt"])),
                 network_prompts: true,
                 acp_tools: true,
                 // opencode 2 sends `accessToken` as the bearer token instead of
@@ -321,7 +329,7 @@ impl Profile {
                 self.secret_keys.push(key.clone());
             }
         }
-        set_some!(host_config_dir, sandbox_config_dir, api_check_url, template, vertex_token_env);
+        set_some!(host_config_dir, sandbox_config_dir, api_check_url, template, vertex_token_env, prompt_args);
         if let Some(overlay) = &o.vertex_overlay {
             self.vertex_overlay = Some(serde_json::to_value(overlay)?);
         }

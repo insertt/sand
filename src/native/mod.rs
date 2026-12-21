@@ -137,6 +137,8 @@ pub struct ChatSpec {
     pub usage_poke: Option<Box<dyn Fn() + Send>>,
     /// Asks sandd for the agents' activity, which comes as an `Update`.
     pub activity_ask: Option<Box<dyn Fn() + Send>>,
+    /// Sent as soon as the session is ready: what continues a session of another harness (`--from`).
+    pub first_prompt: Option<String>,
 }
 
 /// Reads the host directories a sandbox mounts, as they are at the time.

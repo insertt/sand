@@ -28,6 +28,7 @@ mod status;
 mod sync;
 mod template;
 mod tern;
+mod transcript;
 mod update;
 mod usage;
 mod vertex;
@@ -71,6 +72,7 @@ fn dispatch(cli: Cli, native_default: &mut bool) -> Result<i32> {
             }
         }
         Some(Command::Status(args)) => status::status(args, &dirs, &config),
+        Some(Command::Sessions(args)) => transcript::list(args, &dirs, &config),
         Some(Command::Allow(args)) => policy::allow(args, &dirs, &config),
         Some(Command::Mount(args)) => session::change_mounts(args, true, &dirs, &config),
         Some(Command::Umount(args)) => session::change_mounts(args, false, &dirs, &config),

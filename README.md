@@ -103,6 +103,7 @@ the same.
 | `--shell`, `--no-shell` | Set the sandbox up as usual, then open a login shell in it (in the primary workspace) instead of the agent; exiting the shell ends the session. `--no-shell` opens the agent even with `attach = "shell"` in the config. |
 | `--recreate` | Remove the sandbox and create it again, asking what to keep of its conversation history, mounts and MCP servers (see [Recreating a sandbox](#recreating-a-sandbox)). |
 | `--force-recreate` | Remove the sandbox and create it again from the command line alone, without asking: its history, and mounts and MCP servers the command line does not name, are dropped. |
+| `--from SESSION` | Continue a session of another harness: `codex` (this directory's latest Codex session), `codex:ID` or `ID` (see [Continuing a session in another harness](#continuing-a-session-in-another-harness)). |
 | `--worktree[=NAME]` | Run in a git worktree of its own, so that sessions sharing the sandbox do not edit each other's files: a new one on a new branch, or with `NAME` the one for branch `NAME`, made if missing (see [Several sessions per sandbox](#several-sessions-per-sandbox)). |
 | `--scratch` | No project: use the shared scratch directory, which persists and is shared by all harnesses. |
 | `--dedicated-scratch` | No project: a throwaway mountless sandbox, removed when the agent exits. |
@@ -123,6 +124,7 @@ Other commands:
 | `sand allow [HARNESS] [DIR]` | Allow hosts the sandbox was blocked from reaching (see [Blocked network access](#blocked-network-access)). |
 | `sand mount [HARNESS] DIR[:ro\|:rw]...` | Add extra mounts to an existing sandbox, also while an agent runs (see [Adding mounts later](#adding-mounts-later)). |
 | `sand umount [HARNESS] DIR...` | Remove them again. |
+| `sand sessions [HARNESS] [DIR]` | List the Claude Code and Codex sessions of a directory (`--all`: of every directory) that `--from` can continue. |
 | `sand worktree ls [HARNESS] [DIR]` | List the sandbox's worktrees: branch, what each holds, whether a session uses it. |
 | `sand worktree rm NAME [HARNESS] [DIR]` | Remove a worktree, with the branch made for it. One holding changes or commits no other branch has needs `--force`. |
 | `sand template build\|save\|ls\|rm` | Manage [templates](#templates). |
@@ -272,6 +274,39 @@ workspace, so open the sandbox on the repository's top directory.
 `--worktree` opens the terminal UI (or the native one in Tern) rather than
 Tern's chat, and does not go with `--acp`, where the editor names the working
 directory.
+
+### Continuing a session in another harness
+
+A session started in one harness can be continued in another, say a Codex
+session in Claude Code:
+
+```console
+$ sand sessions                      # this directory's sessions, of every harness
+claude 1ec6ca16  2026-12-21 11:22 UTC  Shared transcripts across harnesses  [sandbox claude-sand]
+codex  0199a3f2  2026-12-21 10:05 UTC  Fix the login flow  [sandbox codex-sand]
+$ sand claude --from codex           # the latest Codex session of this directory
+$ sand claude --from codex:0199a3f2  # that one (the start of its id is enough)
+$ sand codex --from 1ec6ca16         # and the other way round
+```
+
+sand reads Claude Code's and Codex's transcripts from the history it keeps for
+every sandbox, and from `~/.claude/projects` and `~/.codex/sessions` on the
+host, for sessions run outside sand. A session belongs to the directory it ran
+in, or one below it. The transcript is turned into Markdown (what you and the
+agent said, and the tools the agent called with their input and output
+shortened; its reasoning is left out) and written to
+`~/.sand/transcripts/` in the new sandbox, which the agent can read but not
+change. The agent then opens with a first prompt that has it read the
+transcript and carry on: it continues the last request if that was unfinished,
+or else sums up where things stand and waits.
+
+The new session is a fresh conversation that starts from the transcript,
+not the old one resumed: the agent has the record of what was said and done,
+and the files as they are now. `--from` works in the terminal UI and on Tern's
+native surface. It does not go with `--acp`, `--no-attach`, `--shell` or agent
+arguments. A harness sand has no profile for takes the prompt only natively,
+unless you tell sand how its command line takes one with `prompt_args` (for
+example `prompt_args = ["--prompt"]`, or `[]` for a positional prompt).
 
 ## What sand sets up
 
@@ -1042,7 +1077,7 @@ args = ["-y", "some-mcp-server"]
 
 All harness keys: `agent`, `host_config_dir`, `sandbox_config_dir`, `copy`,
 `extra_copy`, `exclude`, `settings_files`, `settings_format`, `strip_keys`,
-`overlay`, `history`, `bypass_args`, `statusline`, `acp_command`,
+`overlay`, `history`, `bypass_args`, `prompt_args`, `statusline`, `acp_command`,
 `api_check_url`, `template`, `nightly`, `import_skills`, `network_prompts`,
 `acp_tools`, `secret_keys`,
 `attach` (overrides the top-level one for that harness), `auth`, `vertex_overlay`, `vertex_token_env`.

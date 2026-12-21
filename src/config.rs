@@ -171,6 +171,8 @@ pub struct HarnessOverride {
     pub overlay: Option<toml::Table>,
     pub history: Option<Vec<String>>,
     pub bypass_args: Option<Vec<String>>,
+    /// Arguments before a first prompt on the agent's command line (`[]`: a positional prompt).
+    pub prompt_args: Option<Vec<String>>,
     pub statusline: Option<StatuslineKind>,
     pub acp_command: Option<Vec<String>>,
     pub api_check_url: Option<String>,

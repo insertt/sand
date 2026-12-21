@@ -486,7 +486,12 @@ impl Driver {
             mounts,
             usage_poke,
             activity_ask,
+            first_prompt,
         } = spec;
+        // It waits for the session, which `ready` sends it to.
+        if let Some(text) = first_prompt {
+            self.t.queue.insert(0, Prompt { text, ..Prompt::default() });
+        }
         self.workspace = workspace.clone();
         self.mounts = mounts();
         self.sandbox_files = Some((sbx.clone(), sandbox.clone(), cwd.clone(), mounts));

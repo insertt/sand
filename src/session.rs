@@ -40,6 +40,7 @@ use crate::signin;
 use crate::state::{self, InternalMount, Kind, SandboxState};
 use crate::sync;
 use crate::template;
+use crate::transcript;
 use crate::update;
 use crate::vertex;
 use crate::worktree::{self, Worktree};
@@ -917,6 +918,38 @@ struct TernHandoff {
 /// directory, so only a session that picks the same sandbox is handed over.
 /// Questions are asked and changes the command line asks for are made here
 /// first; the ACP session keeps the sandbox's mounts and MCP servers.
+/// The session `--from` names, found before anything is set up so that a
+/// wrong name fails early.
+fn carried_session(
+    args: &RunArgs,
+    req: &Request,
+    dirs: &Dirs,
+    config: &Config,
+    native: bool,
+) -> Result<Option<transcript::Session>> {
+    let Some(spec) = &args.from else { return Ok(None) };
+    let profile = &req.profile;
+    if !native && profile.prompt_args.is_none() {
+        bail!(
+            "{} takes no first prompt on its command line, which --from needs; run it natively in Tern, \
+             or set harness.{}.prompt_args in config.toml",
+            profile.name,
+            profile.name
+        );
+    }
+    let workspace = req.mounts.primary.as_ref().map(|m| container_path(&m.path.to_string_lossy()));
+    let sessions = transcript::discover(dirs, config);
+    let session = transcript::pick(&sessions, spec, workspace.as_deref())?.clone();
+    log::info(format!(
+        "continuing {} session {} from {}: “{}”",
+        crate::tern::product_name(session.kind.harness()),
+        session.id,
+        session.sandbox.as_deref().map_or("the host".to_string(), |name| format!("sandbox '{name}'")),
+        session.title.as_deref().unwrap_or("")
+    ));
+    Ok(Some(session))
+}
+
 fn tern_handoff(
     args: &RunArgs,
     req: &Request,
@@ -1022,7 +1055,9 @@ pub fn run(args: RunArgs, dirs: &Dirs, config: &Config) -> Result<i32> {
     warn_exposing(dirs, req.mounts.all());
     let shell = opens_shell(&args, config, &req.profile.name);
     let native = native_eligible(&args, &req.profile, config, shell);
-    let handoff = if shell { None } else { tern_handoff(&args, &req, dirs, config, &cwd, native) };
+    let carried = carried_session(&args, &req, dirs, config, native)?;
+    // Tern's own chat would start without the carried session's prompt.
+    let handoff = if shell || carried.is_some() { None } else { tern_handoff(&args, &req, dirs, config, &cwd, native) };
     let profile = &req.profile;
 
     // Before sbx lists the sandboxes, so that what it lists stays true.
@@ -1351,12 +1386,17 @@ pub fn run(args: RunArgs, dirs: &Dirs, config: &Config) -> Result<i32> {
     // Others may set the sandbox up again from here on: it is ready.
     drop(setup);
     let workdir = worktree.as_ref().map(|wt| wt.path.as_path());
+    let first_prompt = match &carried {
+        Some(session) => Some(transcript::stage(session, &dirs.runtime_dir(&state.name), config.sandbox_home())?),
+        None => None,
+    };
     let code = if shell {
         attach_shell(&sbx, profile, &state, workdir, keep_alive).map(|s| s.code().unwrap_or(1))
     } else if native::active() {
-        attach_native(&sbx, dirs, config, profile, &state, workdir, keep_alive, &description)
+        attach_native(&sbx, dirs, config, profile, &state, workdir, keep_alive, &description, first_prompt)
     } else {
-        attach(&sbx, dirs, Some(config), &args, profile, &state, workdir, Some(keep_alive), &description)
+        let prompt = first_prompt.as_deref();
+        attach(&sbx, dirs, Some(config), &args, profile, &state, workdir, Some(keep_alive), &description, prompt)
             .map(|s| s.code().unwrap_or(1))
     };
     if let Some(wt) = worktree {
@@ -1434,7 +1474,8 @@ fn opens_shell(args: &RunArgs, config: &Config, harness: &str) -> bool {
     if args.shell {
         return true;
     }
-    if args.no_shell || args.native || args.acp || args.no_attach || !args.agent_args.is_empty() {
+    if args.no_shell || args.native || args.acp || args.no_attach || args.from.is_some() || !args.agent_args.is_empty()
+    {
         return false;
     }
     config.attach(harness) == Attach::Shell
@@ -1545,6 +1586,7 @@ fn attach_native(
     workdir: Option<&Path>,
     keep_alive: KeepAlive,
     description: &str,
+    first_prompt: Option<String>,
 ) -> Result<i32> {
     log::step(format!("Starting {}", crate::tern::product_name(&profile.name)));
     // Mounts and hosts the agent asks for, and sbx's network approvals, show in the pane;
@@ -1602,6 +1644,7 @@ fn attach_native(
             let handle = link.handle();
             Box::new(move || handle.ask_activity())
         }),
+        first_prompt,
     };
     // While this session is the sandbox's primary, it looks for newer images.
     let updater = {
@@ -1723,6 +1766,7 @@ fn attach(
     workdir: Option<&Path>,
     keep_alive: Option<KeepAlive>,
     description: &str,
+    first_prompt: Option<&str>,
 ) -> Result<ExitStatus> {
     let launch = if args.acp {
         if profile.acp_command.is_empty() {
@@ -1761,14 +1805,31 @@ fn attach(
                 cmd.extend(args!["-e", "SAND_ASK_ON_HOST=1"]);
             }
         }
+        // A carried session's prompt goes where the agent takes a first prompt.
+        let words = match first_prompt {
+            Some(prompt) => {
+                let Some(before) = &profile.prompt_args else {
+                    bail!(
+                        "{} takes no first prompt on its command line, which continuing a session needs; \
+                         run it natively in Tern, or set harness.{}.prompt_args in config.toml",
+                        profile.name,
+                        profile.name
+                    );
+                };
+                let mut words = before.clone();
+                words.push(prompt.to_string());
+                words
+            }
+            None => args.agent_args.clone(),
+        };
         let extra = if profile.codex_tools() {
             // Leading flags keep sbx's default bypass flags even with a bare prompt.
             let home = config.context("missing Codex sandbox configuration")?.sandbox_home();
             let mut flags = vec!["-c".to_owned(), network::codex_server(home)?];
-            flags.extend(args.agent_args.iter().cloned());
+            flags.extend(words);
             flags
         } else {
-            agent_args(profile, &args.agent_args)
+            agent_args(profile, &words)
         };
         if !extra.is_empty() {
             if profile.bypass_args.is_empty() && !extra[0].starts_with('-') {
@@ -1857,7 +1918,7 @@ fn attach_prepared(
     let _session = lock::attach(dirs, &state.name, description)?;
     drop(setup);
     let sbx = Sbx::prepared(false);
-    let status = attach(&sbx, dirs, None, args, profile, state, None, None, description)?;
+    let status = attach(&sbx, dirs, None, args, profile, state, None, None, description, None)?;
     Ok(status.code().unwrap_or(1))
 }
 
