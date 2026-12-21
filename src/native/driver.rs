@@ -96,12 +96,13 @@ pub struct Driver {
     /// The directory above it last listed for an `@../` mention, and when.
     above_listed: Option<(String, Instant)>,
     /// Where those are listed: the sandbox, its workspace there and its mounts.
-    above_from: Option<(Sbx, String, String, Mounts)>,
+    sandbox_files: Option<(Sbx, String, String, Mounts)>,
     /// The host directories the sandbox mounts: an `@` mention leaving the
     /// workspace names something only in one of them.
     mounts: Vec<PathBuf>,
     /// Images pasted so far, for their ids.
     pasted_count: u64,
+    images: super::images::Loader,
     /// A message forced past the running turn: sent once its stop is confirmed.
     forced: Option<Prompt>,
     can_resume: bool,
@@ -167,9 +168,10 @@ impl Driver {
             workspace: None,
             files_listed: None,
             above_listed: None,
-            above_from: None,
+            sandbox_files: None,
             mounts: Vec::new(),
             pasted_count: 0,
+            images: Default::default(),
             forced: None,
             can_resume: false,
             can_fork: false,
@@ -242,6 +244,8 @@ impl Driver {
             }
             changed |= self.drain_agent();
             changed |= self.upload_thumbnails(session);
+            changed |= self.images.poll(&mut self.t.entries, session,
+                self.sandbox_files.as_ref().map(|(sbx, sandbox, ..)| (sbx, sandbox.as_str())), self.waker.as_ref());
             // Wake when a displayed countdown rolls over, even on an idle terminal.
             let now = crate::state::now();
             changed |= next_countdown.is_some_and(|at| at <= now);
@@ -475,7 +479,7 @@ impl Driver {
         } = spec;
         self.workspace = workspace.clone();
         self.mounts = mounts();
-        self.above_from = Some((sbx.clone(), sandbox.clone(), cwd.clone(), mounts));
+        self.sandbox_files = Some((sbx.clone(), sandbox.clone(), cwd.clone(), mounts));
         self.list_files();
         self.probe(sbx.clone(), profile, sandbox, mcp, workspace);
         self.usage_poke = usage_poke;
@@ -1148,7 +1152,7 @@ impl Driver {
     /// Lists what the sandbox has in `dir` above the workspace, off this
     /// thread, unless it was just listed.
     fn list_above(&mut self, dir: String) {
-        let Some((sbx, sandbox, cwd, mounts)) = self.above_from.clone() else { return };
+        let Some((sbx, sandbox, cwd, mounts)) = self.sandbox_files.clone() else { return };
         if self.above_listed.as_ref().is_some_and(|(d, at)| *d == dir && at.elapsed() < FILES_EVERY) {
             return;
         }
@@ -1487,7 +1491,7 @@ impl Driver {
             }
             // By id, so a `remove` that comes twice takes out only its own image.
             Msg::RemoveImage(id) => self.composer.images.retain(|i| i.id != id),
-            Msg::PreviewImage(image) => self.t.preview = Some(*image),
+            Msg::PreviewImage(image) => self.t.preview = Some(image),
             Msg::ClosePreview => self.t.preview = None,
             Msg::ShowChanges => self.show_changes(),
             Msg::CloseChanges => self.t.changes = None,
@@ -2168,12 +2172,13 @@ mod tests {
         // A preview opens over the session, takes the keys, and Esc closes it.
         let mut d = working();
         d.command(Command::Pasted(Ok(Clip::Image(b"png!".to_vec(), "image/png"))));
-        d.msg(Msg::PreviewImage(Box::new(d.composer.images[0].clone())));
+        let preview = Msg::PreviewImage(super::super::images::Preview {name: d.composer.images[0].name.clone(), blob: "test".into(), dims: None});
+        d.msg(preview.clone());
         assert!(d.t.preview.is_some());
         d.composer.insert("look");
         d.key(&Key::named("enter"));
         assert_eq!((d.t.preview.is_none(), d.composer.draft.as_str()), (true, "look"), "Enter closes, not sends");
-        d.msg(Msg::PreviewImage(Box::new(d.composer.images[0].clone())));
+        d.msg(preview);
         d.key(&Key::named("escape"));
         assert!(d.t.preview.is_none());
     }

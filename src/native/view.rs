@@ -22,6 +22,7 @@ use tern_sdk::ui::{
 use super::commands::{self, SlashCommand};
 use super::composer::{Alert, Composer};
 use super::files;
+use super::images::{Inline, Preview, Reply, State};
 use super::git::{DiffBody, FileDiff, Git};
 use super::model::{
     Approval, Blocked, Entry, Image, Permission, Question, SessionPicker, Setting, Setup, StepStatus, TargetKind,
@@ -43,6 +44,14 @@ use crate::runtime::ApiState;
 /// `.sf[data-role='…']`), a class more than Tern's, and sets every property
 /// it relies on rather than inheriting Tern's.
 pub const STYLE: &str = r#"
+.sf[data-role='sand.inline.image'], .sf[data-role='sand.inline.image'] img {
+	max-width: 100%;
+	max-height: 360px;
+	object-fit: contain;
+	object-position: left center;
+	cursor: zoom-in;
+	border-radius: 10px;
+}
 /* The floating composer: a card at the bottom of the column, the editor over a
    bar of chips, measured as Tern measures omp's in the floating chat. */
 .sf-col[data-role='sand.composer'] {
@@ -689,7 +698,7 @@ pub enum Msg {
     /// A pasted image taken out of the next message, by its id.
     RemoveImage(u64),
     /// An image shown full size over the session, and that closed.
-    PreviewImage(Box<Image>),
+    PreviewImage(Preview),
     ClosePreview,
     /// The branch chip: the workspace's changes in a sheet (again, from its
     /// Refresh), and that closed.
@@ -1037,13 +1046,48 @@ fn marked(label: &str, typed: &str) -> Vec<Span> {
     }
 }
 
-/// An image full size over the session, from the blob Tern already holds.
-fn preview(image: &Image) -> Node<Msg> {
-    let mut head = image.name.clone();
-    let mut picture = ui::image().key("image").alt(image.name.clone());
-    if let Some(blob) = &image.blob {
-        picture = picture.blob(blob.clone());
+fn inline_image(image: &Inline) -> Node<Msg> {
+    match &image.state {
+        State::Ready(preview) => {
+            let mut picture = ui::image().role("sand.inline.image")
+                .blob(preview.blob.clone()).alt(preview.name.clone())
+                .title(format!("{} · click to enlarge",preview.name))
+                .on_click(Msg::PreviewImage(preview.clone()));
+            if let Some((w,h)) = preview.dims {
+                picture = picture.w(w as f64).h(h as f64);
+            }
+            picture.into()
+        }
+        State::Failed(reason) => ui::text(format!("{} · {reason}", image.name)).tone("muted").into(),
+        _ => ui::text(format!("Loading {}…", image.name)).tone("muted").into(),
     }
+}
+
+fn agent_reply(key: String, reply: &Reply, streaming: bool) -> Node<Msg> {
+    if reply.images.is_empty() {
+        return ui::md(reply.text.clone()).key(key).prop("stream", streaming).into();
+    }
+    let mut col = ui::col().key(key).gap("sm");
+    let mut start = 0;
+    for (i,(range, image)) in reply.images.iter().enumerate() {
+        let before = &reply.text[start..range.start];
+        if !before.trim().is_empty() {
+            col = col.child(ui::md(before.to_string()).key(format!("t{i}")));
+        }
+        col = col.child(inline_image(image).key(format!("i{i}")));
+        start = range.end;
+    }
+    let tail = &reply.text[start..];
+    if !tail.trim().is_empty() {
+        col = col.child(ui::md(tail.to_string()).key(format!("t{}", reply.images.len())).prop("stream", streaming));
+    }
+    col.into()
+}
+
+/// An image full size over the session, from the blob Tern already holds.
+fn preview(image: &Preview) -> Node<Msg> {
+    let mut head = image.name.clone();
+    let mut picture = ui::image().key("image").alt(image.name.clone()).blob(image.blob.clone());
     if let Some((w, h)) = image.dims {
         head = format!("{head} · {w}×{h}");
         picture = picture.w(f64::from(w)).h(f64::from(h));
@@ -1205,7 +1249,7 @@ enum Block {
 /// Whether `entry` is a read that can join a group of reads: not one waiting for permission.
 fn groupable_read<'a>(entry: &'a Entry, t: &Transcript) -> Option<&'a ToolCall> {
     match entry {
-        Entry::Tool(tool) if tool.kind == "read" && t.permission.as_ref().is_none_or(|p| p.tool != tool.id) => {
+        Entry::Tool(tool) if tool.kind == "read" && !tool.content.iter().any(|c| matches!(c, ToolContent::Image(_))) && t.permission.as_ref().is_none_or(|p| p.tool != tool.id) => {
             Some(tool)
         }
         _ => None,
@@ -1276,9 +1320,10 @@ fn transcript(t: &Transcript, info: &Info) -> Vec<Node<Msg>> {
                 }
                 open = false;
             }
-            Entry::Agent(_) | Entry::Thought(_) | Entry::Error { .. } => {
+            Entry::Agent(_) | Entry::Image(_) | Entry::Thought(_) | Entry::Error { .. } => {
                 let child = match entry {
-                    Entry::Agent(text) => ui::md(text.clone()).key(key).prop("stream", streaming).into(),
+                    Entry::Agent(reply) => agent_reply(key,reply,streaming),
+                    Entry::Image(image) => inline_image(image).key(key),
                     Entry::Thought(thought) => thought_node(key, thought, streaming, t),
                     Entry::Error { text, detail } => error(key, text, detail.as_deref()),
                     _ => unreachable!("matched above"),
@@ -1566,7 +1611,7 @@ fn attachments(key: &str, images: &[Image], removable: bool) -> Node<Msg> {
             tile = tile
                 .blob(blob.clone())
                 .actions(vec![IconAction::new("open").icon("eye").title("Preview")])
-                .on_action("open", Msg::PreviewImage(Box::new(image.clone())));
+                .on_action("open", Msg::PreviewImage(Preview { name: image.name.clone(), dims: image.dims, blob: blob.clone() }));
         }
         if removable {
             tile = tile.on_action("remove", Msg::RemoveImage(image.id));
@@ -1803,7 +1848,7 @@ fn tool_node(key: String, tool: &ToolCall, permission: Option<&Permission>, t: &
         // As omp: everything starts folded to its preview but an edit, which
         // stays open while it is written; a failure stays open; what the person
         // folded or opened stays so.
-        let default = if failed {
+        let default = if failed || tool.content.iter().any(|c| matches!(c, ToolContent::Image(_))) {
             false
         } else if stat.is_some() {
             tool.status.settled()
@@ -1859,6 +1904,7 @@ fn tool_node(key: String, tool: &ToolCall, permission: Option<&Permission>, t: &
                 continue;
             }
             ToolContent::Text(text) => ui::md(text.clone()).key(i).into(),
+            ToolContent::Image(image) => inline_image(image).key(i),
             ToolContent::Diff { path, old, new } => {
                 ui::diff().key(i).path(path.clone()).prop("hunks", hunks(old.as_deref(), new)).into()
             }
@@ -2118,6 +2164,7 @@ fn run(tool: &ToolCall, blocks: Option<Vec<ui::Code<Msg>>>) -> Node<Msg> {
                     .follow(!tool.status.settled())
                     .preview(10)
                     .into(),
+                ToolContent::Image(image) => inline_image(image).key(i),
             ToolContent::Diff { path, old, new } => {
                     ui::diff().key(i).path(path.clone()).prop("hunks", hunks(old.as_deref(), new)).into()
                 }
@@ -5064,7 +5111,7 @@ mod tests {
         );
         assert_eq!(tile["actions"][0]["act"], "open", "Tern holds it: it previews in the pane");
         assert_eq!(tile["variant"], "chip", "Tern draws a tile without its action icons");
-        t.preview = Some(image.clone());
+        t.preview = Some(Preview { name:image.name.clone(), blob:image.blob.clone().unwrap(), dims:image.dims });
         let v = view(&t, &composer, &info());
         let overlay = find(region(&v, 2), "sand.preview").expect("the preview");
         assert_eq!(overlay.props()["head"], "Image 1 · 640×480");

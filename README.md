@@ -733,6 +733,13 @@ images over ACP. Tern does not hand a program a pasted image's bytes, so sand
 reads the clipboard of the machine it runs on (osascript on macOS, wl-paste or
 xclip on Linux, PowerShell on Windows), which over ssh is not yours.
 
+Agent replies can show images inline. For a screenshot in the sandbox, the
+agent can write `![Screenshot](sandbox:/tmp/screenshot.png)`. Sand reads the
+absolute path inside that sandbox and streams the image to Tern without
+saving a separate file on the host. Click the image to enlarge it. Images
+sent directly in ACP replies and tool results work too. Previews support
+PNG, JPEG, GIF and WebP up to 16 MiB each.
+
 Network access the sandbox was blocked from shows above the composer as a
 card with sbx's own options (allow once, always, deny…), answered with a
 click, for any harness. Claude Code, Codex and OpenCode get sand's mount and

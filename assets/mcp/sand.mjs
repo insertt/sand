@@ -288,7 +288,10 @@ async function handle(message) {
         protocolVersion: params?.protocolVersion ?? '2025-06-18',
         capabilities: { tools: {} },
         serverInfo: { name: 'sand', version: '1' },
-        instructions: process.env.SAND_ASK_ON_HOST === '1' ? TERN_INSTRUCTIONS : HOST_INSTRUCTIONS,
+        instructions: [
+          process.env.SAND_ASK_ON_HOST === '1' ? TERN_INSTRUCTIONS : HOST_INSTRUCTIONS,
+          process.env.SAND_IMAGE_INSTRUCTIONS,
+        ].filter(Boolean).join('\n\n'),
       })
     case 'ping':
       return result({})

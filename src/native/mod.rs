@@ -20,6 +20,7 @@ mod describe;
 mod driver;
 mod files;
 mod git;
+mod images;
 mod model;
 pub mod prompts;
 mod view;

@@ -10,6 +10,7 @@ use serde_json::Value;
 
 use super::commands::SlashCommand;
 use super::files::Link;
+use super::images::{Inline, Preview, Reply};
 use crate::log::Line;
 
 /// An image pasted into the composer, sent with a prompt.
@@ -52,7 +53,8 @@ impl Prompt {
 pub enum Entry {
     /// A message of the person's, with the images sent with it.
     User(String, Vec<Image>),
-    Agent(String),
+    Agent(Reply),
+    Image(Inline),
     Thought(Thought),
     Tool(ToolCall),
     /// Something sand says, such as a cancelled turn.
@@ -396,6 +398,7 @@ pub enum TargetKind {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum ToolContent {
+    Image(Inline),
     Text(String),
     Diff { path: String, old: Option<String>, new: String },
 }
@@ -600,8 +603,8 @@ pub struct Transcript {
     pub picker: Option<SessionPicker>,
     /// The model picker's menu, while open.
     pub model_menu: Option<ModelMenu>,
-    /// A pasted or sent image shown full size over the session.
-    pub preview: Option<Image>,
+    /// An image shown full size over the session.
+    pub preview: Option<Preview>,
     /// The workspace's changes, in a sheet the branch chip opens; `None`
     /// inside while they are read.
     pub changes: Option<Option<Vec<super::git::FileDiff>>>,
@@ -777,6 +780,7 @@ fn tool_content(content: &Value) -> Vec<ToolContent> {
     items
         .iter()
         .filter_map(|item| match item["type"].as_str()? {
+            "content" if item["content"]["type"] == "image" => Some(ToolContent::Image(Inline::acp(&item["content"]))),
             "content" => block_text(&item["content"]).map(ToolContent::Text),
             "diff" => Some(ToolContent::Diff {
                 path: item["path"].as_str().unwrap_or_default().to_string(),
@@ -936,11 +940,18 @@ impl Transcript {
     pub fn apply(&mut self, update: &Value, now: Instant) {
         match update["sessionUpdate"].as_str().unwrap_or_default() {
             "agent_message_chunk" => {
-                let Some(text) = block_text(&update["content"]) else { return };
+                let block = &update["content"];
                 self.settle_thought(now);
-                match self.entries.last_mut() {
-                    Some(Entry::Agent(message)) => message.push_str(&text),
-                    _ => self.entries.push(Entry::Agent(text)),
+                if block["type"] == "image" {
+                    self.entries.push(Entry::Image(Inline::acp(block)));
+                } else if let Some(text) = block_text(block) {
+                    if let Some(Entry::Agent(reply)) = self.entries.last_mut() {
+                        reply.push(&text);
+                    } else {
+                        let mut reply = Reply::default();
+                        reply.push(&text);
+                        self.entries.push(Entry::Agent(reply));
+                    }
                 }
             }
             "user_message_chunk" => {
@@ -1129,7 +1140,7 @@ impl Transcript {
             .iter()
             .filter_map(|c| match c {
                 ToolContent::Text(text) => Some(text.as_str()),
-                ToolContent::Diff { .. } => None,
+                ToolContent::Diff { .. } | ToolContent::Image(_) => None,
             })
             .collect();
         let blocks = crate::network::blocks_in(&text.join("\n"));
@@ -1173,6 +1184,7 @@ impl Transcript {
     /// Forgets the conversation (setup stays), for another session.
     pub fn reset_conversation(&mut self) {
         self.entries.clear();
+        self.preview = None;
         self.tools.clear();
         self.folds.clear();
         self.plan.clear();
@@ -1492,7 +1504,7 @@ mod tests {
         let Entry::Thought(thought) = &t.entries[1] else { panic!("{:?}", t.entries[1]) };
         assert_eq!(thought.text, "Let me think");
         assert_eq!(thought.took, Some(Duration::from_secs(2)));
-        assert_eq!(t.entries[2], Entry::Agent("Hello, world".into()));
+        assert_eq!(t.entries[2], Entry::Agent(Reply { text:"Hello, world".into(), images: vec![] }));
     }
 
     #[test]

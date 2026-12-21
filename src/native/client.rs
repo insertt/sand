@@ -139,6 +139,10 @@ pub const INSTRUCTIONS: &str = "Whenever a shell or command tool takes a `descri
 a clear 5-10 word summary of what the command does, in plain words (e.g. \"List files in the current \
 directory\", \"Run the unit tests\"). The interface shows it as the command's title.";
 
+const IMAGE_INSTRUCTIONS: &str = "To show an image you generated in the sandbox, use Markdown such as \
+`![Screenshot](sandbox:/tmp/screenshot.png)` with its absolute sandbox path. \
+Sand displays PNG, JPEG, GIF and WebP images up to 16 MiB inline. Leave the file in the sandbox.";
+
 impl Client {
     pub fn new(to: Box<dyn Write + Send>, paths: Option<PathMap>) -> Self {
         Self { to, paths, next_id: 1, calls: HashMap::new(), servers: json!([]), system_prompt: false }
@@ -195,7 +199,16 @@ impl Client {
     fn session(&self, cwd: &str, fields: Value) -> Value {
         let mut params = json!({"cwd": cwd, "mcpServers": self.servers});
         if self.system_prompt {
-            params["systemPrompt"] = json!({"mode": "append", "content": [{"type": "text", "text": INSTRUCTIONS}]});
+            let text = format!("{INSTRUCTIONS}\n\n{IMAGE_INSTRUCTIONS}");
+            params["systemPrompt"] = json!({"mode": "append", "content": [{"type": "text", "text": text}]});
+        } else if let Some(servers) = params["mcpServers"].as_array_mut() {
+            // Some agents take instructions only through MCP. Scope these to
+            // native sessions, since the same server also runs in plain CLIs.
+            for server in servers.iter_mut().filter(|s| s["name"] == "sand-acp") {
+                if let Some(env) = server["env"].as_array_mut() {
+                    env.push(json!({"name":"SAND_IMAGE_INSTRUCTIONS", "value":IMAGE_INSTRUCTIONS}));
+                }
+            }
         }
         if let (Some(params), Value::Object(fields)) = (params.as_object_mut(), fields) {
             params.extend(fields);
@@ -344,6 +357,17 @@ mod tests {
     }
 
     #[test]
+    fn native_image_guidance_reaches_agents_without_system_prompts() {
+        let mut client = Client::new(Box::new(Shared::default()), None);
+        client.servers = json!([crate::network::mcp_server("/home/agent")]);
+        let params = client.session("/w", json!({}));
+        let env = params["mcpServers"][0]["env"].as_array().unwrap();
+        assert!(env.iter().any(|e| e["name"]=="SAND_IMAGE_INSTRUCTIONS" && e["value"].as_str().unwrap().contains("sandbox:/")));
+        client.system_prompt = true;
+        assert_eq!(client.session("/w", json!({}))["mcpServers"], client.servers);
+    }
+
+    #[test]
     fn sessions_append_sands_instructions_when_the_agent_takes_a_system_prompt() {
         let out = Shared::default();
         let mut client = Client::new(Box::new(out.clone()), None);
@@ -357,7 +381,7 @@ mod tests {
         for line in &lines {
             assert!(line["params"].pointer("/_meta/claudeCode/options/tools").is_none());
         }
-        let prompt = json!({"mode": "append", "content": [{"type": "text", "text": INSTRUCTIONS}]});
+        let prompt = json!({"mode": "append", "content": [{"type": "text", "text": format!("{INSTRUCTIONS}\n\n{IMAGE_INSTRUCTIONS}")}]});
         assert_eq!(lines[1]["params"]["systemPrompt"], prompt);
         assert_eq!((&lines[2]["params"]["systemPrompt"], &lines[2]["params"]["sessionId"]), (&prompt, &json!("S")));
     }
