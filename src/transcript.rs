@@ -18,7 +18,7 @@
 //! transcript says never becomes a path on the host.
 
 use std::fs;
-use std::io::{BufReader, Read};
+use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
@@ -31,8 +31,10 @@ use crate::config::Config;
 use crate::harness::Profile;
 use crate::paths::{Dirs, RUNTIME_DIR_NAME, container_path, expand_tilde};
 
-/// How much of a transcript is read to describe it in a list.
+/// How much of a transcript is read to describe it in a list: its start,
+/// and, for the model used last, its end.
 const HEAD: u64 = 512 << 10;
+const TAIL: u64 = 256 << 10;
 /// How long a tool call's input and output may be in the rendered transcript.
 const TOOL_INPUT: usize = 600;
 const TOOL_OUTPUT: usize = 1500;
@@ -62,7 +64,7 @@ impl Kind {
         Self::ALL.into_iter().find(|k| k.harness() == name)
     }
 
-    fn product(self) -> &'static str {
+    pub fn product(self) -> &'static str {
         crate::tern::product_name(self.harness())
     }
 
@@ -87,6 +89,8 @@ pub struct Session {
     pub cwd: Option<String>,
     /// The harness's title for it, or else the person's first message.
     pub title: Option<String>,
+    /// The model its last response came from (`claude-opus-5-5`, `astra`).
+    pub model: Option<String>,
     /// When its transcript last changed, in Unix seconds.
     pub updated: i64,
     pub path: PathBuf,
@@ -95,7 +99,7 @@ pub struct Session {
 }
 
 impl Session {
-    fn in_workspace(&self, workspace: &str) -> bool {
+    pub fn in_workspace(&self, workspace: &str) -> bool {
         let workspace = workspace.trim_end_matches('/');
         self.cwd.as_deref().is_some_and(|cwd| {
             cwd == workspace || cwd.strip_prefix(workspace).is_some_and(|rest| rest.starts_with('/'))
@@ -106,7 +110,7 @@ impl Session {
         self.id.get(..8).unwrap_or(&self.id)
     }
 
-    fn label(&self) -> String {
+    pub fn label(&self) -> String {
         let title = self.title.as_deref().unwrap_or("(no message yet)");
         format!("{} session {} “{title}”", self.kind.product(), self.short_id())
     }
@@ -133,6 +137,8 @@ struct Parsed {
     id: Option<String>,
     cwd: Option<String>,
     title: Option<String>,
+    /// The model of the last response read.
+    model: Option<String>,
     items: Vec<Item>,
     /// Codex: messages read from the model's items, dropped when the rollout
     /// has the events that say the same without the instructions around them.
@@ -206,6 +212,10 @@ impl Parsed {
         }
         let content = &v["message"]["content"];
         if kind == "assistant" {
+            // Claude Code writes `<synthetic>` for messages it made up itself.
+            if let Some(model) = text(&v["message"]["model"]).filter(|m| !m.starts_with('<')) {
+                self.model = Some(model);
+            }
             for block in content.as_array().into_iter().flatten() {
                 match block["type"].as_str() {
                     Some("text") => {
@@ -285,7 +295,12 @@ impl Parsed {
                 self.id = self.id.take().or_else(|| text(&payload["id"]));
                 self.cwd = self.cwd.take().or_else(|| text(&payload["cwd"]));
             }
-            "turn_context" => self.cwd = self.cwd.take().or_else(|| text(&payload["cwd"])),
+            "turn_context" => {
+                self.cwd = self.cwd.take().or_else(|| text(&payload["cwd"]));
+                if let Some(model) = text(&payload["model"]) {
+                    self.model = Some(model);
+                }
+            }
             "compacted" => {
                 if let Some(t) = text(&payload["message"]) {
                     self.items.push(Item::Summary(t));
@@ -454,20 +469,29 @@ fn date(secs: i64) -> String {
 
 /// Reads up to `limit` bytes of a transcript, whole lines only.
 fn read(kind: Kind, path: &Path, limit: u64) -> Result<Parsed> {
+    let mut parsed = Parsed::default();
+    read_into(kind, path, 0, limit, &mut parsed)?;
+    Ok(parsed.finish())
+}
+
+/// Reads `limit` bytes of a transcript from `from` on into `parsed`, whole
+/// lines only: a read that starts mid-file skips the line it starts in.
+fn read_into(kind: Kind, path: &Path, from: u64, limit: u64, parsed: &mut Parsed) -> Result<u64> {
     let meta = fs::symlink_metadata(path).with_context(|| format!("reading {}", path.display()))?;
     if !meta.file_type().is_file() {
         bail!("{} is not a regular file", path.display());
     }
-    let file = fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    let mut file = fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    file.seek(SeekFrom::Start(from))?;
     let mut reader = BufReader::with_capacity(1 << 16, file.take(limit));
-    let mut parsed = Parsed::default();
     let mut line = Vec::new();
+    let mut first = from > 0;
     while let Some((_, whole)) = read_line(&mut reader, &mut line)? {
-        if whole && !line.is_empty() {
+        if whole && !line.is_empty() && !std::mem::take(&mut first) {
             parsed.line(kind, &line);
         }
     }
-    Ok(parsed.finish())
+    Ok(meta.len())
 }
 
 /// The session a transcript holds, from its first lines.
@@ -478,10 +502,20 @@ fn describe(kind: Kind, path: &Path, sandbox: Option<String>) -> Option<Session>
         .ok()
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .map_or(0, |d| d.as_secs() as i64);
-    let parsed = read(kind, path, HEAD).ok()?;
+    let mut head = Parsed::default();
+    let len = read_into(kind, path, 0, HEAD, &mut head).ok()?;
+    let parsed = head.finish();
     // A file with nothing said yet (a session opened and left) has nothing to continue.
     if !parsed.items.iter().any(|i| matches!(i, Item::User(_) | Item::Summary(_))) {
         return None;
+    }
+    // The model last used is near the end of a long transcript.
+    let mut model = parsed.model.clone();
+    if len > HEAD {
+        let mut tail = Parsed::default();
+        if read_into(kind, path, len.saturating_sub(TAIL).max(HEAD), TAIL, &mut tail).is_ok() && tail.model.is_some() {
+            model = tail.model;
+        }
     }
     let stem = path.file_stem()?.to_string_lossy();
     // Codex names its rollouts `rollout-<time>-<id>`.
@@ -491,42 +525,68 @@ fn describe(kind: Kind, path: &Path, sandbox: Option<String>) -> Option<Session>
         id: parsed.id.unwrap_or_else(fallback),
         cwd: parsed.cwd,
         title: parsed.title,
+        model,
         updated,
         path: path.to_path_buf(),
         sandbox,
     })
 }
 
-/// Every session sand can find, the latest first: in the history of every
-/// sandbox, and in the harnesses' configuration directories on the host.
-pub fn discover(dirs: &Dirs, config: &Config) -> Vec<Session> {
-    let mut roots: Vec<(Kind, PathBuf, Option<String>)> = Vec::new();
-    if let Ok(entries) = fs::read_dir(dirs.sandboxes_dir()) {
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let history = entry.path().join("history");
-            for kind in Kind::ALL {
-                roots.push((kind, history.join(kind.layout().0), Some(name.clone())));
+/// Where sessions are found: the history of every sandbox, and the
+/// harnesses' configuration directories on the host. It needs no config
+/// once made, so the native surface can look again from its own thread.
+#[derive(Clone, Debug, Default)]
+pub struct Finder {
+    sandboxes: PathBuf,
+    host: Vec<(Kind, PathBuf)>,
+}
+
+impl Finder {
+    pub fn new(dirs: &Dirs, config: &Config) -> Self {
+        let host = Kind::ALL
+            .into_iter()
+            .filter_map(|kind| {
+                let dir = Profile::resolve(kind.harness(), config).ok()?.host_config_dir?;
+                Some((kind, expand_tilde(&dir, &dirs.home).join(kind.layout().1)))
+            })
+            .collect();
+        Self { sandboxes: dirs.sandboxes_dir(), host }
+    }
+
+    /// Every session found, the latest first.
+    pub fn sessions(&self) -> Vec<Session> {
+        let mut roots: Vec<(Kind, PathBuf, Option<String>)> = Vec::new();
+        if let Ok(entries) = fs::read_dir(&self.sandboxes) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let history = entry.path().join("history");
+                for kind in Kind::ALL {
+                    roots.push((kind, history.join(kind.layout().0), Some(name.clone())));
+                }
             }
         }
-    }
-    for kind in Kind::ALL {
-        let host = Profile::resolve(kind.harness(), config)
-            .ok()
-            .and_then(|p| p.host_config_dir)
-            .map(|dir| expand_tilde(&dir, &dirs.home));
-        if let Some(dir) = host {
-            roots.push((kind, dir.join(kind.layout().1), None));
+        roots.extend(self.host.iter().map(|(kind, dir)| (*kind, dir.clone(), None)));
+        let mut sessions = Vec::new();
+        for (kind, root, sandbox) in roots {
+            let mut files = Vec::new();
+            transcripts(&root, kind.layout().2, &mut files);
+            sessions.extend(files.iter().filter_map(|path| describe(kind, path, sandbox.clone())));
         }
+        sessions.sort_by(|a, b| b.updated.cmp(&a.updated).then_with(|| a.id.cmp(&b.id)));
+        sessions
     }
-    let mut sessions = Vec::new();
-    for (kind, root, sandbox) in roots {
-        let mut files = Vec::new();
-        transcripts(&root, kind.layout().2, &mut files);
-        sessions.extend(files.iter().filter_map(|path| describe(kind, path, sandbox.clone())));
-    }
-    sessions.sort_by(|a, b| b.updated.cmp(&a.updated).then_with(|| a.id.cmp(&b.id)));
-    sessions
+}
+
+/// Every session sand can find, the latest first.
+pub fn discover(dirs: &Dirs, config: &Config) -> Vec<Session> {
+    Finder::new(dirs, config).sessions()
+}
+
+/// Unix seconds as ISO 8601, as ACP gives a session's `updatedAt`.
+pub fn iso(secs: i64) -> String {
+    let (y, m, d) = civil_from_days(secs.div_euclid(86_400) as i32);
+    let s = secs.rem_euclid(86_400);
+    format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z", s / 3600, s / 60 % 60, s % 60)
 }
 
 /// The session `spec` names: `HARNESS` (its latest in `workspace`),
@@ -876,6 +936,7 @@ mod tests {
             id: id.into(),
             cwd: Some(cwd.into()),
             title: Some("t".into()),
+            model: None,
             updated,
             path: PathBuf::new(),
             sandbox: None,
@@ -949,7 +1010,40 @@ mod tests {
     }
 
     #[test]
+    fn the_model_last_used_is_kept_from_the_start_or_the_end() {
+        let claude = parse(
+            Kind::Claude,
+            &[
+                json!({"type": "user", "message": {"content": "hi"}}),
+                json!({"type": "assistant", "message": {"model": "claude-sonnet-5-5", "content": []}}),
+                json!({"type": "assistant", "message": {"model": "claude-opus-5-5", "content": []}}),
+                json!({"type": "assistant", "message": {"model": "<synthetic>", "content": []}}),
+            ],
+        );
+        assert_eq!(claude.model.as_deref(), Some("claude-opus-5-5"));
+        let codex = parse(Kind::Codex, &[rollout("turn_context", json!({"cwd": "/w", "model": "astra"}))]);
+        assert_eq!(codex.model.as_deref(), Some("astra"));
+
+        // Past what a list reads of its start, the model comes from its end.
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("rollout.jsonl");
+        let mut text = String::new();
+        text.push_str(&format!("{}\n", rollout("session_meta", json!({"id": "big", "cwd": "/w"}))));
+        text.push_str(&format!("{}\n", rollout("turn_context", json!({"model": "gpt-5"}))));
+        text.push_str(&format!("{}\n", rollout("event_msg", json!({"type": "user_message", "message": "go"}))));
+        let filler = rollout("event_msg", json!({"type": "agent_message", "message": "x".repeat(4000)}));
+        while (text.len() as u64) < HEAD + 1000 {
+            text.push_str(&format!("{filler}\n"));
+        }
+        text.push_str(&format!("{}\n", rollout("turn_context", json!({"model": "astra"}))));
+        fs::write(&file, text).unwrap();
+        let s = describe(Kind::Codex, &file, None).unwrap();
+        assert_eq!((s.id.as_str(), s.model.as_deref()), ("big", Some("astra")));
+    }
+
+    #[test]
     fn dates_are_utc() {
+        assert_eq!(iso(1_797_851_710), "2026-12-21T11:15:10Z");
         assert_eq!(date(0), "1970-01-01 00:00 UTC");
         assert_eq!(date(1_797_851_710), "2026-12-21 11:15 UTC");
     }

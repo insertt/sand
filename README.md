@@ -307,6 +307,9 @@ native surface. It does not go with `--acp`, `--no-attach`, `--shell` or agent
 arguments. A harness sand has no profile for takes the prompt only natively,
 unless you tell sand how its command line takes one with `prompt_args` (for
 example `prompt_args = ["--prompt"]`, or `[]` for a positional prompt).
+On Tern's native surface, `--from` with the harness's own session in the
+sandbox that holds it resumes that session instead, falling back to the
+transcript when the agent cannot resume it.
 
 ## What sand sets up
 
@@ -748,6 +751,14 @@ session; `/mount <dir>[:ro|:rw]` mounts a directory of your computer into the
 sandbox, like `sand mount`, with no further question since you typed it; and
 `/help` lists them all. Resuming and forking need an agent that supports ACP's
 session listing, loading and forking.
+
+The session picker also lists the Claude Code and Codex sessions of the other
+harness in this project, marked with its name. Each row leads with the logo of
+the model the session last used, which the Model column names. On another
+harness's session, Enter (Continue in …) continues it here from its transcript,
+as `--from` does, and Tab (Switch to …) ends this session and starts sand again
+in the same pane with that harness, in the sandbox that holds the session,
+resuming it there.
 
 Click the gear in the composer or type `/settings` to change sand’s defaults
 for future runs. Choose the default harness, start in a shell, toggle the

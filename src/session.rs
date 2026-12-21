@@ -1390,10 +1390,16 @@ pub fn run(args: RunArgs, dirs: &Dirs, config: &Config) -> Result<i32> {
         Some(session) => Some(transcript::stage(session, &dirs.runtime_dir(&state.name), config.sandbox_home())?),
         None => None,
     };
+    // A session of this harness that this sandbox holds is resumed natively; the prompt is the fallback.
+    let resume = carried
+        .as_ref()
+        .filter(|s| native::active() && s.kind.harness() == profile.agent && s.sandbox.as_deref() == Some(&*state.name))
+        .map(|s| (s.id.clone(), s.title.clone()));
     let code = if shell {
         attach_shell(&sbx, profile, &state, workdir, keep_alive).map(|s| s.code().unwrap_or(1))
     } else if native::active() {
-        attach_native(&sbx, dirs, config, profile, &state, workdir, keep_alive, &description, first_prompt)
+        let carried = Carried { first_prompt, resume };
+        attach_native(&sbx, dirs, config, profile, &state, workdir, keep_alive, &description, carried)
     } else {
         let prompt = first_prompt.as_deref();
         attach(&sbx, dirs, Some(config), &args, profile, &state, workdir, Some(keep_alive), &description, prompt)
@@ -1574,6 +1580,35 @@ fn link(dirs: &Dirs, state: &SandboxState, description: &str, bridge: bool, stat
     )
 }
 
+/// How a native chat starts when `--from` carries a session over.
+struct Carried {
+    first_prompt: Option<String>,
+    resume: Option<(String, Option<String>)>,
+}
+
+/// Starts sand again with the harness of a session the person chose to
+/// continue in it, in its sandbox, resuming it there; answers its exit code.
+pub fn switch(to: native::Switch, dirs: &Dirs) -> Result<i32> {
+    let mut args: Vec<String> = vec![to.harness.clone()];
+    if let Some(name) = &to.sandbox {
+        args.extend(["--name".to_string(), name.clone()]);
+        // Attach to it as it is, without the "different setup" question.
+        if state::load(dirs, name)?.is_some() {
+            args.push("--resume".to_string());
+        }
+    }
+    args.extend(["--native".to_string(), "--from".to_string(), format!("{}:{}", to.harness, to.session)]);
+    log::step(format!("Switching to {}", crate::tern::product_name(&to.harness)));
+    // Ctrl+C is the new sand's to handle.
+    IN_SESSION.store(true, Ordering::SeqCst);
+    let mut cmd = std::process::Command::new(env::current_exe()?);
+    cmd.args(&args);
+    if let Some(dir) = &to.workspace {
+        cmd.current_dir(dir);
+    }
+    Ok(cmd.status()?.code().unwrap_or(1))
+}
+
 /// Runs the chat on the native surface that showed setup: sand starts the
 /// agent's ACP server and is its client. `keep_alive` is let go once it ends.
 #[allow(clippy::too_many_arguments)]
@@ -1586,7 +1621,7 @@ fn attach_native(
     workdir: Option<&Path>,
     keep_alive: KeepAlive,
     description: &str,
-    first_prompt: Option<String>,
+    carried: Carried,
 ) -> Result<i32> {
     log::step(format!("Starting {}", crate::tern::product_name(&profile.name)));
     // Mounts and hosts the agent asks for, and sbx's network approvals, show in the pane;
@@ -1644,7 +1679,13 @@ fn attach_native(
             let handle = link.handle();
             Box::new(move || handle.ask_activity())
         }),
-        first_prompt,
+        first_prompt: carried.first_prompt,
+        resume: carried.resume,
+        others: Some(native::Others {
+            finder: transcript::Finder::new(dirs, config),
+            runtime: dirs.runtime_dir(&state.name),
+            sandbox_home: config.sandbox_home().to_string(),
+        }),
     };
     // While this session is the sandbox's primary, it looks for newer images.
     let updater = {

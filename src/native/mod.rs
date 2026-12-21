@@ -88,6 +88,8 @@ pub enum Command {
     /// What the sandbox has in a directory above the workspace (`../`),
     /// listed for an `@` mention, and the host directories it mounts.
     Above(String, Vec<String>, Vec<PathBuf>),
+    /// The sessions of every harness, found for the session picker.
+    Discovered(Vec<crate::transcript::Session>),
     /// Talk to this agent (tests stand one in for `sbx exec`).
     #[cfg(test)]
     Agent(client::Client, Receiver<client::Incoming>),
@@ -139,6 +141,44 @@ pub struct ChatSpec {
     pub activity_ask: Option<Box<dyn Fn() + Send>>,
     /// Sent as soon as the session is ready: what continues a session of another harness (`--from`).
     pub first_prompt: Option<String>,
+    /// A session of this agent to resume instead of starting one (`--from` with its own harness), and its
+    /// title; `first_prompt` carries it over from its transcript should the agent not resume it.
+    pub resume: Option<(String, Option<String>)>,
+    /// The sessions of the other harnesses, for the session picker.
+    pub others: Option<Others>,
+}
+
+/// Where the session picker finds the other harnesses' sessions, and where it
+/// stages one's transcript for this agent to continue.
+#[derive(Clone, Debug)]
+pub struct Others {
+    pub finder: crate::transcript::Finder,
+    /// The sandbox's runtime directory, `~/.sand` in it.
+    pub runtime: PathBuf,
+    pub sandbox_home: String,
+}
+
+/// A session the person chose to continue in its own harness: the chat ends
+/// and sand starts again with that harness (see [`switch_requested`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Switch {
+    pub harness: String,
+    /// The sandbox whose history holds the session; `None` for one on the host.
+    pub sandbox: Option<String>,
+    pub session: String,
+    /// The primary workspace on the host, where sand starts again.
+    pub workspace: Option<PathBuf>,
+}
+
+static SWITCH: Mutex<Option<Switch>> = Mutex::new(None);
+
+fn request_switch(switch: Switch) {
+    *SWITCH.lock().unwrap_or_else(PoisonError::into_inner) = Some(switch);
+}
+
+/// The harness the person chose to switch to, once the chat has ended.
+pub fn switch_requested() -> Option<Switch> {
+    SWITCH.lock().unwrap_or_else(PoisonError::into_inner).take()
 }
 
 /// Reads the host directories a sandbox mounts, as they are at the time.
