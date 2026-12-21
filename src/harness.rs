@@ -93,6 +93,9 @@ pub struct Profile {
     pub vertex_token_env: Option<String>,
     /// Set when the harness authenticates through Vertex AI.
     pub vertex: Option<Vertex>,
+    /// sbx service whose credential the agent signs in with (`sbx secret set
+    /// <service>`); sand offers that sign-in when sbx has none.
+    pub sign_in: Option<String>,
 }
 
 /// sand's mod for an agent's own UI.
@@ -152,6 +155,7 @@ impl Profile {
             vertex_overlay: None,
             vertex_token_env: None,
             vertex: None,
+            sign_in: None,
         }
     }
 
@@ -229,6 +233,7 @@ impl Profile {
                 statusline: StatuslineKind::Codex,
                 acp_command: strings(&["npx", "-y", "@agentclientprotocol/codex-acp"]),
                 api_check_url: Some("https://api.openai.com/v1/models".into()),
+                sign_in: Some("openai".into()),
                 import_skills: true,
                 // No mod: sand asks about sbx's approvals on the host.
                 network_prompts: true,

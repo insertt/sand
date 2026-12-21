@@ -36,6 +36,7 @@ use crate::paths::{Dirs, POLICY_DIR_NAME, REQUESTS_DIR_NAME, RUNTIME_DIR_NAME, c
 use crate::registry;
 use crate::runtime::{self, ApiState};
 use crate::sbx::{KeepAlive, Sbx, shell_quote};
+use crate::signin;
 use crate::state::{self, InternalMount, Kind, SandboxState};
 use crate::sync;
 use crate::template;
@@ -1144,6 +1145,32 @@ pub fn run(args: RunArgs, dirs: &Dirs, config: &Config) -> Result<i32> {
         remove_sandbox(&sbx, dirs, &req.name, true)?;
         exists = false;
         current = None;
+    }
+
+    // Before the sandbox is created, which is when sbx gives the agent its credential.
+    // ACP mode has no one to ask.
+    if !args.acp
+        && signin::ensure(&sbx, profile, exists.then_some(req.name.as_str()), select)? == signin::Outcome::Recreate
+    {
+        if lock::sessions(dirs, &req.name).is_empty() {
+            log::step(format!("Recreating '{}' to pick up the sign-in", req.name));
+            if let Some(state) = current.as_ref() {
+                req.mounts = mounts::plan(&state.mounts, &req.mounts, Strategy::Merge).result;
+                for server in &state.mcp {
+                    if !req.mcp.contains(server) {
+                        req.mcp.push(server.clone());
+                    }
+                }
+            }
+            remove_sandbox(&sbx, dirs, &req.name, true)?;
+            exists = false;
+            current = None;
+        } else {
+            log::warn(format!(
+                "other sessions use '{}', so it is kept; `sand {} --recreate` creates it again once they end",
+                req.name, profile.name
+            ));
+        }
     }
 
     mcp::ensure_registered(&sbx, config, &req.mcp)?;

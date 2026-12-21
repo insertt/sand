@@ -21,6 +21,7 @@ mod registry;
 mod runtime;
 mod sbx;
 mod session;
+mod signin;
 mod state;
 mod status;
 mod sync;

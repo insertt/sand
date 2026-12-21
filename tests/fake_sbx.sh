@@ -59,6 +59,10 @@ case "$cmd" in
     fi
     [ "$*" = "bash -l" ] && { echo "SHELL-STARTED"; exit "${FAKE_SBX_RUN_EXIT:-0}"; }
     case "$1" in
+      printenv)
+        [ "$2" = SBX_CRED_OPENAI_MODE ] && [ -n "${FAKE_SBX_KIT_MODE:-}" ] || exit 1
+        echo "$FAKE_SBX_KIT_MODE"
+        ;;
       true) exit 0 ;;
       cat)
         # Files the "sandbox" contains are provided by the test under $root/files.
@@ -172,6 +176,12 @@ case "$cmd" in
     ;;
   secret)
     [ -z "${FAKE_SBX_SECRET_FAIL:-}" ] || { echo "fake sbx: secret source could not be resolved" >&2; exit 1; }
+    # The secrets `secret ls --json` lists, when the test gives them.
+    if [ "${1:-}" = ls ] && [ -n "${FAKE_SBX_SECRETS:-}" ]; then printf '%s\n' "$FAKE_SBX_SECRETS"; fi
+    ;;
+  inspect)
+    [ -n "${FAKE_SBX_AUTH_MODE:-}" ] || { echo "fake sbx: unsupported command 'inspect'" >&2; exit 2; }
+    printf '{"name": "%s", "auth_mode": "%s"}\n' "$1" "$FAKE_SBX_AUTH_MODE"
     ;;
   template)
     ;;

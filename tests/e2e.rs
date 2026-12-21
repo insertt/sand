@@ -1812,3 +1812,50 @@ fn apply_script_installs_the_staged_config_and_prunes_stale_files() {
     assert!(!installed.join("commands/review/go.md").exists(), "deleted on the host, so removed in the sandbox");
     assert_eq!(fs::read_to_string(installed.join("commands/own.md")).unwrap(), "made in the sandbox");
 }
+
+#[test]
+fn codex_without_an_openai_credential_is_told_how_to_sign_in() {
+    let env = Env::new();
+    let out = env.command(&["codex"]).env("FAKE_SBX_SECRETS", r#"{"secrets": []}"#).output().unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(stderr(&out).contains("codex is not signed in: sbx has no openai credential"), "{}", stderr(&out));
+    assert!(stderr(&out).contains("`sbx secret set openai --oauth`"), "{}", stderr(&out));
+    let log = env.take_log();
+    // Without a terminal nothing is run on the person's behalf.
+    assert!(!has(&log, "secret set"), "{log:#?}");
+
+    // Signed in since, but the sandbox was created before: it is kept, with a word on --recreate.
+    let secrets =
+        r#"{"secrets": [{"scope": "global", "type": "service", "name": "openai", "secret": "(oauth configured)"}]}"#;
+    let out = env
+        .command(&["codex"])
+        .env("FAKE_SBX_SECRETS", secrets)
+        .env("FAKE_SBX_AUTH_MODE", "none · openai")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(stderr(&out).contains("was created before sbx had a credential for openai"), "{}", stderr(&out));
+    assert!(stderr(&out).contains("`sand codex --recreate` creates it again"), "{}", stderr(&out));
+    assert!(!has(&env.take_log(), "rm "), "the sandbox must not be removed without asking");
+
+    // inspect can reflect a newer host login than the installed kit.
+    let out = env
+        .command(&["codex"])
+        .env("FAKE_SBX_SECRETS", secrets)
+        .env("FAKE_SBX_AUTH_MODE", "oauth · openai")
+        .env("FAKE_SBX_KIT_MODE", "none")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(stderr(&out).contains("sand codex --recreate"), "{}", stderr(&out));
+    assert!(!has(&env.take_log(), "rm "));
+
+    // Created with the credential: not a word about it.
+    let out = env
+        .command(&["codex"])
+        .env("FAKE_SBX_SECRETS", secrets)
+        .env("FAKE_SBX_AUTH_MODE", "oauth · openai")
+        .output()
+        .unwrap();
+    assert!(!stderr(&out).contains("not signed in") && !stderr(&out).contains("--recreate"), "{}", stderr(&out));
+}

@@ -696,7 +696,14 @@ impl Driver {
                 }
             }
             (Call::Initialize | Call::NewSession, Err(err)) => {
-                self.t.exited(format!("{} could not start a session: {err}", self.info.product), None, now);
+                let product = &self.info.product;
+                let detail = err.to_lowercase().contains("authentication required").then(|| {
+                    format!(
+                        "{product} is not signed in. Start the session again and sand offers to sign it in through sbx \
+                         (it may recreate the sandbox to pick the sign-in up; history is kept)."
+                    )
+                });
+                self.t.exited(format!("{product} could not start a session: {err}"), detail, now);
             }
             (Call::Prompt, Ok(result)) => {
                 let stop = result["stopReason"].as_str();
