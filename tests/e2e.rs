@@ -1087,7 +1087,7 @@ fn acp_mode_keeps_stdout_clean_and_merges_without_asking() {
     assert_eq!(String::from_utf8_lossy(&out.stdout), "ACP-READY\n", "stdout must carry only the ACP stream");
     let log = env.take_log();
     let acp = format!(
-        "exec -i --workdir {} codex-proj bash -lc exec npx -y @agentclientprotocol/codex-acp",
+        "exec -i --workdir {} codex-proj bash -lc [ -n \"$NPM_CONFIG_PREFIX\" ] && mkdir -p \"$NPM_CONFIG_PREFIX/lib\" 2>/dev/null; exec npx -y @agentclientprotocol/codex-acp",
         env.p(&env.proj)
     );
     assert_eq!(log.last().unwrap(), &acp);
@@ -1135,7 +1135,7 @@ fn a_sandbox_handed_over_to_terns_chat_is_attached_without_setup() {
     assert_eq!(String::from_utf8_lossy(&out.stdout), "ACP-READY\n");
     let log = env.take_log();
     let acp = format!(
-        "exec -i --workdir {} claude-proj bash -lc exec npx -y @agentclientprotocol/claude-agent-acp",
+        "exec -i --workdir {} claude-proj bash -lc [ -n \"$NPM_CONFIG_PREFIX\" ] && mkdir -p \"$NPM_CONFIG_PREFIX/lib\" 2>/dev/null; exec npx -y @agentclientprotocol/claude-agent-acp",
         env.p(&env.proj)
     );
     assert_eq!(log, vec![acp], "only the agent is started");
@@ -1300,7 +1300,7 @@ fn vertex_auth_registers_a_refreshing_token_secret_and_points_claude_at_vertex()
     let log = env.take_log();
     assert!(starting(&log, "secret").is_empty(), "{log:#?}");
     assert!(stderr(&out).contains("already registered"), "{}", stderr(&out));
-    assert!(has(&log, "bash -lc ANTHROPIC_AUTH_TOKEN=sand-vertex-claude-proj exec "), "{log:#?}");
+    assert!(has(&log, " ANTHROPIC_AUTH_TOKEN=sand-vertex-claude-proj exec "), "{log:#?}");
     // The ACP banner is not read before the agent starts, so the API is not probed.
     assert!(!has(&log, "curl -sS"), "{log:#?}");
 

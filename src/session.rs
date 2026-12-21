@@ -1636,8 +1636,18 @@ fn acp_launch(profile: &Profile, state: &SandboxState, workdir: Option<&Path>) -
         cmd.extend(args!["--workdir", dir]);
     }
     let env = vertex_env(profile, &state.name).map(|pair| format!("{} ", shell_quote(&pair))).unwrap_or_default();
-    cmd.extend(args![&state.name, "bash", "-lc", format!("{env}exec {command}")]);
+    cmd.extend(args![&state.name, "bash", "-lc", format!("{}{env}exec {command}", npm_prefix_guard(profile))]);
     cmd
+}
+
+/// For an ACP command run through npx: creates `$NPM_CONFIG_PREFIX/lib`
+/// first. The codex template's prefix holds only `bin/`, and its npm 9 then
+/// fails every npx with `ENOENT: lstat '<prefix>/lib'`.
+fn npm_prefix_guard(profile: &Profile) -> &'static str {
+    match profile.acp_command.first().map(String::as_str) {
+        Some("npx") => r#"[ -n "$NPM_CONFIG_PREFIX" ] && mkdir -p "$NPM_CONFIG_PREFIX/lib" 2>/dev/null; "#,
+        _ => "",
+    }
 }
 
 fn log_summary(summary: &network::Summary) {

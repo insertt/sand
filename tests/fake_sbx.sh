@@ -83,7 +83,7 @@ case "$cmd" in
       bash)
         case "$3" in
           curl*) printf '{"ok":true}\n%s' "${FAKE_SBX_API_CODE:-200}" ;;
-          exec*) echo "ACP-READY" ;;
+          exec*|*"; exec "*) echo "ACP-READY" ;;
         esac
         exit 0
         ;;
