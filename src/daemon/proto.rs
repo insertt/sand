@@ -220,7 +220,10 @@ pub enum ToClient {
 pub fn read<T: for<'de> Deserialize<'de>>(reader: &mut impl BufRead) -> io::Result<Option<T>> {
     let mut line = Vec::new();
     loop {
-        let buf = reader.fill_buf()?;
+        let buf = match reader.fill_buf() {
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            result => result?,
+        };
         if buf.is_empty() {
             return if line.is_empty() { Ok(None) } else { Err(io::Error::from(io::ErrorKind::UnexpectedEof)) };
         }
@@ -277,6 +280,21 @@ mod tests {
         let json = serde_json::to_value(&request).unwrap();
         assert_eq!(json["provider"], "codex");
         assert_eq!(serde_json::from_value::<ToDaemon>(json).unwrap(), request);
+    }
+
+    #[test]
+    fn an_interrupted_read_keeps_the_partial_message() {
+        struct InterruptedOnce(bool);
+
+        impl io::Read for InterruptedOnce {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                if std::mem::take(&mut self.0) { Err(io::ErrorKind::Interrupted.into()) } else { Ok(0) }
+            }
+        }
+
+        use std::io::Read;
+        let stream = b"12".as_slice().chain(InterruptedOnce(true)).chain(b"34\n".as_slice());
+        assert_eq!(read::<u32>(&mut BufReader::new(stream)).unwrap(), Some(1234));
     }
 
     #[test]
