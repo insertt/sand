@@ -702,14 +702,43 @@ fn block_text(block: &Value) -> Option<String> {
 const HOST_TOOLS: [&str; 5] = ["host_run", "host_capture", "host_stop", "tern_ls", "request_mount"];
 
 /// The host tool `name` calls, from Claude Code's `mcp__<server>__<tool>`
-/// or the ACP adapter's `<server>: <tool>` title, for a server of sand's.
+/// or an ACP title (`<server>: <tool>` or Codex's `Tool: <server>/<tool>`).
 fn host_tool(name: &str) -> Option<&'static str> {
-    let (server, tool) =
-        name.strip_prefix("mcp__").and_then(|rest| rest.split_once("__")).or_else(|| name.split_once(": "))?;
+    let (server, tool) = name
+        .strip_prefix("mcp__")
+        .and_then(|rest| rest.split_once("__"))
+        .or_else(|| name.strip_prefix("Tool: ").and_then(|rest| rest.split_once('/')))
+        .or_else(|| name.split_once(": "))?;
+    sand_tool(server, tool)
+}
+
+fn sand_tool(server: &str, tool: &str) -> Option<&'static str> {
     if server != "sand" && !server.starts_with("sand-") && !server.starts_with("sand_") {
         return None;
     }
     HOST_TOOLS.into_iter().find(|t| *t == tool.trim())
+}
+
+/// Tern's ACP chat also recognizes Claude metadata and Codex MCP invocations.
+/// Prefer the structured identity over a display title that may change.
+fn host_call(fields: &Value, title: &str) -> Option<&'static str> {
+    let meta = &fields["_meta"];
+    for name in [&meta["tool_name"], &meta["claudeCode"]["toolName"], &fields["name"]] {
+        if let Some(name) = name.as_str().filter(|name| name.starts_with("mcp__")) {
+            return host_tool(name);
+        }
+    }
+    let raw = &fields["rawInput"];
+    let flagged = meta["is_mcp_tool_call"] == true;
+    if (flagged || raw.get("arguments").is_some())
+        && let (Some(server), Some(tool)) = (raw["server"].as_str(), raw["tool"].as_str())
+    {
+        return sand_tool(server, tool);
+    }
+    if flagged && let Some((server, tool)) = title.strip_prefix("mcp.").and_then(|s| s.split_once('.')) {
+        return sand_tool(server, tool);
+    }
+    fields["name"].as_str().and_then(host_tool).or_else(|| host_tool(title))
 }
 
 /// What a tool acts on, from its input or the locations it reports.
@@ -784,7 +813,7 @@ impl ToolCall {
         if let Some(kind) = fields["kind"].as_str() {
             self.kind = kind.to_string();
         }
-        if let Some(host) = fields["name"].as_str().and_then(host_tool).or_else(|| host_tool(&self.title)) {
+        if let Some(host) = host_call(fields, &self.title) {
             self.host = Some(host);
         }
         // A command run on the host is a command: it draws as Bash does.
@@ -794,8 +823,15 @@ impl ToolCall {
         if let Some(status) = fields["status"].as_str().and_then(ToolStatus::parse) {
             self.set_status(status, now);
         }
+        // Codex ACP wraps MCP arguments in its serialized McpInvocation.
+        let raw = &fields["rawInput"];
+        let input = if raw["server"].is_string() && raw["tool"].is_string() && raw["arguments"].is_object() {
+            &raw["arguments"]
+        } else {
+            raw
+        };
         if (fields.get("rawInput").is_some() || fields.get("locations").is_some())
-            && let Some(target) = target(&fields["rawInput"], &fields["locations"])
+            && let Some(target) = target(input, &fields["locations"])
         {
             self.label = match &target {
                 (command, TargetKind::Command) => super::describe::describe(command),
@@ -806,7 +842,6 @@ impl ToolCall {
         // Claude Code's CLI accepts `command_description` for a command's
         // `description` (since 2.1.295), and the input keeps the key the model used;
         // sand's own MCP tools take a `reason`.
-        let input = &fields["rawInput"];
         if let Some(description) = ["description", "command_description", "reason"]
             .iter()
             .find_map(|key| input[*key].as_str().map(str::trim).filter(|d| !d.is_empty()))
@@ -1423,6 +1458,43 @@ mod tests {
         assert_eq!(host_tool("mcp__other__host_run"), None);
         assert_eq!(host_tool("sand: something_else"), None);
         assert_eq!(host_tool("Bash"), None);
+    }
+
+    #[test]
+    fn host_calls_follow_acp_metadata_and_structured_invocations() {
+        for fields in [
+            json!({"_meta": {"tool_name": "mcp__sand__host_run"}}),
+            json!({"_meta": {"claudeCode": {"toolName": "mcp__sand-acp__host_run"}}}),
+            json!({"rawInput": {"server": "sand", "tool": "host_run", "arguments": {}}}),
+            json!({"title": "mcp.sand.host_run", "_meta": {"is_mcp_tool_call": true}}),
+        ] {
+            let now = Instant::now();
+            let mut tool = ToolCall::new("1", now);
+            tool.merge(&fields, now);
+            tool.merge(&json!({"status": "completed"}), now);
+            assert_eq!(tool.host, Some("host_run"));
+            assert_eq!(tool.kind, "execute");
+        }
+        let other = json!({"rawInput": {"server": "other", "tool": "host_run", "arguments": {}}});
+        assert_eq!(host_call(&other, "sand: host_run"), None);
+        assert_eq!(host_call(&json!({}), "mcp.sand.host_run"), None);
+    }
+
+    #[test]
+    fn codex_mcp_invocations_show_the_host_command_and_reason() {
+        let now = Instant::now();
+        let mut tool = ToolCall::new("1", now);
+        tool.merge(
+            &json!({"title": "Tool: sand-acp/host_run",
+            "rawInput": {"server": "sand-acp", "tool": "host_run",
+                         "arguments": {"command": "docker ps", "reason": "List containers"}}}),
+            now,
+        );
+        assert_eq!(tool.host, Some("host_run"));
+        assert_eq!(tool.kind, "execute");
+        assert_eq!(tool.target, Some(("docker ps".into(), TargetKind::Command)));
+        assert_eq!(tool.summary(), Some("List containers"));
+        assert_eq!(host_tool("Tool: other/host_run"), None);
     }
 
     #[test]
