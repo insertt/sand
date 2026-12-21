@@ -2,23 +2,23 @@
 
 ## Tern Terminal and the Tern SDK
 
-Check both upstream repositories before guessing how a feature works or
+Check the upstream repository before guessing how a feature works or
 saying it cannot be done.
 
 - [Tern Terminal](https://github.com/stencil-hq/tern) implements rendering,
   input, wire handling, the CLI, settings and plugins. Match the user's
   `tern --version` to a release tag when available. Use `main` for new work.
-- [Tern SDK](https://github.com/stencil-hq/tern-sdk) defines the Rust API
-  sand uses in `src/native/`. Read the commit after `#` in the `tern-sdk`
-  source in `Cargo.lock`. The branch in `Cargo.toml` tracks `main`. Tern
-  also includes an `sdk/` tree that can differ from sand's locked crate.
+- The Tern SDK lives in the same repository under `sdk/` and defines the
+  Rust API sand uses in `src/native/` (crate `sdk/rust`). Read the commit
+  after `#` in the `tern-sdk` source in `Cargo.lock`. The branch in
+  `Cargo.toml` tracks `main`, so the locked SDK commit can differ from the
+  Tern release the user runs.
 
 Clone outside sand if the sources are missing. A shallow clone may need a
 separate fetch of the desired tag or commit.
 
 ```sh
 git clone --depth 1 https://github.com/stencil-hq/tern /tmp/tern
-git clone --depth 1 https://github.com/stencil-hq/tern-sdk /tmp/tern-sdk
 ```
 
 ### Tern Terminal source map
@@ -40,6 +40,8 @@ git clone --depth 1 https://github.com/stencil-hq/tern-sdk /tmp/tern-sdk
   `app/tern/src/plugins/cx/`.
 
 ### Tern SDK source map
+
+Paths are relative to `sdk/` in the Tern repository.
 
 - `rust/src/ui/mod.rs`: node builders and their props (`select`, `tool`,
   `effort`, `editor`, …).

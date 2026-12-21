@@ -991,7 +991,7 @@ dependencies = [
 [[package]]
 name = "tern-sdk"
 version = "0.2.0"
-source = "git+https://github.com/stencil-hq/tern-sdk?branch=main#1744b93e40361f93dd44066344e42ac2888f4daf"
+source = "git+https://github.com/stencil-hq/tern?branch=main#5803524438263d8d76024bfbcf373c4b27eaf4f1"
 dependencies = [
  "base64",
  "libc",
