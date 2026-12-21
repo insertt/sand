@@ -222,25 +222,41 @@ pub fn start(info: Info) -> bool {
 /// shell says its own again at its next prompt.
 fn report_dir(dir: &std::path::Path) -> std::io::Result<()> {
     use std::io::Write;
-    let mut name = [0u8; 256];
-    // SAFETY: the buffer is writable for its whole length, which is passed.
-    let host = if unsafe { libc::gethostname(name.as_mut_ptr().cast(), name.len()) } == 0 {
-        let end = name.iter().position(|&b| b == 0).unwrap_or(name.len());
-        String::from_utf8_lossy(&name[..end]).into_owned()
-    } else {
-        String::new()
-    };
+    #[cfg(unix)]
+    let host = hostname();
+    #[cfg(windows)]
+    let host = env::var("COMPUTERNAME")
+        .ok()
+        .filter(|s| s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_')))
+        .unwrap_or_default();
     let mut out = std::io::stdout().lock();
     write!(out, "\x1b]7;file://{host}{}\x1b\\", file_url_path(dir))?;
     out.flush()
 }
 
+#[cfg(unix)]
+fn hostname() -> String {
+    let mut name = [0u8; 256];
+    // SAFETY: the buffer is writable for its whole length, which is passed.
+    if unsafe { libc::gethostname(name.as_mut_ptr().cast(), name.len()) } == 0 {
+        let end = name.iter().position(|&b| b == 0).unwrap_or(name.len());
+        String::from_utf8_lossy(&name[..end]).into_owned()
+    } else {
+        String::new()
+    }
+}
+
 /// A path as a `file://` URL's: `/` kept, every byte but the unreserved ones percent-encoded.
 fn file_url_path(dir: &std::path::Path) -> String {
-    use std::os::unix::ffi::OsStrExt;
+    let bytes = dir.as_os_str().as_encoded_bytes();
     let mut path = String::new();
-    for &b in dir.as_os_str().as_bytes() {
+    // Tern accepts /C:/dir for drives and //server/share for UNC paths.
+    if cfg!(windows) && bytes.get(1) == Some(&b':') {
+        path.push('/');
+    }
+    for &b in bytes {
         match b {
+            b'\\' if cfg!(windows) => path.push('/'),
             b'/' | b'-' | b'.' | b'_' | b'~' | b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' => path.push(b as char),
             _ => path.push_str(&format!("%{b:02X}")),
         }
@@ -625,6 +641,14 @@ mod tests {
             while next(&mut seen).is_some() {}
             seen
         })
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_workspaces_use_file_url_drives_and_shares() {
+        use std::path::Path;
+        assert_eq!(file_url_path(Path::new(r"C:\Users\me\My Repo")), "/C%3A/Users/me/My%20Repo");
+        assert_eq!(file_url_path(Path::new(r"\\server\share\dir")), "//server/share/dir");
     }
 
     #[test]
