@@ -26,6 +26,7 @@ use super::model::{
     Approval, Choice, Entry, Image, ModelMenu, Prompt, Question, SessionEntry, SessionPicker, Setting, Transcript, Turn,
 };
 use super::prompts;
+use super::settings::{Action, Dialog};
 use super::view::{Completion, EDITOR, Info, Msg, STYLE, completions, view};
 use super::{ChatSpec, Command, ConfirmAnswer, Mounts, Update};
 use crate::log::Line;
@@ -271,24 +272,20 @@ impl Driver {
                             return Ok(());
                         }
                     } else {
-                        let open = self.t.model_menu.is_some();
+                        let focused = self.editor_focus();
                         self.key(&key);
-                        // The model menu closed from the keys: the composer has them back.
-                        if open && self.t.model_menu.is_none() {
-                            session.focus(sf, Some(EDITOR))?;
+                        if focused != self.editor_focus() {
+                            session.focus(sf, self.editor_focus())?;
                         }
                     }
                 }
                 Some(Input::Msg(Msg::Focus, _)) => {
-                    session.focus(sf, Some(EDITOR))?;
+                    session.focus(sf, self.editor_focus())?;
                     continue;
                 }
                 Some(Input::Msg(msg, _)) => {
                     self.msg(msg);
-                    // A click on a button never leaves the composer without the keys,
-                    // but the model menu takes them while open, for its search.
-                    let field = if self.t.model_menu.is_some() { None } else { Some(EDITOR) };
-                    session.focus(sf, field)?;
+                    session.focus(sf, self.editor_focus())?;
                 }
                 Some(Input::Event(event)) => {
                     if !self.event(&event, session.surface_id(sf)) {
@@ -968,6 +965,7 @@ impl Driver {
                     .composer
                     .refuse(format!("sand cannot mount from here; run `sand mount {dir}` on this computer"), "error"),
             },
+            Builtin::Settings => self.apply_msg(Msg::Settings(Action::Open)),
             Builtin::Help => {
                 let agent = self.t.commands.iter().map(|c| format!("/{}", c.name)).collect::<Vec<_>>().join(" ");
                 let sand: Vec<String> =
@@ -1065,7 +1063,7 @@ impl Driver {
         let draft = self.composer.take();
         let text = self.composer.expand(&draft);
         match commands::parse(&text).filter(|_| self.composer.images.is_empty()) {
-            Some(command) if self.t.turn == Turn::Idle => {
+            Some(command) if self.t.turn == Turn::Idle || command == Builtin::Settings => {
                 self.keep_sent(&draft);
                 self.builtin(command);
             }
@@ -1352,7 +1350,19 @@ impl Driver {
         self.composer.settle_alert();
     }
 
+    fn editor_focus(&self) -> Option<&'static str> {
+        (self.t.model_menu.is_none() && self.t.settings.is_none()).then_some(EDITOR)
+    }
+
     fn apply_msg(&mut self, msg: Msg) {
+        if let Some(dialog) = &mut self.t.settings {
+            if let Msg::Settings(action) = msg
+                && dialog.apply(action)
+            {
+                self.t.settings = None;
+            }
+            return;
+        }
         // Tern runs the panel's `outside` only for presses outside the
         // composer: any other control the person uses, a chip of the bar
         // included, closes it here, so what that control opens shows. The
@@ -1533,6 +1543,14 @@ impl Driver {
                     ask();
                 }
             }
+            Msg::Settings(Action::Open) => {
+                self.t.model_menu = None;
+                match crate::paths::Dirs::discover().and_then(|dirs| Dialog::open(dirs.config_file)) {
+                    Ok(dialog) => self.t.settings = Some(dialog),
+                    Err(err) => self.composer.refuse(format!("Could not open settings: {err}"), "error"),
+                }
+            }
+            Msg::Settings(_) => {}
             Msg::CloseUsage => self.t.usage = false,
             Msg::Suggest(prompt) => {
                 self.composer.set(&prompt);
@@ -1552,6 +1570,14 @@ impl Driver {
         // Any other key takes back a first press of the exit keys.
         if !is_interrupt(key) && !key.is("ctrl+d") {
             self.t.exit_armed = None;
+        }
+        if self.t.settings.is_some() {
+            if key.is("escape") {
+                self.t.settings = None;
+            } else if key.is("ctrl+s") || key.is("cmd+s") {
+                self.apply_msg(Msg::Settings(Action::Save));
+            }
+            return;
         }
         // The preview is modal: it takes the keys but those that quit.
         if self.t.preview.is_some() && !is_interrupt(key) && !key.is("ctrl+d") {
@@ -2288,6 +2314,28 @@ mod tests {
         assert!(d.t.usage);
         assert_eq!(d.t.activity_updated_at, Some(updated));
         assert_eq!(d.t.activity, Some(activity));
+    }
+
+    #[test]
+    fn settings_keep_keys_and_send_events_out_of_the_draft() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let mut d = idle();
+        d.composer.set("unfinished");
+        d.t.settings = Some(Dialog::open(path.clone()).unwrap());
+        assert_eq!(d.editor_focus(), None);
+        d.msg(Msg::Settings(Action::Nightly(true)));
+        d.msg(Msg::Send("accidental".into()));
+        d.key(&Key::named("enter"));
+        d.key(&Key::named("escape"));
+        assert_eq!(d.editor_focus(), Some(EDITOR));
+        assert!(!path.exists());
+        d.t.settings = Some(Dialog::open(path.clone()).unwrap());
+        d.msg(Msg::Settings(Action::Nightly(true)));
+        d.key(&ctrl("s"));
+        assert!(d.t.settings.is_none());
+        assert_eq!(fs::read_to_string(path).unwrap(), "nightly = true\n");
+        assert_eq!(d.composer.draft, "unfinished");
     }
 
     #[test]

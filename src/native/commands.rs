@@ -26,6 +26,7 @@ pub enum Builtin {
     Fork,
     /// Mount a host directory into the sandbox (`DIR`, `DIR:ro`, `DIR:rw`).
     Mount(Option<String>),
+    Settings,
     Help,
 }
 
@@ -35,6 +36,7 @@ const BUILTINS: &[(&str, &str, Option<&str>)] = &[
     ("new", "Start a new session", None),
     ("fork", "Go on in a copy of this session, leaving the original as it is", None),
     ("mount", "Mount a directory of this computer into the sandbox", Some("<dir>[:ro|:rw]")),
+    ("settings", "Change sand defaults for future runs", None),
     ("help", "List the commands", None),
 ];
 
@@ -58,6 +60,7 @@ pub fn parse(text: &str) -> Option<Builtin> {
         "new" | "clear" => Builtin::New,
         "fork" => Builtin::Fork,
         "mount" => Builtin::Mount((!args.is_empty()).then(|| args.to_string())),
+        "settings" => Builtin::Settings,
         "help" => Builtin::Help,
         _ => return None,
     })
@@ -101,6 +104,7 @@ mod tests {
     #[test]
     fn sands_commands_are_recognized() {
         assert_eq!(parse("/sessions"), Some(Builtin::Sessions));
+        assert_eq!(parse("/settings"), Some(Builtin::Settings));
         assert_eq!(parse(" /resume  abc-123 "), Some(Builtin::Resume(Some("abc-123".into()))));
         assert_eq!(parse("/resume"), Some(Builtin::Resume(None)));
         assert_eq!(parse("/new"), Some(Builtin::New));
@@ -116,7 +120,10 @@ mod tests {
         let agent = [agent("review"), agent("resume"), agent("release-notes")];
         let names = |draft: &str| complete(draft, &agent).into_iter().map(|c| c.name).collect::<Vec<_>>();
         assert_eq!(names("/re"), ["resume", "review", "release-notes"]);
-        assert_eq!(names("/"), ["sessions", "resume", "new", "fork", "mount", "help", "review", "release-notes"]);
+        assert_eq!(
+            names("/"),
+            ["sessions", "resume", "new", "fork", "mount", "settings", "help", "review", "release-notes"]
+        );
         assert!(names("/resume").is_empty(), "a command typed whole needs no completion");
         assert!(names("/review x").is_empty());
         assert!(names("hi").is_empty());

@@ -24,6 +24,7 @@ mod git;
 mod images;
 mod model;
 pub mod prompts;
+mod settings;
 mod view;
 
 use std::env;

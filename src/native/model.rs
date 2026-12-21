@@ -624,6 +624,7 @@ pub struct Transcript {
     pub changes: Option<Option<Vec<super::git::FileDiff>>>,
     /// The usage panel the cost in the bar opens, while open.
     pub usage: bool,
+    pub settings: Option<super::settings::Dialog>,
     /// The permissions' panel the shield opens, while open.
     pub access: bool,
     /// The efforts' panel the effort's ring opens, while open.
@@ -687,6 +688,7 @@ impl Default for Transcript {
             preview: None,
             changes: None,
             usage: false,
+            settings: None,
             access: false,
             effort_menu: false,
             resuming: None,
