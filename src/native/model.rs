@@ -511,6 +511,8 @@ pub struct ToolCall {
     pub label: Option<String>,
     /// Codex terminal titles are another rendering of the command.
     terminal: bool,
+    /// The text is what the command's terminal showed: raw, never Markdown.
+    pub streamed: bool,
     /// One of sand's own host tools (`host_run`, `host_capture`, …), by its
     /// MCP tool name: the head names it, and `host_run` draws as a command.
     pub host: Option<&'static str>,
@@ -1003,6 +1005,7 @@ impl ToolCall {
             description: None,
             label: None,
             terminal: false,
+            streamed: false,
             host: None,
             content: Vec::new(),
             started: now,
@@ -1062,17 +1065,28 @@ impl ToolCall {
         {
             self.description = Some(description.to_string());
         }
-        if fields.get("content").is_some_and(|c| !c.is_null()) {
+        // Content that only names the command's terminal says nothing of its
+        // output, which comes in `_meta`: what is shown stays.
+        let names_terminal = fields["content"]
+            .as_array()
+            .is_some_and(|items| !items.is_empty() && items.iter().all(|item| item["type"] == "terminal"));
+        if fields.get("content").is_some_and(|c| !c.is_null()) && !names_terminal {
             self.content = tool_content(&fields["content"]);
+            self.streamed = false;
         }
-        // Codex ACP sends chunks even when the client offers no terminal.
-        // The last chunk can arrive with the exit status, including on replay.
+        // `terminal_output_delta` adds to what the terminal shows, and
+        // `terminal_output` is all of it: Claude Code's adapter ends a command
+        // it streamed with its whole output. The last chunk can arrive with the
+        // exit status, including on replay.
         let meta = &fields["_meta"];
-        if let Some(chunk) = meta["terminal_output_delta"]["data"]
-            .as_str()
-            .or_else(|| meta["terminal_output"]["data"].as_str())
-            .filter(|s| !s.is_empty())
+        let whole = meta["terminal_output"]["data"].as_str();
+        if let Some(chunk) = whole.or_else(|| meta["terminal_output_delta"]["data"].as_str()).filter(|s| !s.is_empty())
         {
+            // Text from before the terminal's (why a call was denied) goes too.
+            if whole.is_some() || !self.streamed {
+                self.content.retain(|c| !matches!(c, ToolContent::Text(_)));
+            }
+            self.streamed = true;
             match self.content.last_mut() {
                 Some(ToolContent::Text(text)) => text.push_str(chunk),
                 _ => self.content.push(ToolContent::Text(chunk.to_string())),
@@ -1893,6 +1907,46 @@ mod tests {
         assert_eq!(tool.content, vec![ToolContent::Text("/w\n".into())]);
         // Without terminal_info this might be an explicit shell invocation.
         assert_eq!(tool.target, Some(("/bin/bash -lc 'pwd'".into(), TargetKind::Command)));
+    }
+
+    /// As claude-agent-acp 0.119.1 reports a command that runs for seconds.
+    #[test]
+    fn a_running_commands_output_grows_until_its_result_replaces_it() {
+        let (mut t, now) = (Transcript::default(), Instant::now());
+        let terminal = json!([{"type": "terminal", "terminalId": "t1"}]);
+        t.apply(
+            &json!({"sessionUpdate": "tool_call", "toolCallId": "t1", "title": "Terminal", "kind": "execute",
+                "status": "pending", "rawInput": {}, "content": terminal,
+                "_meta": {"terminal_info": {"terminal_id": "t1"}}}),
+            now,
+        );
+        assert!(t.tool("t1").unwrap().content.is_empty());
+        let mut says = |key: &str, data: &str| {
+            let meta = json!({key: {"terminal_id": "t1", "data": data}});
+            t.apply(&json!({"sessionUpdate": "tool_call_update", "toolCallId": "t1", "_meta": meta}), now);
+            t.tool("t1").unwrap().content.clone()
+        };
+        assert_eq!(says("terminal_output_delta", "one\n"), [ToolContent::Text("one\n".into())]);
+        assert_eq!(says("terminal_output_delta", "two\n"), [ToolContent::Text("one\ntwo\n".into())]);
+        let whole = [ToolContent::Text("Exit code 3\none\ntwo\nthree".into())];
+        assert_eq!(says("terminal_output", "Exit code 3\none\ntwo\nthree"), whole);
+        // The result can name the terminal again: the output stays.
+        t.apply(
+            &json!({"sessionUpdate": "tool_call_update", "toolCallId": "t1", "status": "failed", "content": terminal,
+                "_meta": {"terminal_exit": {"terminal_id": "t1", "exit_code": 3}}}),
+            now,
+        );
+        let tool = t.tool("t1").unwrap();
+        assert_eq!((tool.status, tool.content.as_slice()), (ToolStatus::Failed, whole.as_slice()));
+    }
+
+    #[test]
+    fn terminal_output_takes_the_place_of_earlier_text() {
+        let now = Instant::now();
+        let mut tool = ToolCall::new("1", now);
+        tool.merge(&json!({"content": [{"type": "content", "content": {"type": "text", "text": "Denied"}}]}), now);
+        tool.merge(&json!({"_meta": {"terminal_output_delta": {"data": "Denied: not now"}}}), now);
+        assert_eq!(tool.content, [ToolContent::Text("Denied: not now".into())]);
     }
 
     #[test]

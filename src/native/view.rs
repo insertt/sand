@@ -2222,7 +2222,7 @@ fn bash_blocks(tool: &ToolCall) -> Option<Vec<ui::Code<Msg>>> {
     let words = super::describe::single_command(script.as_deref().unwrap_or(command))?;
     let (program, args) = words.split_first()?;
     let args: Vec<_> = args.iter().map(String::as_str).collect();
-    let text = code_body(text);
+    let text = if tool.streamed { text.strip_suffix('\n').unwrap_or(text) } else { code_body(text) };
     if text.is_empty() {
         return None;
     }
@@ -2378,6 +2378,29 @@ fn unfence(text: &str) -> String {
     body.trim_end().strip_suffix("```").unwrap_or(body).trim_matches('\n').trim_end().to_string()
 }
 
+/// How much of a running command's output is drawn: each addition sends the
+/// text anew. All of it is there once the command ends.
+const LIVE_OUTPUT: usize = 64 * 1024;
+
+/// A command's output to draw. A terminal's is raw: its indentation and any
+/// fence in it are the command's own.
+fn command_text(tool: &ToolCall, text: &str) -> String {
+    if !tool.streamed {
+        return unfence(text);
+    }
+    let text = text.trim_start_matches('\n').trim_end();
+    if tool.status.settled() { text.to_string() } else { last_lines(text, LIVE_OUTPUT).to_string() }
+}
+
+/// The whole lines in the last `max` bytes of `text`, or those bytes if they
+/// are all one line.
+fn last_lines(text: &str, max: usize) -> &str {
+    let Some(over) = text.len().checked_sub(max).filter(|over| *over > 0) else { return text };
+    let from = (over..text.len()).find(|&i| text.is_char_boundary(i)).unwrap_or(text.len());
+    let tail = &text[from..];
+    tail.split_once('\n').map_or(tail, |(_, lines)| lines)
+}
+
 /// Whether a command's body draws the command: when the head has a
 /// description in its place, or the command takes more than a line.
 fn shows_command(tool: &ToolCall) -> bool {
@@ -2416,7 +2439,9 @@ fn run(tool: &ToolCall, blocks: Option<Vec<ui::Code<Msg>>>) -> Node<Msg> {
         for (i, content) in tool.content.iter().enumerate() {
             let child: Node<Msg> = match content {
                 // Claude Code sends the description as the content until output comes.
-                ToolContent::Text(text) if tool.description.as_deref() == Some(text.trim()) => continue,
+                ToolContent::Text(text) if !tool.streamed && tool.description.as_deref() == Some(text.trim()) => {
+                    continue;
+                }
                 // A command run on the host: its output, without what sand tells the agent.
                 ToolContent::Text(text) if tool.host.is_some() => {
                     let text = unfence(text);
@@ -2429,7 +2454,7 @@ fn run(tool: &ToolCall, blocks: Option<Vec<ui::Code<Msg>>>) -> Node<Msg> {
                         .preview(10)
                         .into()
                 }
-                ToolContent::Text(text) => ui::ansi(unfence(text))
+                ToolContent::Text(text) => ui::ansi(command_text(tool, text))
                     .key(i)
                     .role("omp.tool.bash.output")
                     .follow(!tool.status.settled())
@@ -6514,6 +6539,42 @@ mod tests {
         assert_eq!(find(tool.child_nodes(), "omp.tool.bash.command").unwrap().props()["text"], script);
         let output = find(tool.child_nodes(), "omp.tool.bash.output").unwrap();
         assert_eq!(output.props()["text"], "hello\nerror");
+    }
+
+    #[test]
+    fn a_running_command_shows_its_output_so_far_as_the_terminal_has_it() {
+        let (mut t, now) = (Transcript::default(), Instant::now());
+        t.apply(
+            &json!({"sessionUpdate": "tool_call", "toolCallId": "t1", "kind": "execute", "status": "pending",
+                "title": "git status -s", "rawInput": {"command": "git status -s", "description": "Show changes"},
+                "_meta": {"terminal_info": {"terminal_id": "t1"}}}),
+            now,
+        );
+        let output = |t: &Transcript| {
+            let v = view(t, &Composer::default(), &info());
+            json!(find(region(&v, 0), "omp.tool.bash.output").unwrap().props())
+        };
+        let update = |fields: Value| {
+            let mut update = json!({"sessionUpdate": "tool_call_update", "toolCallId": "t1"});
+            update.as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
+            update
+        };
+        t.apply(&update(json!({"_meta": {"terminal_output_delta": {"data": " M a.rs\n"}}})), now);
+        // Tern keeps the step the agent works on open only while nothing follows it.
+        let v = view(&t, &Composer::default(), &info());
+        assert_eq!(region(&v, 0).last().unwrap().kind(), "tool");
+        let live = output(&t);
+        assert_eq!((&live["text"], &live["follow"]), (&json!(" M a.rs"), &json!(true)));
+        let whole = " M a.rs\n```\nx\n```";
+        t.apply(&update(json!({"status": "completed", "_meta": {"terminal_output": {"data": whole}}})), now);
+        assert_eq!(output(&t)["text"], whole);
+    }
+
+    #[test]
+    fn long_live_output_keeps_its_last_whole_lines() {
+        assert_eq!(last_lines("one\ntwo\nthree", 100), "one\ntwo\nthree");
+        assert_eq!(last_lines("one\ntwo\nthree", 7), "three");
+        assert_eq!(last_lines("ééé", 3), "é");
     }
 
     #[test]
