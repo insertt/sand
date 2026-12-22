@@ -205,8 +205,8 @@ pub struct Approval {
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 struct Request {
-    /// URLs and form input stay out of network-prompts.log.
-    #[serde(default, skip_serializing)]
+    /// The daemon forwards the browser payload. Only the audit log omits it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     browser: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     kind: Option<String>,
@@ -2379,6 +2379,11 @@ impl Worker {
     fn record(&self, request: &Request, outcome: &Outcome) {
         // What a pane showed stays out of the log: it can hold anything.
         let outcome = json!({ "ok": outcome.ok, "allowed": outcome.allowed, "message": outcome.message });
+        // Browser URLs and form values can be sensitive.
+        let mut request = json!(request);
+        if let Some(fields) = request.as_object_mut() {
+            fields.remove("browser");
+        }
         let line = json!({ "at": crate::state::now(), "request": request, "outcome": outcome });
         // One write, whole: sessions of the sandbox append to the same log.
         if let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(&self.log) {
@@ -3405,7 +3410,10 @@ mod tests {
         assert!(worker.browser(Some(&json!({"op":"snapshot","block":42}))).ok);
         assert_eq!(worker.browser(Some(&json!({"op":"screenshot","block":42}))).text.as_deref(), Some("AQID"));
         let act = json!({"op":"act","block":42,"action":"fill","ref":"r1","text":"private"});
-        assert_eq!(file(&mut worker, "br1", json!({"kind":"browser","browser":act}))["ok"], true);
+        let path = tmp.path().join("br1.json");
+        fs::write(&path, json!({"kind":"browser","browser":act}).to_string()).unwrap();
+        let Intake::Request(request) = read_request_file(&path) else { panic!("invalid browser request") };
+        assert_eq!(file(&mut worker, "br1", request)["ok"], true);
         assert!(!fs::read_to_string(&worker.log).unwrap().contains("private"));
         let close = json!({"op":"close","block":42});
         assert!(worker.browser(Some(&close)).ok);
@@ -3431,6 +3439,64 @@ mod tests {
             assert!(result["message"].as_str().unwrap().contains("does not run in a Tern pane"), "{result}");
         }
         assert!(asked.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn mcp_browser_screenshot_round_trips_through_the_request_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let requests = tmp.path().join("requests");
+        fs::create_dir_all(&requests).unwrap();
+        let (mut worker, _) = worker(tmp.path(), Answer::Allow);
+        worker.own_pane = Some("7".into());
+        worker.previews.insert(42);
+        worker.tern = Some(Box::new(|args| {
+            let op: Value = serde_json::from_str(args[1]).unwrap();
+            let reply = match op["op"].as_str() {
+                Some("blocks") => json!({"blocks":[{"block":42,"owner":7,"url":"http://localhost:3000/"}]}),
+                Some("capture") => {
+                    assert_eq!(op["format"], "jpeg");
+                    json!({"data":"/9j/2Q==","mime":"image/jpeg"})
+                }
+                _ => panic!("unexpected {op}"),
+            };
+            Ok(json!({"ok":reply}).to_string())
+        }));
+        let script = tmp.path().join("sand.mjs");
+        fs::write(&script, include_str!("../assets/mcp/sand.mjs")).unwrap();
+        let Ok(mut server) = Command::new("node")
+            .arg(script)
+            .env("SAND_REQUESTS_DIR", &requests)
+            .env("SAND_POLICY_DIR", tmp.path().join("policy"))
+            .env("SAND_ASK_ON_HOST", "1")
+            .env("SAND_SESSION", "1")
+            .env("SAND_WAIT_MS", "10000")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+        else {
+            eprintln!("node is not installed; skipped");
+            return;
+        };
+        let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+            "params":{"name":"tern_browser_screenshot","arguments":{"block":42}}});
+        writeln!(server.stdin.take().unwrap(), "{request}").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let request = fs::read_dir(&requests).unwrap().flatten().find_map(|file| {
+                let Intake::Request(value) = read_request_file(&file.path()) else { return None };
+                Some((file.path(), value))
+            });
+            if let Some((path, value)) = request {
+                worker.take(path.file_stem().unwrap().to_str().unwrap(), value);
+                break;
+            }
+            assert!(Instant::now() < deadline, "MCP server did not file a request");
+            thread::sleep(Duration::from_millis(25));
+        }
+        let output = server.wait_with_output().unwrap();
+        let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(reply["result"]["content"], json!([{"type":"image","data":"/9j/2Q==","mimeType":"image/jpeg"}]));
+        assert!(!fs::read_to_string(&worker.log).unwrap().contains("/9j/2Q=="));
     }
 
     #[test]
