@@ -722,6 +722,7 @@ pub struct Transcript {
     pub next_model: Option<Choice>,
     /// An image shown full size over the session.
     pub preview: Option<Preview>,
+    pub inspector: Option<super::inspector::Inspector>,
     /// The workspace's changes, in a sheet the branch chip opens; `None`
     /// inside while they are read.
     pub changes: Option<Option<Vec<super::git::FileDiff>>>,
@@ -805,6 +806,7 @@ impl Default for Transcript {
             loading_models: false,
             next_model: None,
             preview: None,
+            inspector: None,
             changes: None,
             usage: false,
             context_open: false,
@@ -1082,6 +1084,7 @@ impl Transcript {
         self.tools.clear();
         self.permission = None;
         self.asks.clear();
+        self.inspector = None;
         self.network.clear();
         self.blocked.clear();
         self.blocked_seen.clear();

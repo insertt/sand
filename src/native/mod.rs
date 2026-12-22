@@ -23,6 +23,7 @@ mod driver;
 mod files;
 mod git;
 mod images;
+mod inspector;
 mod model;
 pub mod models;
 pub mod prompts;
@@ -60,6 +61,7 @@ pub enum Command {
     /// Discard late approvals and status reports after changing sandboxes.
     Scoped(std::sync::Weak<()>, Box<Command>),
     Log(Line),
+    Inspector(inspector::Snapshot),
     /// A question; the answer (`None`: abort) goes to `reply`.
     Ask {
         question: String,

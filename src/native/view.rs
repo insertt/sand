@@ -36,6 +36,7 @@ use crate::mcp::{McpState, McpStatus};
 use crate::runtime::ApiState;
 
 mod agents;
+mod inspector;
 
 /// sand's own sheet for its surface: the composer after Tern's omp composer,
 /// whose values (sizes, gaps, radii, icon sizes) are copied here from
@@ -833,6 +834,9 @@ pub enum Msg {
     HostAccess(Option<bool>),
     /// Open a login shell in this chat's sandbox in a new Tern split.
     SandboxShell,
+    Inspect,
+    ReadAgentLog,
+    CloseInspector,
     /// The status's "new image ready": offer the restart on it again.
     OfferImage,
     /// The bell opened: its notifications that waited on the person are read.
@@ -965,6 +969,9 @@ fn floating(t: &Transcript, composer: &Composer, info: &Info) -> Vec<Node<Msg>> 
     }
     if let Some(image) = &t.preview {
         return vec![preview(image)];
+    }
+    if let Some(panel) = &t.inspector {
+        return vec![inspector::sheet(t, info, panel)];
     }
     if let Some(changes) = &t.changes {
         return vec![changes_sheet(changes.as_deref(), info)];
@@ -3674,6 +3681,15 @@ fn sandbox_state(t: &Transcript) -> Option<(&'static str, &'static str)> {
     }
 }
 
+fn api_status(info: &Info) -> (&'static str, &'static str) {
+    match info.api {
+        Some(ApiState::Ok) => ("reachable", "success"),
+        Some(ApiState::Blocked) => ("blocked by the network policy", "error"),
+        Some(ApiState::Unreachable) => ("unreachable", "error"),
+        _ => ("not checked yet", "muted"),
+    }
+}
+
 /// The sandbox: its icon, with what it is doing while it is not ready; its
 /// menu names it, says how the agent signs in and whether the API answers,
 /// and lists the MCP servers with the state of each, and what it mounts.
@@ -3687,12 +3703,7 @@ fn sandbox_menu(t: &Transcript, info: &Info) -> Node<Msg> {
     } else {
         "API"
     };
-    let (api, api_tone) = match info.api {
-        Some(ApiState::Ok) => ("reachable", "success"),
-        Some(ApiState::Blocked) => ("blocked by the network policy", "error"),
-        Some(ApiState::Unreachable) => ("unreachable", "error"),
-        _ => ("not checked yet", "muted"),
-    };
+    let (api, api_tone) = api_status(info);
     let tone = match (state, api_tone) {
         (Some((_, tone)), _) => tone,
         (None, "error") => "error",
@@ -3714,12 +3725,19 @@ fn sandbox_menu(t: &Transcript, info: &Info) -> Node<Msg> {
             Some(host) => format!("{api} · {host}"),
             None => api.to_string(),
         }))
-        .item(ui::MenuEntry::header("MCP servers"))
         // Opened, it closes the permissions' panel, as every chip of the bar does.
         .on_toggle(|_| Msg::AccessMenu(false));
     if let Some((text, _)) = state {
         menu = menu.text(text.to_string());
     }
+    if state.is_none() {
+        menu = menu
+            .item(ui::MenuItem::new("sandbox.inspect", "Inspect sandbox").icon("box"))
+            .on_action("sandbox.inspect", Msg::Inspect)
+            .item(ui::MenuItem::new("sandbox.shell", "Open shell").icon("terminal").detail("Split right"))
+            .on_action("sandbox.shell", Msg::SandboxShell);
+    }
+    menu = menu.item(ui::MenuEntry::header("MCP servers"));
     for item in mcp_items(info) {
         menu = menu.item(item);
     }
@@ -3729,12 +3747,6 @@ fn sandbox_menu(t: &Transcript, info: &Info) -> Node<Msg> {
     }
     for (i, mount) in info.mounts.iter().enumerate() {
         menu = menu.item(ui::MenuItem::new(format!("mount.{i}"), mount.clone()).icon("folder"));
-    }
-    if state.is_none() {
-        menu = menu
-            .item(ui::MenuEntry::header("Actions"))
-            .item(ui::MenuItem::new("sandbox.shell", "Open shell").icon("terminal").detail("Split right"))
-            .on_action("sandbox.shell", Msg::SandboxShell);
     }
     menu.into()
 }
@@ -5257,10 +5269,21 @@ mod tests {
         assert_eq!(sandbox["tone"], "warning", "github waits for its sign-in");
         let labels: Vec<&str> =
             sandbox["items"].as_array().unwrap().iter().filter_map(|i| i["label"].as_str()).collect();
-        assert_eq!(labels, ["claude-app", "API", "github", "sand", "/src/app (rw)  [primary workspace]", "Open shell"]);
+        assert_eq!(
+            labels,
+            [
+                "claude-app",
+                "API",
+                "Inspect sandbox",
+                "Open shell",
+                "github",
+                "sand",
+                "/src/app (rw)  [primary workspace]"
+            ]
+        );
         assert_eq!(sandbox["items"][2]["detail"], "reachable · api.anthropic.com");
-        assert_eq!(sandbox["items"][4]["detail"], "needs authorization: sbx mcp auth github");
-        assert_eq!(sandbox["items"][5]["detail"], "connected");
+        assert_eq!(sandbox["items"][6]["detail"], "needs authorization: sbx mcp auth github");
+        assert_eq!(sandbox["items"][7]["detail"], "connected");
         let usage = find(dock, "sand.composer.usage").unwrap().props();
         assert_eq!(usage["spans"][0]["t"], "$0.04");
         assert_eq!(usage["spend"], json!({"paid": 0.04, "subscription": 0.0}), "no limits: the API pays");
@@ -5917,6 +5940,48 @@ mod tests {
         let card = &region(&v, 0)[0];
         assert_eq!(card.child_nodes()[0].props()["role"], "sand.attachments");
         assert_eq!(card.child_nodes()[0].child_nodes()[0].props()["removable"], false);
+    }
+
+    #[test]
+    fn inspector_shows_live_approvals_and_a_snapshot_of_the_active_sandbox() {
+        use crate::native::inspector::{Inspector, Snapshot};
+        let mut t = Transcript::default();
+        t.network.push(crate::network::Approval {
+            id: "approval".into(),
+            host: "pending.example".into(),
+            options: vec![],
+        });
+        t.inspector = Some(Inspector {
+            request: Default::default(),
+            cwd: "/tmp/checkout".into(),
+            snapshot: Some(Snapshot {
+                status: Some("running".into()),
+                connections: Some(vec!["Allowed · github.com".into()]),
+                log: None,
+            }),
+        });
+        let v = view(&t, &Composer::default(), &info());
+        let sheet = find(region(&v, 2), "sand.inspector").unwrap();
+        assert_eq!(sheet.props()["modal"], true);
+        fn gather(node: &Node<Msg>, out: &mut String) {
+            out.push_str(&format!("{:?}", node.props()));
+            for child in node.child_nodes() {
+                gather(child, out);
+            }
+        }
+        let mut text = String::new();
+        gather(sheet, &mut text);
+        for label in [
+            "claude-app",
+            "/tmp/checkout",
+            "pending.example",
+            "Allowed · github.com",
+            "sbx mcp auth github",
+            "/src/app (rw)",
+            "Show last lines",
+        ] {
+            assert!(text.contains(label), "{label}");
+        }
     }
 
     #[test]

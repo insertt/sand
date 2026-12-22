@@ -475,6 +475,11 @@ impl Driver {
             Command::Log(Line::Warn(text)) => self.t.entries.push(Entry::Notice(text)),
             Command::Log(Line::Error(text)) => self.t.error(text, None),
             Command::Log(_) => {}
+            Command::Inspector(snapshot) => {
+                if let Some(panel) = &mut self.t.inspector {
+                    panel.snapshot = Some(snapshot);
+                }
+            }
             Command::Ask { question, options, reply } => {
                 self.t.question = Some(Question { text: question, options });
                 self.reply = Some(reply);
@@ -736,6 +741,32 @@ impl Driver {
             let changes = git::status(&dir).map(|g| g.changes).unwrap_or_default();
             if tx.send(Command::Update(Update::Diffs(git::diffs(&dir, &changes)))).is_ok()
                 && let Some(waker) = &waker
+            {
+                waker.wake();
+            }
+        });
+    }
+
+    fn inspect(&mut self, show_log: bool) {
+        use super::inspector::{Inspector, Snapshot};
+        let Some((sbx, sandbox, cwd, _)) = &self.sandbox_files else {
+            self.t.error("There is no active sandbox to inspect", None);
+            return;
+        };
+        let previous = self.t.inspector.take().and_then(|panel| panel.snapshot);
+        let panel = Inspector { request: Arc::new(()), cwd: cwd.clone(), snapshot: None };
+        let scope = Arc::downgrade(&panel.request);
+        self.t.inspector = Some(panel);
+        let (sbx, name) = (sbx.clone(), sandbox.clone());
+        let (tx, waker) = (self.commands.clone(), self.waker.clone());
+        let log = self.agent.as_ref().and_then(|a| a.log.clone());
+        thread::spawn(move || {
+            let mut snapshot = if show_log { previous } else { None }.unwrap_or_else(|| Snapshot::read(&sbx, &name));
+            if show_log {
+                snapshot.log = Some(log_tail(log.as_deref()).unwrap_or_else(|| "No log output available".into()));
+            }
+            if tx.send(Command::Scoped(scope, Box::new(Command::Inspector(snapshot)))).is_ok()
+                && let Some(waker) = waker
             {
                 waker.wake();
             }
@@ -2192,7 +2223,13 @@ impl Driver {
             Msg::DismissAlert => self.composer.dismiss_alert(),
             Msg::DismissFailure if self.t.turn == Turn::Exited => self.quit(),
             Msg::DismissFailure => self.t.failure = None,
-            Msg::SandboxShell => self.sandbox_shell(),
+            Msg::Inspect => self.inspect(false),
+            Msg::ReadAgentLog => self.inspect(true),
+            Msg::CloseInspector => self.t.inspector = None,
+            Msg::SandboxShell => {
+                self.t.inspector = None;
+                self.sandbox_shell();
+            }
             Msg::OfferImage => crate::update::offer_again(),
             Msg::SeenNotices(seen) => {
                 for key in seen {
@@ -2329,6 +2366,12 @@ impl Driver {
         if self.t.preview.is_some() && !is_interrupt(key) && !key.is("ctrl+d") {
             if key.is("escape") || key.is("enter") {
                 self.t.preview = None;
+            }
+            return;
+        }
+        if self.t.inspector.is_some() && !is_interrupt(key) && !key.is("ctrl+d") {
+            if key.is("escape") {
+                self.t.inspector = None;
             }
             return;
         }
@@ -2555,7 +2598,15 @@ fn finish(child: &mut Child) {
 
 /// The last lines of the agent's log, for an agent that exited.
 fn log_tail(path: Option<&Path>) -> Option<String> {
-    let text = fs::read_to_string(path?).ok()?;
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = File::open(path?).ok()?;
+    // Even a single log line can be huge. Limit both the read and the surface update.
+    const MAX: u64 = 16 * 1024;
+    let offset = file.metadata().ok()?.len().saturating_sub(MAX);
+    file.seek(SeekFrom::Start(offset)).ok()?;
+    let mut bytes = Vec::new();
+    file.take(MAX).read_to_end(&mut bytes).ok()?;
+    let text = String::from_utf8_lossy(&bytes);
     let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
     let tail = lines[lines.len().saturating_sub(LOG_TAIL)..].join("\n");
     (!tail.is_empty()).then_some(tail)
@@ -3245,6 +3296,43 @@ mod tests {
         assert_eq!((&d.t.breakdown, d.t.breakdown_read), (&Some(read), Reading::Failed));
         d.t.reset_conversation();
         assert_eq!((&d.t.breakdown, d.t.breakdown_read), (&None, Reading::Idle));
+    }
+
+    #[test]
+    fn inspector_refresh_and_closing_discard_late_results() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut d = Driver::new(Info::default(), tx, None);
+        d.t.turn = Turn::Working;
+        d.sandbox_files =
+            Some((Sbx::with_bin("missing-sbx-for-test"), "box".into(), "/project".into(), Arc::new(Vec::new)));
+        d.composer.insert("draft");
+        d.msg(Msg::Inspect);
+        let old = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        d.msg(Msg::Inspect);
+        d.command(old);
+        assert!(d.t.inspector.as_ref().unwrap().snapshot.is_none());
+        d.command(rx.recv_timeout(Duration::from_secs(5)).unwrap());
+        let panel = d.t.inspector.as_ref().unwrap();
+        assert_eq!(panel.cwd, "/project");
+        assert!(panel.snapshot.as_ref().unwrap().status.is_none());
+        d.key(&Key::named("enter"));
+        assert_eq!(d.composer.draft, "draft");
+        d.key(&Key::named("escape"));
+        assert!(d.t.inspector.is_none());
+        d.msg(Msg::Inspect);
+        d.t.reset_provider();
+        d.command(rx.recv_timeout(Duration::from_secs(5)).unwrap());
+        assert!(d.t.inspector.is_none());
+    }
+
+    #[test]
+    fn agent_log_caps_bytes_and_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("log");
+        fs::write(&path, format!("{}\n{}", "a".repeat(90_000), "last line\n".repeat(LOG_TAIL))).unwrap();
+        assert_eq!(log_tail(Some(&path)).unwrap(), ["last line"; LOG_TAIL].join("\n"));
+        fs::write(&path, "x".repeat(90_000)).unwrap();
+        assert_eq!(log_tail(Some(&path)).unwrap().len(), 16 * 1024);
     }
 
     #[test]
