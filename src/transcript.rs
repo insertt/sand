@@ -998,6 +998,7 @@ pub fn stage_items(session: &Session, runtime: &Path, sandbox_home: &str) -> Res
     let file = dir.join(&name);
     // Match the other runtime files, including the host umask. The agent
     // reading this mount can have a different uid from the host user.
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut builder = tempfile::Builder::new();
     #[cfg(unix)]
     {
