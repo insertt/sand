@@ -403,7 +403,9 @@ conversation. Adjust them in Tern under **Settings › Agents › Chat**.
 The basics:
 
 - Enter sends, Shift+Enter adds a line, Esc stops a turn, and Ctrl+C twice
-  quits. Messages sent while the agent works are queued.
+  quits. Messages sent while the agent works are queued. Use ↑ and ↓ on a
+  queued message to move it, or the pencil to edit it. Delivery waits until
+  you save with Enter or cancel with Esc. Your previous draft then returns.
 - `/` completes commands (`/help` lists them, `/resume` picks a past session,
   `/settings` changes sand's defaults) and `@` completes file names.
 - Pick the model, reasoning effort and permission mode under the input. You can

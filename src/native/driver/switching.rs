@@ -340,7 +340,7 @@ impl Driver {
     pub(super) fn begin_switch(&mut self) {
         // A message forced past the turn waits at the queue's head, whether the switch starts or fails.
         if let Some(forced) = self.forced.take() {
-            self.t.queue.insert(0, forced);
+            self.t.queue_mut().insert(0, forced);
         }
         let (Some(model), Some(target), Some(others)) = (self.t.next_model.clone(), self.target(), self.others.clone())
         else {

@@ -11,7 +11,7 @@ use super::client::Call;
 use super::driver::{self, Driver};
 use super::git::Git;
 use super::model::{Blocked, Prompt};
-use super::view::{Info, Msg, view};
+use super::view::{Info, Msg, QueueAction, view};
 use super::{Command, Confirm};
 use crate::log::Line;
 
@@ -253,7 +253,7 @@ pub fn run(startup: bool) -> Result<i32> {
                     | Msg::ShowContext
                     | Msg::CloseContext
                     | Msg::DismissNotes
-                    | Msg::QueueDiscard
+                    | Msg::Queue(_, QueueAction::Discard)
                     | Msg::DismissHost(_)),
                     _,
                 )) => d.msg(msg),

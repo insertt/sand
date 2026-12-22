@@ -60,7 +60,7 @@ pub const STYLE: &str = r#"
 }
 /* Tern flattens the dock's root column. Size each row like the composer. */
 .sf:is([data-role='sand.composer'], [data-role='sand.composer.alert'], [data-role='sand.notes'],
-       [data-role='sand.queue'], [data-role='agent.request'],
+       [data-role='sand.queue'], [data-role='sand.queue.editing'], [data-role='agent.request'],
        [data-role='omp.hud.todo'], [data-role='omp.working'], [data-role='omp.hud.activity'], [data-role='omp.tray']) {
 	width: calc(100% - 24px) !important;
 	max-width: var(--rd-composer, 736px) !important;
@@ -652,17 +652,17 @@ pub const STYLE: &str = r#"
 	overflow-wrap: anywhere;
 }
 /* Over the composer: sand's notes, what waits its turn and the working line. */
-.sf:is([data-role='sand.notes'], [data-role='sand.queue'], [data-role='sand.composer.alert'],
+.sf:is([data-role='sand.notes'], [data-role='sand.queue'], [data-role='sand.queue.editing'], [data-role='sand.composer.alert'],
        [data-role='agent.request'], [data-role='omp.working']) {
 	margin-bottom: 6px !important;
 }
-.sf:is([data-role='sand.notes'], [data-role='sand.queue'], [data-role='sand.composer.alert']) {
+.sf:is([data-role='sand.notes'], [data-role='sand.queue'], [data-role='sand.queue.editing'], [data-role='sand.composer.alert']) {
 	padding: 6px 10px;
 	border-radius: 10px;
 	background: var(--l2);
 	font: 12.5px/1.4 var(--sans);
 }
-.sf-row[data-role='omp.queue.item'] { min-width: 0; }
+.sf-row[data-role='omp.queue.item'], .sf-row[data-role='sand.queue.editing'] > .sf-text { min-width: 0; }
 .sf-row[data-role='sand.queue.paused'] { margin-top: 6px; }
 .sf-row[data-role='omp.working'] {
 	padding: 0 4px !important;
@@ -735,6 +735,18 @@ const EFFORT: &str = "dock.composer.bar.model.effort";
 const CONTEXT: usize = 3;
 
 #[derive(Clone, Debug, PartialEq)]
+pub enum QueueAction {
+    Edit(usize),
+    Move(usize, isize),
+    Save,
+    Cancel,
+    Remove(usize),
+    Force(usize),
+    Continue,
+    Discard,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub enum Msg {
     /// Tern (or Carly) submits text through the composer.
     Send(String),
@@ -789,11 +801,8 @@ pub enum Msg {
         len: usize,
     },
     Undo,
-    /// A queued follow-up taken back, or sent at once (stopping the turn).
-    Unqueue(usize),
-    ForceQueued(usize),
-    QueueContinue,
-    QueueDiscard,
+    /// Action against the queue revision visible when the button was drawn.
+    Queue(u64, QueueAction),
     DismissNotes,
     /// Dismiss the alert above the composer.
     DismissAlert,
@@ -935,7 +944,11 @@ pub fn completions(t: &Transcript, composer: &Composer) -> Vec<Completion> {
     if composer.dismissed || composer.has_selection() {
         return Vec::new();
     }
-    let commands = commands::complete(&composer.draft, &t.commands);
+    let mut commands = commands::complete(&composer.draft, &t.commands);
+    if t.queue_edit.is_some() {
+        // sand's commands run at once: none can wait in the queue.
+        commands.retain(|c| !c.builtin);
+    }
     if !commands.is_empty() {
         return commands.into_iter().map(Completion::Command).collect();
     }
@@ -2484,7 +2497,34 @@ fn dock(t: &Transcript, composer: &Composer, info: &Info) -> Vec<Node<Msg>> {
         }
         None => nodes.extend(working),
     }
-    if !t.queue.is_empty() {
+    if let Some((from_end, _)) = &t.queue_edit {
+        let number = t.queue.len().saturating_sub(*from_end) + 1;
+        nodes.push(
+            ui::row()
+                .key(format!("editing{}", t.queue_revision))
+                .role("sand.queue.editing")
+                .gap("sm")
+                .align("center")
+                .child(ui::text(format!("Editing follow-up {number}")).key("label").grow(1.0))
+                .child(
+                    ui::button("Cancel")
+                        .key("cancel")
+                        .variant("quiet")
+                        .size("sm")
+                        .title("Restore the original message (Esc)")
+                        .on_click(Msg::Queue(t.queue_revision, QueueAction::Cancel)),
+                )
+                .child(
+                    ui::button("Save")
+                        .key("save")
+                        .variant("primary")
+                        .size("sm")
+                        .title("Update the queued message (Enter)")
+                        .on_click(Msg::Queue(t.queue_revision, QueueAction::Save)),
+                )
+                .into(),
+        );
+    } else if !t.queue.is_empty() {
         nodes.push(queue(t));
     }
     nodes.push(composer_node(t, composer, info));
@@ -2689,7 +2729,7 @@ fn queue(t: &Transcript) -> Node<Msg> {
         // As omp's queue: an arrow into the composer, the line cut to fit, and
         // on the first row how many wait.
         let mut row = ui::row()
-            .key(i)
+            .key(format!("q{}-{i}", t.queue_revision))
             .role("omp.queue.item")
             .gap("sm")
             .align("center")
@@ -2698,6 +2738,29 @@ fn queue(t: &Transcript) -> Node<Msg> {
         if i == 0 && total > 1 {
             row = row.child(ui::badge(format!("{total} queued")).key("n").role("omp.queue.count"));
         }
+        let move_button = |label: &str, title: &str, step: isize| {
+            ui::button(label.to_owned())
+                .key(format!("move{step}"))
+                .variant("quiet")
+                .size("sm")
+                .title(title.to_owned())
+                .on_click(Msg::Queue(t.queue_revision, QueueAction::Move(i, step)))
+        };
+        if i > 0 {
+            row = row.child(move_button("↑", "Move earlier", -1));
+        }
+        if i + 1 < total {
+            row = row.child(move_button("↓", "Move later", 1));
+        }
+        row = row.child(
+            ui::button("")
+                .key("edit")
+                .icon("pencil")
+                .title("Edit follow-up")
+                .variant("quiet")
+                .size("sm")
+                .on_click(Msg::Queue(t.queue_revision, QueueAction::Edit(i))),
+        );
         col = col.child(
             row.child(
                 ui::button("Send now")
@@ -2706,25 +2769,40 @@ fn queue(t: &Transcript) -> Node<Msg> {
                     .size("sm")
                     .icon("send")
                     .title("Stop the current turn and send this now (Ctrl+Enter sends the draft now)")
-                    .on_click(Msg::ForceQueued(i)),
+                    .on_click(Msg::Queue(t.queue_revision, QueueAction::Force(i))),
             )
             .child(
-                ui::button("✕").key("drop").variant("quiet").size("sm").title("Take back").on_click(Msg::Unqueue(i)),
+                ui::button("✕")
+                    .key("drop")
+                    .variant("quiet")
+                    .size("sm")
+                    .title("Take back")
+                    .on_click(Msg::Queue(t.queue_revision, QueueAction::Remove(i))),
             ),
         );
     }
     if t.queue_paused {
         col = col.child(
             ui::row()
-                .key("paused")
+                .key(format!("paused{}", t.queue_revision))
                 .role("sand.queue.paused")
                 .gap("sm")
                 .align("center")
                 .child(ui::text(spans(&[("Queue paused after the turn stopped", "warning")])).key("t").grow(1.0))
                 .child(
-                    ui::button("Continue queue").key("go").variant("primary").size("sm").on_click(Msg::QueueContinue),
+                    ui::button("Continue queue")
+                        .key("go")
+                        .variant("primary")
+                        .size("sm")
+                        .on_click(Msg::Queue(t.queue_revision, QueueAction::Continue)),
                 )
-                .child(ui::button("Discard").key("drop").variant("quiet").size("sm").on_click(Msg::QueueDiscard)),
+                .child(
+                    ui::button("Discard")
+                        .key("drop")
+                        .variant("quiet")
+                        .size("sm")
+                        .on_click(Msg::Queue(t.queue_revision, QueueAction::Discard)),
+                ),
         );
     }
     col.into()
@@ -3016,6 +3094,7 @@ fn working(t: &Transcript, info: &Info) -> Option<Node<Msg>> {
 /// face Tern gives omp's.
 fn composer_node(t: &Transcript, composer: &Composer, info: &Info) -> Node<Msg> {
     let placeholder = match t.turn {
+        _ if t.queue_edit.is_some() => "Enter saves · Esc cancels".to_string(),
         _ if t.question.is_some() => "Answer the question above".to_string(),
         _ if !t.queue.is_empty() && t.turn != Turn::Idle => "Another follow-up? It waits its turn".to_string(),
         Turn::Setup | Turn::Starting => format!("Ask {} anything — it is sent once the agent is ready", info.product),
@@ -3032,7 +3111,7 @@ fn composer_node(t: &Transcript, composer: &Composer, info: &Info) -> Node<Msg> 
         .text(composer.draft.clone())
         .cursor(composer.cursor_utf16())
         .placeholder(placeholder)
-        .sendable(t.turn == Turn::Idle)
+        .sendable(t.turn == Turn::Idle && t.queue_edit.is_none())
         // Always a line of its own, however empty, as omp's.
         .min(Bound::h(Extent::Lines(1.0)))
         .max_lines(12u32)
@@ -4508,6 +4587,9 @@ fn bar(t: &Transcript, info: &Info) -> Node<Msg> {
             .on_click(Msg::Settings(super::settings::Action::Open)),
     );
     row = row.child(notices_menu(&notices(t, info))).child(usage_chip(t, info));
+    if t.queue_edit.is_some() {
+        return row.into();
+    }
     let action = if t.turn == Turn::Working {
         ui::row()
             .key("stop")
