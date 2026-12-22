@@ -773,6 +773,31 @@ impl Driver {
         });
     }
 
+    fn preview_port(&mut self, binding: super::inspector::ports::Binding, split: bool) {
+        // Ignore a click from a sheet that was closed or replaced.
+        let visible = self
+            .t
+            .inspector
+            .as_ref()
+            .and_then(|panel| panel.snapshot.as_ref())
+            .and_then(|snapshot| snapshot.ports.published.as_ref());
+        if !visible.is_some_and(|ports| ports.contains(&binding)) {
+            return;
+        }
+        let Some((sbx, sandbox, ..)) = &self.sandbox_files else { return };
+        let (sbx, sandbox) = (sbx.clone(), sandbox.clone());
+        let (tx, waker) = (self.commands.clone(), self.waker.clone());
+        self.t.inspector = None;
+        thread::spawn(move || {
+            if let Err(error) = super::inspector::ports::preview(&sbx, &sandbox, &binding, split) {
+                let _ = tx.send(Command::Log(Line::Error(format!("Preview of {sandbox} failed: {error}"))));
+                if let Some(waker) = waker {
+                    waker.wake();
+                }
+            }
+        });
+    }
+
     fn sandbox_shell(&mut self) {
         let (Some((sbx, sandbox, cwd, _)), Some(pane), Some(tern)) =
             (&self.sandbox_files, crate::panes::own_pane(), crate::panes::host_tern())
@@ -2223,6 +2248,7 @@ impl Driver {
             Msg::DismissAlert => self.composer.dismiss_alert(),
             Msg::DismissFailure if self.t.turn == Turn::Exited => self.quit(),
             Msg::DismissFailure => self.t.failure = None,
+            Msg::PreviewPort(binding, split) => self.preview_port(binding, split),
             Msg::Inspect => self.inspect(false),
             Msg::ReadAgentLog => self.inspect(true),
             Msg::CloseInspector => self.t.inspector = None,

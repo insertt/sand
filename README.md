@@ -415,6 +415,10 @@ The basics:
   host access, mounts, MCP, pending approvals and recent network activity.
   Refresh reads the current sandbox status and connections again. Choose
   **Show last lines** to read the agent's latest stderr output locally.
+- **Inspect sandbox › Ports** lists published ports and TCP listeners. Run
+  the displayed publish or unpublish command on the host, then refresh.
+  For an HTTP server published on loopback, **Preview** opens a floating
+  Tern browser and **Split right** docks it beside the chat.
 - The context bar shows how full the context window is. Click it for a
   breakdown (Claude Code only).
 - Click the cost to see **Quotas** (subscription limits for your accounts) and

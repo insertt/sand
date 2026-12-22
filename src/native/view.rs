@@ -837,6 +837,8 @@ pub enum Msg {
     Inspect,
     ReadAgentLog,
     CloseInspector,
+    /// A Tern browser over the chat, or in a right split.
+    PreviewPort(super::inspector::ports::Binding, bool),
     /// The status's "new image ready": offer the restart on it again.
     OfferImage,
     /// The bell opened: its notifications that waited on the person are read.
@@ -5958,6 +5960,7 @@ mod tests {
                 status: Some("running".into()),
                 connections: Some(vec!["Allowed · github.com".into()]),
                 log: None,
+                ports: Default::default(),
             }),
         });
         let v = view(&t, &Composer::default(), &info());

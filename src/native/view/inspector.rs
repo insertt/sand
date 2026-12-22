@@ -55,6 +55,9 @@ pub(super) fn sheet(t: &Transcript, info: &Info, panel: &Inspector) -> Node<Msg>
             .child(ui::button("Open shell").key("shell").icon("terminal").size("sm").on_click(Msg::SandboxShell)),
     );
 
+    if let Some(details) = details {
+        sheet = sheet.child(ports(&details.ports, &info.sandbox));
+    }
     let mut network = ui::card().key("network").head("Network").icon("globe");
     let (api, _) = api_status(info);
     network = network.child(line("api", info.api_host.as_deref().unwrap_or("Agent API"), api));
@@ -109,4 +112,90 @@ pub(super) fn sheet(t: &Transcript, info: &Info, panel: &Inspector) -> Node<Msg>
         sheet = sheet.child(log);
     }
     sheet.into()
+}
+
+fn ports(ports: &crate::native::inspector::ports::Ports, name: &str) -> Node<Msg> {
+    let mut card = ui::card().key("ports").role("sand.ports").head("Ports").collapsible(true);
+    let bindings = ports.published.as_deref().unwrap_or_default();
+    if ports.published.is_none() {
+        card = card.child(
+            ui::text(format!("Cannot read published ports. Check sbx port ls {name} on the host."))
+                .key("unavailable")
+                .wrap("word"),
+        );
+    }
+    for (i, binding) in bindings.iter().take(32).enumerate() {
+        let mut row = ui::col()
+            .key(format!("published{i}"))
+            .gap("xs")
+            .child(ui::text(binding.label()).key("address").wrap("word"));
+        if let Some(url) = binding.preview() {
+            row = row.child(
+                ui::row()
+                    .key("open")
+                    .gap("sm")
+                    .wrap(true)
+                    .child(
+                        ui::button("Preview")
+                            .key("pip")
+                            .title(format!("Float {url}"))
+                            .size("sm")
+                            .on_click(Msg::PreviewPort(binding.clone(), false)),
+                    )
+                    .child(
+                        ui::button("Split right")
+                            .key("split")
+                            .title(format!("Open {url} beside the chat"))
+                            .size("sm")
+                            .on_click(Msg::PreviewPort(binding.clone(), true)),
+                    ),
+            );
+        }
+        if let Some(command) = binding.unpublish(name) {
+            row = row.child(
+                ui::section()
+                    .key("unpublish")
+                    .head("Remove on host")
+                    .collapsible(true)
+                    .collapsed(true)
+                    .child(ui::code(command).key("cmd").wrap(true)),
+            );
+        }
+        card = card.child(row);
+    }
+    if bindings.len() > 32 {
+        card = card.child(ui::text(format!("Showing 32 of {} published ports.", bindings.len())).key("more"));
+    }
+    let Some(listeners) = &ports.listeners else {
+        return card.child(ui::text("Sandbox listeners unavailable").key("error").tone("muted")).into();
+    };
+    let other: Vec<_> = listeners.iter().filter(|l| !l.covered(bindings)).collect();
+    if other.is_empty() && bindings.is_empty() && ports.published.is_some() {
+        card = card.child(ui::text("No published ports or TCP listeners").key("none").tone("muted"));
+    }
+    if !other.is_empty() {
+        let hint = if ports.published.is_some() {
+            "Unpublished TCP listeners · run commands on the host"
+        } else {
+            "TCP listeners"
+        };
+        card = card.child(ui::text(hint).key("hint").wrap("word").tone("muted"));
+        for (i, listener) in other.iter().take(32).enumerate() {
+            let instruction = listener.instruction(name);
+            let mut item =
+                ui::col().key(format!("listener{i}")).gap("xs").child(ui::text(listener.label()).key("address"));
+            item = if ports.published.is_none() {
+                item
+            } else if instruction.starts_with("sbx ") {
+                item.child(ui::code(instruction).key("cmd").wrap(true))
+            } else {
+                item.child(ui::text(instruction).key("bind").wrap("word").tone("muted"))
+            };
+            card = card.child(item);
+        }
+        if other.len() > 32 {
+            card = card.child(ui::text(format!("Showing 32 of {} listeners.", other.len())).key("extra"));
+        }
+    }
+    card.into()
 }
