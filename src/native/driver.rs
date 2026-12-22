@@ -321,6 +321,7 @@ impl Driver {
             changed |= self.drain_agent();
             // The harness can change, and with it `info`; a client that attaches, the features.
             self.info.tern_tray = session.caps().has_feature("tray");
+            changed |= self.composer.poll_pastes(false).unwrap_or(true);
             changed |= self.upload_thumbnails(session);
             changed |= self.images.poll(
                 &mut self.t,
@@ -345,6 +346,11 @@ impl Driver {
                 break;
             }
             let timeout = poll.or_else(|| next_countdown.map(|at| Duration::from_secs(at - now)));
+            let timeout = if self.composer.editing_pastes() {
+                Some(timeout.unwrap_or(super::paste::POLL).min(super::paste::POLL))
+            } else {
+                timeout
+            };
             match session.next(timeout)? {
                 None => continue,
                 Some(Input::Key(key)) => {
@@ -2220,6 +2226,9 @@ impl Driver {
     }
 
     pub fn msg(&mut self, msg: Msg) {
+        if matches!(msg, Msg::Submit | Msg::Queue(_, QueueAction::Save)) && self.composer.poll_pastes(true).is_err() {
+            return;
+        }
         self.apply_msg(msg);
         // A refusal goes once what it was about changed.
         self.composer.settle_alert();
@@ -2408,6 +2417,7 @@ impl Driver {
                     self.resume(session);
                 }
             }
+            Msg::EditPaste(id) => self.composer.edit_paste(id),
             // By id, so a `remove` that comes twice takes out only its own image.
             Msg::RemoveImage(id) => self.composer.images.retain(|i| i.id != id),
             Msg::PreviewImage(image) => self.t.preview = Some(image),
@@ -2449,6 +2459,10 @@ impl Driver {
     }
 
     pub fn key(&mut self, key: &Key) {
+        if (key.is("enter") || key.is("ctrl+enter") || key.is("meta+enter")) && self.composer.poll_pastes(true).is_err()
+        {
+            return;
+        }
         self.apply_key(key);
         // A refusal goes once what it was about changed.
         self.composer.settle_alert();
@@ -2981,6 +2995,25 @@ mod tests {
         d.msg(Msg::Queue(d.t.queue_revision, QueueAction::Remove(0)));
         d.msg(Msg::Send(d.composer.draft.clone()));
         assert_eq!(d.t.queue.last().map(|p| p.text.as_str()), Some("one\ntwo\nthree\nfour"));
+    }
+
+    #[test]
+    fn saving_queued_pastes_expands_them_from_the_editing_composer() {
+        for mouse in [false, true] {
+            let mut d = working();
+            type_and_send(&mut d, "start");
+            type_and_send(&mut d, "queued");
+            d.composer.paste("draft\nb\nc\nd");
+            d.msg(Msg::Queue(d.t.queue_revision, QueueAction::Edit(0)));
+            d.composer.paste("edited\nb\nc\nd");
+            if mouse {
+                d.msg(Msg::Queue(d.t.queue_revision, QueueAction::Save));
+            } else {
+                d.key(&Key::named("enter"));
+            }
+            assert_eq!(d.t.queue[0].text, "queuededited\nb\nc\nd");
+            assert_eq!(d.composer.expand(&d.composer.draft), "draft\nb\nc\nd");
+        }
     }
 
     #[test]

@@ -26,6 +26,7 @@ mod images;
 mod inspector;
 mod model;
 pub mod models;
+mod paste;
 pub mod prompts;
 mod servers;
 mod settings;
