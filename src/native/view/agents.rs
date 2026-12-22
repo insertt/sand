@@ -184,6 +184,7 @@ pub(super) fn tray(t: &Transcript, info: &Info) -> Option<Node<Msg>> {
         ui::col()
             .key("tray")
             .role("omp.tray")
+            .prop("chatPart", "hud")
             .prop("quiet", quiet)
             .prop("readonly", true)
             .on_action_with("tray.open", |a| {

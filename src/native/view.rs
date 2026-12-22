@@ -1526,7 +1526,9 @@ fn blocks(entries: &[Entry], prefix: &str, live: bool, t: &Transcript) -> Vec<No
         i += 1;
     }
     let node = |block| match block {
-        Block::Reply(key, children) => ui::col().key(key).role("omp.assistant").children(children).into(),
+        Block::Reply(key, children) => {
+            ui::col().key(key).role("omp.assistant").prop("chatPart", "reply").children(children).into()
+        }
         Block::Node(node) => node,
     };
     blocks.into_iter().map(node).collect()
@@ -1550,6 +1552,8 @@ fn thought_node(key: String, thought: &Thought, streaming: bool, t: &Transcript)
     let section = ui::section()
         .key(key.clone())
         .role(if live { "omp.thinking.live" } else { "omp.thinking" })
+        .prop("chatPart", "thought")
+        .prop("live", live)
         .collapsible(true)
         .collapsed(collapsed)
         .on_toggle(move |collapsed| Msg::Toggle(key.clone(), collapsed));
@@ -1573,6 +1577,7 @@ fn notice(key: String, text: &str) -> Node<Msg> {
     ui::row()
         .key(key)
         .role("omp.notice.warning")
+        .prop("chatPart", "notice")
         .tone("warning")
         .gap("sm")
         .align("start")
@@ -1689,7 +1694,7 @@ fn welcome(t: &Transcript, info: &Info, header: Option<ui::Col<Msg>>) -> Node<Ms
             gap.into_iter().chain([Span::new(*key).style("key"), Span::new(format!(" {text}")).style("muted")])
         })
         .collect();
-    let mut card = ui::card().key("welcome").role("omp.welcome");
+    let mut card = ui::card().key("welcome").role("omp.welcome").prop("chatPart", "welcome");
     if let Some(header) = header {
         card = card.child(header);
     }
@@ -1729,7 +1734,7 @@ fn session_icon(session: &SessionEntry, info: &Info) -> String {
 
 /// A sent message, as omp's user card, with the images sent with it.
 fn user(key: String, text: &str, images: &[Image]) -> Node<Msg> {
-    let mut card = ui::card().key(key).role("omp.user").tone("user");
+    let mut card = ui::card().key(key).role("omp.user").prop("chatPart", "prompt").tone("user");
     if !images.is_empty() {
         card = card.child(attachments("images", images, false));
     }
@@ -2659,7 +2664,7 @@ fn notes(t: &Transcript) -> Node<Msg> {
 /// The follow-ups waiting for the agent, each with its ✕; paused, a choice.
 fn queue(t: &Transcript) -> Node<Msg> {
     let total = t.queue.len();
-    let mut col = ui::col().key("queue").role("sand.queue").gap("xs");
+    let mut col = ui::col().key("queue").role("sand.queue").prop("chatPart", "queue").gap("xs");
     for (i, prompt) in t.queue.iter().enumerate() {
         let mut line: String = prompt.text.lines().next().unwrap_or_default().chars().take(120).collect();
         if !prompt.images.is_empty() {
@@ -2966,6 +2971,7 @@ fn working(t: &Transcript, info: &Info) -> Option<Node<Msg>> {
     let row = ui::row()
         .key("working")
         .role("omp.working")
+        .prop("chatPart", "working")
         .align("center")
         .gap("sm")
         .child(ui::spinner().style("starburst").tone("accent").key("spinner"))
@@ -5520,7 +5526,12 @@ mod tests {
         t.prompt(&super::super::model::Prompt::text("look"), now);
         t.apply(&json!({"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "hmm"}}), now);
         let v = view(&t, &Composer::default(), &info());
+        assert_eq!(region(&v, 0)[0].props()["chatPart"], "prompt");
+        assert_eq!(region(&v, 0)[1].props()["chatPart"], "reply");
+        assert_eq!(find(region(&v, 1), "omp.working").unwrap().props()["chatPart"], "working");
         let thought = &region(&v, 0)[1].child_nodes()[0];
+        assert_eq!(thought.props()["chatPart"], "thought");
+        assert_eq!(thought.props()["live"], true);
         assert_eq!(
             (thought.props()["role"].as_str(), thought.props()["collapsed"].as_bool()),
             (Some("omp.thinking.live"), Some(false))
@@ -5535,6 +5546,8 @@ mod tests {
         let v = view(&t, &Composer::default(), &info());
         let main = region(&v, 0);
         let thought = &main[1].child_nodes()[0];
+        assert_eq!(thought.props()["chatPart"], "thought");
+        assert_eq!(thought.props()["live"], false);
         assert_eq!(
             (thought.props()["role"].as_str(), thought.props()["collapsed"].as_bool()),
             (Some("omp.thinking"), Some(true))
@@ -5548,6 +5561,17 @@ mod tests {
         t.folds.insert("e1".into(), false);
         let v = view(&t, &Composer::default(), &info());
         assert_eq!(region(&v, 0)[1].child_nodes()[0].props()["collapsed"], false);
+    }
+
+    #[test]
+    fn tern_recognises_sands_queue_and_notices_as_chat_parts() {
+        let mut t = Transcript::default();
+        t.turn = Turn::Working;
+        t.entries.push(Entry::Notice("Cancelled".into()));
+        t.queue.push(super::super::model::Prompt::text("try again"));
+        let v = view(&t, &Composer::default(), &info());
+        assert_eq!(find(region(&v, 0), "omp.notice.warning").unwrap().props()["chatPart"], "notice");
+        assert_eq!(find(region(&v, 1), "sand.queue").unwrap().props()["chatPart"], "queue");
     }
 
     #[test]
@@ -5731,6 +5755,7 @@ mod tests {
             ..Default::default()
         });
         let v = view(&t, &Composer::default(), &info());
+        assert_eq!(find(region(&v, 0), "omp.welcome").unwrap().props()["chatPart"], "welcome");
         let starters = find(v.regions()[0].unwrap().child_nodes(), "agent.starters").unwrap();
         let buttons = starters.child_nodes();
         let labels: Vec<&str> = buttons.iter().map(|b| b.props()["text"].as_str().unwrap()).collect();
