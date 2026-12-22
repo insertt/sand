@@ -46,6 +46,8 @@ const AUTO_ON: &str = "Host actions are approved without asking until you turn i
 /// The same, when commands open in a Tern pane.
 const AUTO_ON_PANE: &str = "Host actions are approved without asking, commands in a Tern pane, until you turn it off \
                             with the icon beside the mode, under the input";
+/// Said when they are asked about again.
+const AUTO_OFF: &str = "Host actions ask first again";
 
 /// Follow-ups that can wait for the agent at once.
 const QUEUE: usize = 8;
@@ -634,6 +636,24 @@ impl Driver {
         }
     }
 
+    /// How host actions are approved without asking (`true`: commands in a pane), if they are.
+    fn host_access(&self) -> Option<bool> {
+        self.t.auto_approve.then_some(self.t.auto_in_pane)
+    }
+
+    /// Says in the transcript what holds for host actions now, unless it did `before`.
+    fn tell_host_access(&mut self, before: Option<bool>) {
+        let now = self.host_access();
+        if now != before {
+            let said = match now {
+                Some(true) => AUTO_ON_PANE,
+                Some(false) => AUTO_ON,
+                None => AUTO_OFF,
+            };
+            self.t.entries.push(Entry::Notice(said.to_string()));
+        }
+    }
+
     #[cfg(test)]
     pub fn attach(
         &mut self,
@@ -888,10 +908,7 @@ impl Driver {
             }
             (Call::LoadSession | Call::ResumeSession, Ok(result)) => {
                 self.exact = false;
-                let title = self.t.resuming.take().unwrap_or_default();
-                if self.source.as_ref().is_none_or(|s| s.earlier.is_empty()) {
-                    self.t.entries.push(Entry::Resumed(title));
-                }
+                self.resumed();
                 self.ready(&result);
             }
             (Call::LoadSession | Call::ResumeSession, Err(err)) => {
@@ -1103,6 +1120,14 @@ impl Driver {
     /// A stop or a failure holds the follow-ups until the person says.
     fn pause_queue(&mut self) {
         self.t.queue_paused = !self.t.queue.is_empty();
+    }
+
+    /// The stored session is all on screen: what follows is new.
+    fn resumed(&mut self) {
+        let title = self.t.resuming.take().unwrap_or_default();
+        if self.source.as_ref().is_none_or(|s| s.earlier.is_empty()) {
+            self.t.entries.push(Entry::Resumed(title));
+        }
     }
 
     /// A session is open (new or resumed): takes its modes, models and
@@ -2191,7 +2216,8 @@ impl Driver {
             },
             Msg::DismissHost(host) => self.t.blocked.retain(|b| b.host != host),
             Msg::HostAccess(access) => {
-                if self.t.auto_approve.then_some(self.t.auto_in_pane) == access {
+                let before = self.host_access();
+                if before == access {
                     return;
                 }
                 // Kept in the sandbox's record, for its next sessions too.
@@ -2201,12 +2227,7 @@ impl Driver {
                 }
                 self.t.auto_approve = access.is_some();
                 self.t.auto_in_pane = access.unwrap_or(self.t.auto_in_pane);
-                let said = match access {
-                    Some(true) => AUTO_ON_PANE,
-                    Some(false) => AUTO_ON,
-                    None => "Host actions ask first again",
-                };
-                self.t.entries.push(Entry::Notice(said.to_string()));
+                self.tell_host_access(before);
             }
             Msg::Confirm(index, all @ (ConfirmAnswer::AllowAll | ConfirmAnswer::AllowAllInPane)) => {
                 if index < self.t.confirms.len() {
@@ -2538,6 +2559,24 @@ mod tests {
     use super::super::servers::ServerState;
     use super::*;
     use crate::native::model::{Permission, PermissionOption};
+
+    /// Whether host actions are approved is the process's, not a driver's: a test that
+    /// turns it on, or checks what a switch says of it, holds this meanwhile.
+    pub(super) struct HostAccess(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+
+    impl HostAccess {
+        pub(super) fn alone() -> Self {
+            static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+            Self(LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
+        }
+    }
+
+    /// Off again for the next test, also when this one fails.
+    impl Drop for HostAccess {
+        fn drop(&mut self) {
+            crate::network::set_auto_approve(false);
+        }
+    }
 
     fn idle() -> Driver {
         let (tx, _) = std::sync::mpsc::channel();
@@ -2880,6 +2919,7 @@ mod tests {
 
     #[test]
     fn allow_all_approves_waiting_host_actions_and_the_toggle_flips_it() {
+        let _alone = HostAccess::alone();
         let mut d = idle();
         assert!(!d.t.auto_approve, "off at first");
         // The permissions' menu is there from the start: it turns approving on, and off again.
@@ -2933,7 +2973,6 @@ mod tests {
         assert!(crate::network::auto_approve() && !crate::network::auto_in_pane(), "in the background, as picked");
         d.msg(Msg::HostAccess(Some(true)));
         assert!(d.t.auto_in_pane && crate::network::auto_in_pane());
-        crate::network::set_auto_approve(false);
     }
 
     #[test]
