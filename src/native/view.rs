@@ -1328,7 +1328,9 @@ fn session_picker(picker: &SessionPicker, info: &Info) -> Node<Msg> {
         (None, false) if !picker.query.trim().is_empty() => {
             (ui::PickerState::Ready, format!("No sessions match “{}”", picker.query.trim()))
         }
-        (None, false) if picker.all => (ui::PickerState::Ready, "No saved sandbox sessions to reopen".to_string()),
+        (None, false) if picker.all => {
+            (ui::PickerState::Ready, "No sessions to reopen. Use --from to continue from saved history.".to_string())
+        }
         (None, false) => (ui::PickerState::Ready, "No sessions yet in this project".to_string()),
     };
     let mut sheet = ui::picker()
