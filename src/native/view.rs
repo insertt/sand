@@ -7,9 +7,10 @@
 //! closing its last reply), and in the dock the plan, a working line that
 //! stops the turn, what waits its turn, a context bar, and a floating composer
 //! with the tool waiting for permission over its editor and the status line's
-//! facts: sandbox and branch, then API, limits and MCP servers on a second
-//! line with sand's notifications at its right end, mode, model and cost. A
-//! function of the state alone: the SDK sends only what changed.
+//! facts: sandbox (its menu has the API, the MCP servers and the mounts) and
+//! branch, then limits on a second line with sand's notifications at its right
+//! end, mode, model and cost. A function of the state alone: the SDK sends only
+//! what changed.
 
 use std::time::Duration;
 
@@ -29,6 +30,7 @@ use super::model::{
     TargetKind, Thought, ToolCall, ToolContent, ToolStatus, Transcript, Turn, TurnUsage,
 };
 use super::models::{DefaultModel, Tab};
+use super::servers::{Server, ServerState};
 use crate::activity::{self, Activity};
 use crate::mcp::{McpState, McpStatus};
 use crate::runtime::ApiState;
@@ -529,9 +531,9 @@ pub const STYLE: &str = r#"
 }
 .sf-row.sf[data-role='sand.composer.loading'] { height: 28px; padding: 0 6px; }
 
-/* Where it runs, in the bar as omp's place and git chips are: the sandbox and
-   the MCP servers (menus), and, when Tern's chips do not say it, the
-   directory and the branch; each a 22px chip in --t3, its icon 12px. */
+/* Where it runs, in the bar as omp's place and git chips are: the sandbox (a
+   menu) and, when Tern's chips do not say it, the directory and the branch;
+   each a 22px chip in --t3, its icon 12px. */
 .sf-row.sf:is([data-role='sand.composer.fact'], [data-role='sand.composer.branch']) {
 	flex: 0 1 auto;
 	min-width: 0;
@@ -571,9 +573,8 @@ pub const STYLE: &str = r#"
 	font-variant-numeric: tabular-nums;
 	color: var(--warn-ink, var(--tc));
 }
-/* The sandbox, the MCP servers and the bell: menus whose triggers sit in the
-   bar as its chips do. */
-.sf-menu.sf:is([data-role='sand.composer.sandbox'], [data-role='sand.composer.mcp'], [data-role='sand.notices']) > .sf-menu-trigger {
+/* The sandbox and the bell: menus whose triggers sit in the bar as its chips do. */
+.sf-menu.sf:is([data-role='sand.composer.sandbox'], [data-role='sand.notices']) > .sf-menu-trigger {
 	display: inline-flex;
 	align-items: center;
 	gap: 4px;
@@ -588,14 +589,13 @@ pub const STYLE: &str = r#"
 	color: var(--tc, var(--t3));
 	transition: background-color 0.15s var(--ease);
 }
-.sf-menu.sf:is([data-role='sand.composer.sandbox'], [data-role='sand.composer.mcp'], [data-role='sand.notices']) > .sf-menu-trigger:hover,
-.sf-menu.sf:is([data-role='sand.composer.sandbox'], [data-role='sand.composer.mcp'], [data-role='sand.notices']).open > .sf-menu-trigger {
+.sf-menu.sf:is([data-role='sand.composer.sandbox'], [data-role='sand.notices']) > .sf-menu-trigger:hover,
+.sf-menu.sf:is([data-role='sand.composer.sandbox'], [data-role='sand.notices']).open > .sf-menu-trigger {
 	background: var(--fill-2);
 	transition-duration: 0s;
 }
-.sf-menu.sf:is([data-role='sand.composer.sandbox'], [data-role='sand.composer.mcp']) > .sf-menu-trigger :is(.ico, .sf-btn-ic) { flex: none; width: 12px; height: 12px; margin: 0; }
-.sf-menu.sf:is([data-role='sand.composer.sandbox'], [data-role='sand.composer.mcp']) > .sf-menu-trigger .sf-btn-label { font: inherit; color: inherit; }
-.sf-menu.sf[data-role='sand.composer.mcp'] > .sf-menu-trigger .sf-menu-caret { width: 10px; height: 10px; color: var(--t4); }
+.sf-menu.sf[data-role='sand.composer.sandbox'] > .sf-menu-trigger :is(.ico, .sf-btn-ic) { flex: none; width: 12px; height: 12px; margin: 0; }
+.sf-menu.sf[data-role='sand.composer.sandbox'] > .sf-menu-trigger .sf-btn-label { font: inherit; color: inherit; }
 /* The sandbox alone is its icon; while it is not ready, what it is doing too. */
 .sf-menu.sf[data-role='sand.composer.sandbox'] > .sf-menu-trigger.only-ic { justify-content: center; gap: 0; width: 28px; padding: 0; }
 /* sand's notifications: a bell just left of the cost, in the tone of the most
@@ -834,7 +834,12 @@ pub struct Info {
     pub workspace_dir: Option<std::path::PathBuf>,
     /// The mounts, one line each.
     pub mounts: Vec<String>,
+    /// The servers sbx puts behind the sandbox's gateway, as sbx sees them.
     pub mcp: Vec<McpStatus>,
+    /// The servers the agent is connected to itself, as it reports them.
+    pub agent_mcp: Vec<Server>,
+    /// The agent reports its servers, but has not yet: Claude Code does as a turn starts.
+    pub mcp_awaited: bool,
     pub api: Option<ApiState>,
     /// The host the API check reaches.
     pub api_host: Option<String>,
@@ -1666,7 +1671,7 @@ fn welcome(t: &Transcript, info: &Info) -> Node<Msg> {
     for (i, mount) in info.mounts.iter().enumerate() {
         facts = facts.item(if i == 0 { "mounts" } else { "" }, Span::new(mount.clone()).style("path"));
     }
-    facts = facts.item(info.auth_label(), api_spans(info)).item("MCP", mcp_spans(&info.mcp));
+    facts = facts.item(info.auth_label(), api_spans(info)).item("MCP", mcp_spans(info));
     let tips: Vec<Span> = [("⇧Enter", "new line"), ("⇧Tab", "mode"), ("Esc", "stop"), ("Ctrl+C ×2", "quit")]
         .iter()
         .enumerate()
@@ -1723,18 +1728,32 @@ fn api_spans(info: &Info) -> Vec<Span> {
     }
 }
 
-fn mcp_spans(mcp: &[McpStatus]) -> Vec<Span> {
-    if mcp.is_empty() {
-        return vec![Span::new("none").style("muted")];
+fn mcp_spans(info: &Info) -> Vec<Span> {
+    let marks = info.mcp.iter().map(|s| (&s.name, mcp_mark(s.state)));
+    let marks: Vec<_> = marks.chain(info.agent_mcp.iter().map(|s| (&s.name, server_mark(s.state)))).collect();
+    if marks.is_empty() {
+        let text = if info.mcp_awaited { "known after your first message" } else { "none" };
+        return vec![Span::new(text).style("muted")];
     }
-    mcp.iter()
+    marks
+        .into_iter()
         .enumerate()
-        .flat_map(|(i, server)| {
-            let (mark, style) = mcp_mark(server.state);
+        .flat_map(|(i, (name, (mark, style)))| {
             let gap = (i > 0).then(|| Span::new("  "));
-            gap.into_iter().chain([Span::new(format!("{} ", server.name)), Span::new(mark).style(style)])
+            gap.into_iter().chain([Span::new(format!("{name} ")), Span::new(mark).style(style)])
         })
         .collect()
+}
+
+fn server_mark(state: ServerState) -> (&'static str, &'static str) {
+    match state {
+        ServerState::Connected => ("✓", "success"),
+        ServerState::Connecting => ("…", "muted"),
+        ServerState::NeedsAuth => ("⚠ auth", "warning"),
+        ServerState::Failed => ("✗", "error"),
+        ServerState::Disabled => ("off", "muted"),
+        ServerState::Unreported => ("?", "muted"),
+    }
 }
 
 fn mcp_mark(state: McpState) -> (&'static str, &'static str) {
@@ -3573,7 +3592,7 @@ fn sandbox_state(t: &Transcript) -> Option<(&'static str, &'static str)> {
 
 /// The sandbox: its icon, with what it is doing while it is not ready; its
 /// menu names it, says how the agent signs in and whether the API answers,
-/// and lists what it mounts.
+/// and lists the MCP servers with the state of each, and what it mounts.
 fn sandbox_menu(t: &Transcript, info: &Info) -> Node<Msg> {
     let state = sandbox_state(t);
     // Reported quotas identify a subscription login.
@@ -3593,6 +3612,7 @@ fn sandbox_menu(t: &Transcript, info: &Info) -> Node<Msg> {
     let tone = match (state, api_tone) {
         (Some((_, tone)), _) => tone,
         (None, "error") => "error",
+        _ if mcp_trouble(info) => "warning",
         _ => "accent",
     };
     let status = state.map_or("running", |(text, _)| text);
@@ -3603,19 +3623,23 @@ fn sandbox_menu(t: &Transcript, info: &Info) -> Node<Msg> {
         .icon("box")
         .trigger("quiet")
         .size("sm")
-        .title(format!("Sandbox {} · {status} · {kind} {api}", info.sandbox))
+        .title(format!("Sandbox {} · {status} · {kind} {api}{}", info.sandbox, mcp_summary(info)))
         .item(ui::MenuEntry::header("Sandbox"))
         .item(ui::MenuItem::new("sandbox.name", info.sandbox.clone()).icon("box").detail(status))
         .item(ui::MenuItem::new("sandbox.api", kind).icon("globe").detail(match &info.api_host {
             Some(host) => format!("{api} · {host}"),
             None => api.to_string(),
         }))
-        .item(ui::MenuEntry::header("Mounts"))
+        .item(ui::MenuEntry::header("MCP servers"))
         // Opened, it closes the permissions' panel, as every chip of the bar does.
         .on_toggle(|_| Msg::AccessMenu(false));
     if let Some((text, _)) = state {
         menu = menu.text(text.to_string());
     }
+    for item in mcp_items(info) {
+        menu = menu.item(item);
+    }
+    menu = menu.item(ui::MenuEntry::header("Mounts"));
     if info.mounts.is_empty() {
         menu = menu.item(ui::MenuItem::new("mount.none", "No mounts").icon("folder").disabled(true));
     }
@@ -3623,6 +3647,59 @@ fn sandbox_menu(t: &Transcript, info: &Info) -> Node<Msg> {
         menu = menu.item(ui::MenuItem::new(format!("mount.{i}"), mount.clone()).icon("folder"));
     }
     menu.into()
+}
+
+/// Whether an MCP server needs the person: one failed, or one of sbx's waits
+/// for its sign-in. The agent's own that lack one (an account's connectors)
+/// are the same in every session, so only the menu says so.
+fn mcp_trouble(info: &Info) -> bool {
+    info.mcp.iter().any(|s| matches!(s.state, McpState::NeedsAuth | McpState::Error))
+        || info.agent_mcp.iter().any(|s| s.state == ServerState::Failed)
+}
+
+fn mcp_summary(info: &Info) -> String {
+    let trouble = if mcp_trouble(info) { ", one needs attention" } else { "" };
+    match info.mcp.len() + info.agent_mcp.len() {
+        0 => String::new(),
+        1 => format!(" · 1 MCP server{trouble}"),
+        n => format!(" · {n} MCP servers{trouble}"),
+    }
+}
+
+/// A row for each MCP server: those sbx puts behind the gateway, then those
+/// the agent is connected to itself (the gateway, sand's, its own).
+fn mcp_items(info: &Info) -> Vec<ui::MenuItem> {
+    let sbx = info.mcp.iter().enumerate().map(|(i, server)| {
+        let (icon, detail) = match server.state {
+            McpState::Ok => ("check", "connected".to_string()),
+            McpState::NeedsAuth => ("warn", format!("needs authorization: sbx mcp auth {}", server.name)),
+            McpState::Error => ("x-circle", "failed".to_string()),
+            McpState::Unknown => ("help", "not checked yet".to_string()),
+        };
+        let row = ui::MenuItem::new(format!("mcp.{i}"), server.name.clone()).icon(icon).detail(detail);
+        if server.state == McpState::Error { row.danger(true) } else { row }
+    });
+    let agent = info.agent_mcp.iter().enumerate().map(|(i, server)| {
+        let (icon, detail) = match server.state {
+            ServerState::Connected => ("check", "connected"),
+            ServerState::Connecting => ("clock", "connecting"),
+            ServerState::NeedsAuth => ("warn", "needs authorization"),
+            ServerState::Failed => ("x-circle", "failed"),
+            ServerState::Disabled => ("minus", "disabled"),
+            ServerState::Unreported if info.mcp_awaited => ("help", "known after your first message"),
+            ServerState::Unreported => ("help", "attached; the agent does not report its state"),
+        };
+        let row = ui::MenuItem::new(format!("agent-mcp.{i}"), server.name.clone()).icon(icon).detail(detail);
+        if server.state == ServerState::Failed { row.danger(true) } else { row }
+    });
+    let mut rows: Vec<ui::MenuItem> = sbx.chain(agent).collect();
+    let none = |text: &str| ui::MenuItem::new("mcp.none", text).icon("plug").disabled(true);
+    if info.mcp_awaited && info.agent_mcp.is_empty() {
+        rows.push(none("The agent's servers show after your first message"));
+    } else if rows.is_empty() {
+        rows.push(none("No MCP servers"));
+    }
+    rows
 }
 
 fn limit_tone(used: f64, stale: bool) -> &'static str {
@@ -4265,58 +4342,8 @@ fn notices_menu(notices: &[Notice]) -> Node<Msg> {
     menu.into()
 }
 
-/// The MCP servers: a plug, then their worst state as a mark after the count,
-/// as API shows its own (green when all are fine, a warning when one needs
-/// attention, failed when one failed), and each server's state in its menu.
-fn mcp_menu(mcp: &[McpStatus]) -> Node<Msg> {
-    if mcp.is_empty() {
-        return fact("mcp", "plug", "MCP none".to_string(), "muted", "No MCP servers".to_string());
-    }
-    let worst = |state: McpState| match state {
-        McpState::Ok => 0,
-        McpState::Unknown => 1,
-        McpState::NeedsAuth => 2,
-        McpState::Error => 3,
-    };
-    let state = mcp.iter().map(|s| s.state).max_by_key(|s| worst(*s)).unwrap_or(McpState::Unknown);
-    let (mark, tone, summary) = match state {
-        McpState::Ok => ("✓", "success", "all connected"),
-        McpState::Unknown => ("?", "muted", "not checked yet"),
-        McpState::NeedsAuth => ("⚠", "warning", "one needs attention"),
-        McpState::Error => ("✗", "error", "one failed"),
-    };
-    let mut items = vec![json!({"header": "MCP servers"})];
-    items.extend(mcp.iter().map(|server| {
-        let (icon, detail) = match server.state {
-            McpState::Ok => ("check", "connected".to_string()),
-            McpState::NeedsAuth => ("warn", format!("needs authorization: sbx mcp auth {}", server.name)),
-            McpState::Error => ("x-circle", "failed".to_string()),
-            McpState::Unknown => ("help", "not checked yet".to_string()),
-        };
-        let mut item =
-            json!({"id": format!("mcp.{}", server.name), "label": server.name, "icon": icon, "detail": detail});
-        if server.state == McpState::Error {
-            item["danger"] = json!(true);
-        }
-        item
-    }));
-    ui::node("menu")
-        .key("mcp")
-        .role("sand.composer.mcp")
-        .tone(tone)
-        .title(format!("MCP servers: {summary}"))
-        .prop("text", format!("MCP {} {mark}", mcp.len()))
-        .prop("icon", "plug")
-        .prop("trigger", "quiet")
-        .prop("size", "sm")
-        .prop("caret", true)
-        .prop("items", items)
-        // Opened, it closes the permissions' panel, as every chip of the bar does.
-        .on_toggle(|_| Msg::AccessMenu(false))
-}
-
 /// The composer's bar, as omp's: the model, effort and mode pickers and the
-/// auto-approve toggle, the directory, branch, sandbox and MCP servers.
+/// auto-approve toggle, the directory, branch and sandbox.
 /// At the right are the subscription's limits, sand's bell, the
 /// cost, which opens the usage panel, and send.
 fn bar(t: &Transcript, info: &Info) -> Node<Msg> {
@@ -4366,9 +4393,6 @@ fn bar(t: &Transcript, info: &Info) -> Node<Msg> {
         extras = extras.child(branch_chip(git, info.tern_review.as_deref()));
     }
     extras = extras.child(sandbox_menu(t, info));
-    if !info.mcp.is_empty() {
-        extras = extras.child(mcp_menu(&info.mcp));
-    }
     row = row.child(extras).child(
         ui::button("")
             .key("settings")
@@ -4418,6 +4442,8 @@ mod tests {
             workspace_dir: None,
             mounts: vec!["/src/app (rw)  [primary workspace]".into()],
             mcp: vec![McpStatus { name: "github".into(), state: McpState::NeedsAuth }],
+            agent_mcp: vec![Server { name: "sand".into(), state: ServerState::Connected }],
+            mcp_awaited: false,
             api: Some(ApiState::Ok),
             api_host: Some("api.anthropic.com".into()),
             vertex: false,
@@ -4481,9 +4507,9 @@ mod tests {
         };
         let (shown, chips) = roles(&info);
         assert_eq!((chips, shown[0].as_str()), (None, "sand.composer.where"), "every chip of Tern's");
-        assert_eq!(extras(&info), ["sand.composer.branch", "sand.composer.sandbox", "sand.composer.mcp"]);
+        assert_eq!(extras(&info), ["sand.composer.branch", "sand.composer.sandbox"]);
         info.checkout_shown = true;
-        assert_eq!(extras(&info), ["sand.composer.sandbox", "sand.composer.mcp"]);
+        assert_eq!(extras(&info), ["sand.composer.sandbox"]);
         // Without OSC 7, show our own directory and branch even if Tern reports a checkout.
         info.tern_chips = false;
         let (shown, chips) = roles(&info);
@@ -5073,33 +5099,28 @@ mod tests {
                 "sand.composer.usage",
                 "sand.composer.send"
             ],
-            "started elsewhere: sand's own directory and branch, then the sandbox and MCP"
+            "started elsewhere: sand's own directory and branch, then the sandbox"
         );
         assert_eq!(bar.props()["hostChips"], json!([]), "Tern's chips would name the pane's directory");
         let at = |role: &str| find(bar.child_nodes(), role).unwrap();
         let extras: Vec<&str> =
             at("sand.composer.where").child_nodes().iter().map(|n| n.props()["role"].as_str().unwrap()).collect();
-        assert_eq!(extras, ["sand.composer.sandbox", "sand.composer.mcp"], "after Tern's chips, as omp's extras");
+        assert_eq!(extras, ["sand.composer.sandbox"], "after Tern's chips, as omp's extras");
         assert_eq!(at("sand.composer.where").props()["composerPart"], "extras");
         assert_eq!(at("sand.composer.fact").child_nodes()[1].props()["text"], "~/src/app");
         let branch = at("sand.composer.branch");
         assert_eq!(branch.child_nodes()[1].props()["text"], "main");
         assert!(branch.child_nodes()[1].props().get("tone").is_none(), "the branch is neutral, as omp's");
-        // The sandbox: its icon alone, and in its menu its name, the API and the mounts.
+        // The sandbox: its icon alone, and in its menu its name, the API, the MCP servers and the mounts.
         let sandbox = at("sand.composer.sandbox").props();
         assert_eq!((sandbox["icon"].as_str(), sandbox.get("text")), (Some("box"), None));
-        assert_eq!(sandbox["tone"], "accent");
+        assert_eq!(sandbox["tone"], "warning", "github waits for its sign-in");
         let labels: Vec<&str> =
             sandbox["items"].as_array().unwrap().iter().filter_map(|i| i["label"].as_str()).collect();
-        assert_eq!(labels, ["claude-app", "API", "/src/app (rw)  [primary workspace]"]);
+        assert_eq!(labels, ["claude-app", "API", "github", "sand", "/src/app (rw)  [primary workspace]"]);
         assert_eq!(sandbox["items"][2]["detail"], "reachable · api.anthropic.com");
-        let mcp = at("sand.composer.mcp").props();
-        assert_eq!(
-            (mcp["text"].as_str(), mcp["icon"].as_str(), mcp["tone"].as_str()),
-            (Some("MCP 1 ⚠"), Some("plug"), Some("warning"))
-        );
-        assert_eq!(mcp["items"][1]["label"], "github");
-        assert_eq!(mcp["items"][1]["detail"], "needs authorization: sbx mcp auth github");
+        assert_eq!(sandbox["items"][4]["detail"], "needs authorization: sbx mcp auth github");
+        assert_eq!(sandbox["items"][5]["detail"], "connected");
         let usage = find(dock, "sand.composer.usage").unwrap().props();
         assert_eq!(usage["spans"][0]["t"], "$0.04");
         assert_eq!(usage["spend"], json!({"paid": 0.04, "subscription": 0.0}), "no limits: the API pays");
@@ -5735,18 +5756,41 @@ mod tests {
     }
 
     #[test]
-    fn the_mcp_menu_shows_the_worst_state() {
-        let server = |name: &str, state| McpStatus { name: name.into(), state };
-        let ok = mcp_menu(&[server("a", McpState::Ok), server("b", McpState::Ok)]);
-        assert_eq!((ok.props()["text"].as_str(), ok.props()["tone"].as_str()), (Some("MCP 2 ✓"), Some("success")));
-        assert_eq!(ok.props()["icon"], "plug");
-        let failed = mcp_menu(&[server("a", McpState::NeedsAuth), server("b", McpState::Error)]);
-        assert_eq!(
-            (failed.props()["text"].as_str(), failed.props()["tone"].as_str()),
-            (Some("MCP 2 ✗"), Some("error"))
-        );
-        assert_eq!(failed.props()["items"][2]["danger"], true);
-        assert_eq!(mcp_menu(&[]).kind(), "row");
+    fn the_sandbox_menu_shows_each_mcp_server() {
+        let mut t = Transcript::default();
+        t.turn = Turn::Idle;
+        let t = t;
+        // The icon's tone, and the icon and detail of each MCP row.
+        let shown = |info: &Info| -> (String, Vec<(String, String)>) {
+            let props = sandbox_menu(&t, info).props().clone();
+            let items = props["items"].as_array().unwrap().iter();
+            let rows = items.filter(|i| i["id"].as_str().is_some_and(|id| id.contains("mcp.")));
+            let text = |v: &Value| v.as_str().unwrap_or_default().to_string();
+            (text(&props["tone"]), rows.map(|i| (text(&i["icon"]), text(&i["detail"]))).collect())
+        };
+        let with =
+            |state| Info { mcp: Vec::new(), agent_mcp: vec![Server { name: "gateway".into(), state }], ..info() };
+        for (state, tone, icon, detail) in [
+            (ServerState::Connected, "accent", "check", "connected"),
+            (ServerState::Connecting, "accent", "clock", "connecting"),
+            (ServerState::NeedsAuth, "accent", "warn", "needs authorization"),
+            (ServerState::Failed, "warning", "x-circle", "failed"),
+            (ServerState::Disabled, "accent", "minus", "disabled"),
+            (ServerState::Unreported, "accent", "help", "attached; the agent does not report its state"),
+        ] {
+            assert_eq!(shown(&with(state)), (tone.to_string(), vec![(icon.to_string(), detail.to_string())]));
+        }
+        // None yet, and none at all.
+        for (mcp_awaited, label) in
+            [(true, "The agent's servers show after your first message"), (false, "No MCP servers")]
+        {
+            let info = Info { mcp: Vec::new(), agent_mcp: Vec::new(), mcp_awaited, ..info() };
+            let menu = sandbox_menu(&t, &info);
+            let items = menu.props()["items"].as_array().unwrap();
+            assert!(items.iter().any(|i| i["label"] == label && i["id"] == "mcp.none"), "{items:?}");
+            let welcome: String = mcp_spans(&info).iter().map(|s| s.t.as_str()).collect();
+            assert_eq!(welcome, if mcp_awaited { "known after your first message" } else { "none" });
+        }
     }
 
     #[test]

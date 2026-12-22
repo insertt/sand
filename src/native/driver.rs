@@ -29,6 +29,7 @@ use super::model::{
 };
 use super::models::{Model, Preferences, Row, Tab};
 use super::prompts;
+use super::servers;
 use super::settings::{Action, Dialog};
 use super::view::{Completion, EDITOR, Info, Msg, STYLE, completions, view};
 use super::{ChatSpec, Command, ConfirmAnswer, Mounts, Update};
@@ -725,6 +726,12 @@ impl Driver {
                     self.provider_title = Some(title.to_owned());
                 }
             }
+            Incoming::Servers(id, reported) => {
+                if id == self.session {
+                    self.info.agent_mcp = servers::parse(&reported);
+                    self.info.mcp_awaited = false;
+                }
+            }
             Incoming::Permission { id, params } => {
                 // A request for a session neither ours nor a subagent's cannot be answered by the person.
                 let asks = params["sessionId"].as_str();
@@ -761,6 +768,11 @@ impl Driver {
     /// Applies an update of `session`, this chat's or a subagent's.
     pub(super) fn route(&mut self, session: Option<&str>, update: &Value, now: Instant) {
         self.t.route(session, self.session.as_deref(), update, now);
+        if session.is_none_or(|s| self.session.as_deref().is_none_or(|own| own == s))
+            && let Some(name) = servers::startup_failure(update)
+        {
+            servers::fail(&mut self.info.agent_mcp, name);
+        }
         if update["sessionUpdate"] == "subagent_update" {
             let ended = self.t.withdraw_ended();
             self.cancel_asks(ended);
@@ -794,9 +806,9 @@ impl Driver {
         self.can_resume = !caps["sessionCapabilities"]["resume"].is_null();
         self.can_fork = !caps["sessionCapabilities"]["fork"].is_null();
         self.can_configure = !caps["sessionCapabilities"]["options"].is_null();
-        let system_prompt = !caps["sessionCapabilities"]["systemPrompt"].is_null();
         if let Some(client) = self.client() {
-            client.system_prompt = system_prompt;
+            client.learn(result);
+            self.info.mcp_awaited = client.reports_servers;
         }
     }
 
@@ -1047,6 +1059,8 @@ impl Driver {
         }
         self.t.set_models(&result["models"]);
         self.t.set_options(&result["configOptions"]);
+        let attached = self.client().map(|c| c.attached()).unwrap_or_default();
+        servers::attach(&mut self.info.agent_mcp, attached);
         self.restore_settings();
     }
 
@@ -2439,6 +2453,7 @@ fn log_tail(path: Option<&Path>) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::servers::ServerState;
     use super::*;
     use crate::native::model::{Permission, PermissionOption};
 
@@ -3410,6 +3425,34 @@ mod tests {
         assert_eq!((d.session.as_deref(), d.t.turn), (None, Turn::Starting));
         assert!(d.source.is_none() && d.client().unwrap().history.is_none(), "without the history");
         assert_eq!(sent.methods().last().map(String::as_str), Some("session/new"));
+    }
+
+    #[test]
+    fn the_agents_mcp_servers_are_as_it_last_reported_them() {
+        let mut d = idle();
+        d.session = None;
+        let (_tx, rx) = std::sync::mpsc::channel();
+        let mut client = Client::new(Box::new(Sent::default()), None);
+        client.servers = serde_json::json!([{"name": "sand-acp"}]);
+        d.attach(client, rx, None, None, "/w".into());
+        let init = serde_json::json!({"agentInfo": {"name": "@agentclientprotocol/claude-agent-acp", "version": "1"}});
+        d.response(Call::Initialize, Ok(init), Instant::now());
+        d.response(Call::NewSession, Ok(serde_json::json!({"sessionId": "S"})), Instant::now());
+        let states = |d: &Driver| -> Vec<(String, ServerState)> {
+            d.info.agent_mcp.iter().map(|s| (s.name.clone(), s.state)).collect()
+        };
+        assert!(d.info.mcp_awaited, "Claude Code tells with the first message");
+        assert_eq!(states(&d), [("sand-acp".to_string(), ServerState::Unreported)]);
+        let report = |status: &str| serde_json::json!([{"name": "gateway", "status": status}]);
+        d.incoming(Incoming::Servers(Some("S".into()), report("pending")));
+        assert!(!d.info.mcp_awaited);
+        assert_eq!(states(&d), [("gateway".to_string(), ServerState::Connecting)]);
+        d.incoming(Incoming::Servers(Some("another".into()), report("failed")));
+        assert_eq!(states(&d), [("gateway".to_string(), ServerState::Connecting)], "not this session's");
+        // Codex tells of a failure as a tool call of the session's own.
+        let failure = serde_json::json!({"sessionUpdate": "tool_call", "toolCallId": "m", "title": "mcp__gateway__startup", "status": "failed"});
+        d.incoming(Incoming::Update(Some("S".into()), failure));
+        assert_eq!(states(&d), [("gateway".to_string(), ServerState::Failed)]);
     }
 
     /// An agent that opens every session on Sonnet at medium, as its settings

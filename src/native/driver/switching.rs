@@ -42,6 +42,8 @@ impl Agent {
                     return Ok(result);
                 }
                 Incoming::Update(session, update) => updates.push((session, update)),
+                // Reported again with every turn.
+                Incoming::Servers(..) => {}
                 Incoming::Closed => bail!("adapter exited during setup"),
                 Incoming::Permission { id, .. } => self.client.permit(id, None)?,
                 Incoming::Unsupported { id, method } => self.client.respond_unsupported(id, &method)?,
@@ -117,7 +119,7 @@ impl Target {
         let mut agent = Agent::spawn(&spec, self.waker)?;
         agent.client.initialize()?;
         let init = agent.wait(Call::Initialize, &mut Vec::new())?;
-        agent.client.system_prompt = !init["agentCapabilities"]["sessionCapabilities"]["systemPrompt"].is_null();
+        agent.client.learn(&init);
         Ok(Box::new(Candidate { agent, spec, info, init, session: Value::Null, updates: Vec::new() }))
     }
 }

@@ -25,6 +25,7 @@ mod images;
 mod model;
 pub mod models;
 pub mod prompts;
+mod servers;
 mod settings;
 mod view;
 

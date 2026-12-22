@@ -1614,6 +1614,8 @@ fn native_info(req: &Request, dirs: &Dirs) -> native::Info {
         workspace_dir: req.mounts.primary.as_ref().map(|m| m.path.clone()),
         mounts: req.mounts.describe(),
         mcp: req.mcp.iter().map(|name| mcp::McpStatus { name: name.clone(), state: mcp::McpState::Unknown }).collect(),
+        agent_mcp: Vec::new(),
+        mcp_awaited: false,
         api: None,
         api_host,
         vertex: profile.vertex.is_some(),

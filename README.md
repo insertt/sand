@@ -751,13 +751,19 @@ ACP server in the sandbox and becomes its client:
   used and the window size, on a hairline that fills), and shows what the
   status line shows: the model and its reasoning
   effort, the permission mode and the session's cost, all in one font with
-  the editor; on a line under them the sandbox with its git branch, whether
-  the agent's API is reachable and the MCP servers, and on a second line the
-  subscription's limits and, at its right end, a bell with sand's
-  notifications (one waiting on you pulses until you open the bell). The MCP
-  servers show green when all are connected, a warning or failed mark
-  when one needs attention or failed, and each server's state in a dropdown. The
-  model, effort and mode chips are pickers of the choices the agent offers
+  the editor; on a line under them the sandbox with its git branch, and on a
+  second line the subscription's limits and, at its right end, a bell with
+  sand's notifications (one waiting on you pulses until you open the bell).
+  Click the sandbox's icon for its menu: whether the agent's API is reachable,
+  the state of each MCP server and the mounts. The servers are those you named
+  with `--mcp` and those the agent is connected to itself, such as the
+  sandbox's gateway, sand's own and any from its settings or plugins. Claude
+  Code reports its servers at the start of each turn, so they show after your
+  first message. Codex reports only servers that failed to start and OpenCode
+  reports none, so there you see sand's own server without a state. The icon
+  turns to the warning color when a server failed or one from `--mcp` needs
+  authorization.
+  The model, effort and mode chips are pickers of the choices the agent offers
   (Shift+Tab also steps through the modes, and a mode other than the default
   shows in the warning color); until it says, they show your default model or
   what your harness settings pick.
