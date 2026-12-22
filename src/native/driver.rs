@@ -27,6 +27,7 @@ use super::git;
 use super::model::{
     Approval, Choice, Entry, Image, ModelMenu, Prompt, Question, SessionEntry, SessionPicker, Setting, Transcript, Turn,
 };
+use super::models::{Model, Preferences, Row, Tab};
 use super::prompts;
 use super::settings::{Action, Dialog};
 use super::view::{Completion, EDITOR, Info, Msg, STYLE, completions, view};
@@ -759,6 +760,11 @@ impl Driver {
             (Call::NewSession, Ok(result)) => {
                 self.session = result["sessionId"].as_str().map(str::to_string);
                 self.link_source();
+                // A conversation carried over keeps what it ran with.
+                if self.source.is_none() {
+                    self.load_preferences();
+                    self.restore = self.t.preferences.settings(&self.info.harness);
+                }
                 self.ready(&result);
             }
             (Call::LoadSession | Call::ResumeSession, Ok(result)) => {
@@ -1719,39 +1725,122 @@ impl Driver {
         if self.t.model_menu.is_some() {
             return;
         }
-        let (choices, current) = self.t.choices(Setting::Model);
-        let active = choices.iter().position(|c| Some(c.id.as_str()) == current).unwrap_or(0);
-        self.t.model_menu = Some(ModelMenu { query: String::new(), active });
         if self.t.other_models.is_empty() && self.t.other_harness.is_some() {
             self.preview_models(false);
+        }
+        self.load_preferences();
+        self.show_model_tab(self.t.first_model_tab(&self.info.harness));
+    }
+
+    /// Shows `tab` in the model picker, highlighting the current model there.
+    fn show_model_tab(&mut self, tab: Tab) {
+        self.t.model_menu = Some(ModelMenu { query: String::new(), active: 0, tab });
+        let (_, current) = self.t.choices(Setting::Model);
+        let rows = self.t.model_matches(&self.info.harness);
+        let active = rows.iter().position(|r| !r.other && Some(r.choice.id.as_str()) == current).unwrap_or(0);
+        if let Some(menu) = &mut self.t.model_menu {
+            menu.active = active;
+        }
+    }
+
+    /// The tab `by` places after the one shown, wrapping around.
+    fn step_model_tab(&mut self, by: isize) {
+        let Some(menu) = &self.t.model_menu else { return };
+        let providers = self.t.model_providers(&self.info.harness);
+        let mut tabs: Vec<_> =
+            std::iter::once(Tab::Favourites).chain(providers.into_iter().map(Tab::Provider)).collect();
+        let at = tabs.iter().position(|tab| *tab == menu.tab).unwrap_or(0) as isize;
+        let next = (at + by).rem_euclid(tabs.len() as isize) as usize;
+        self.show_model_tab(tabs.swap_remove(next));
+    }
+
+    /// Other sessions may have changed them since.
+    fn load_preferences(&mut self) {
+        let Some(dirs) = &self.info.dirs else { return };
+        match Preferences::load(dirs) {
+            Ok(preferences) => self.t.preferences = preferences,
+            Err(e) => self.composer.refuse(format!("Could not read your model preferences: {e:#}"), "error"),
+        }
+    }
+
+    /// Changes the preferences and saves them; false when that failed.
+    fn prefer(&mut self, change: impl FnOnce(&mut Preferences)) -> bool {
+        let Some(dirs) = &self.info.dirs else {
+            change(&mut self.t.preferences);
+            return true;
+        };
+        match Preferences::update(dirs, change) {
+            Ok(preferences) => {
+                self.t.preferences = preferences;
+                true
+            }
+            Err(e) => {
+                self.composer.refuse(format!("Could not save your model preferences: {e:#}"), "error");
+                false
+            }
+        }
+    }
+
+    fn toggle_favourite(&mut self, model: Model) {
+        let on = !self.t.preferences.is_favourite(&model.harness, &model.id);
+        self.prefer(|p| p.set_favourite(model, on));
+    }
+
+    /// Makes the model and effort in use the default for new sessions, and
+    /// their harness the one a plain `sand` starts; or clears the default.
+    fn set_default_model(&mut self, on: bool) {
+        let default = if on { self.t.as_default(&self.info.harness) } else { None };
+        if on && default.is_none() {
+            return;
+        }
+        if !self.prefer(|p| p.default = default) || !on {
+            return;
+        }
+        if let Some(dirs) = &self.info.dirs
+            && let Err(e) = super::settings::set_default_harness(&dirs.config_file, &self.info.harness)
+        {
+            let product = &self.info.product;
+            let error = format!("The default model is saved, but not {product} as the default harness: {e:#}");
+            self.composer.refuse(error, "error");
         }
     }
 
     /// The keys while the model menu is open: typing searches, the arrows
     /// move the highlight, Enter picks it and Escape closes.
     fn model_menu_key(&mut self, key: &Key) {
-        let matches = self.t.model_matches();
+        let matches = self.t.model_matches(&self.info.harness);
         let count = matches.len();
+        let active = self.t.model_menu.as_ref().map_or(0, |menu| menu.active).min(count.saturating_sub(1));
         if key.is("enter") || key.is("tab") {
-            let active = self.t.model_menu.as_ref().map_or(0, |menu| menu.active);
-            let picked = matches.get(active.min(count.saturating_sub(1))).map(|(other, m)| (*other, m.id.clone()));
-            if let Some((other, value)) = picked {
-                if other {
-                    self.pick_other(&value);
+            if let Some(row) = matches.get(active) {
+                if row.other {
+                    self.pick_other(&row.choice.id);
                 } else {
                     self.open_model_menu(false);
-                    self.pick(Setting::Model, &value);
+                    self.pick(Setting::Model, &row.choice.id);
                 }
             }
             return;
+        }
+        if key.is("left") || key.is("right") {
+            return self.step_model_tab(if key.is("left") { -1 } else { 1 });
+        }
+        if key.is("ctrl+f") {
+            if let Some(model) = matches.get(active).and_then(Row::model) {
+                self.toggle_favourite(model);
+            }
+            return;
+        }
+        if key.is("ctrl+s") || key.is("cmd+s") {
+            return self.set_default_model(true);
         }
         let Some(menu) = self.t.model_menu.as_mut() else { return };
         if key.is("escape") || key.is("ctrl+c") {
             self.open_model_menu(false);
         } else if key.is("up") && count > 0 {
-            menu.active = (menu.active + count - 1) % count;
+            menu.active = (active + count - 1) % count;
         } else if key.is("down") && count > 0 {
-            menu.active = (menu.active + 1) % count;
+            menu.active = (active + 1) % count;
         } else if key.is("backspace") {
             menu.query.pop();
             menu.active = 0;
@@ -1843,7 +1932,16 @@ impl Driver {
         {
             self.t.access = false;
         }
-        if !matches!(msg, Msg::ModelMenu(_) | Msg::OtherModel(_) | Msg::Pick(Setting::Effort, _) | Msg::Edit { .. }) {
+        if !matches!(
+            msg,
+            Msg::ModelMenu(_)
+                | Msg::ModelTab(_)
+                | Msg::Favourite(_)
+                | Msg::DefaultModel(_)
+                | Msg::OtherModel(_)
+                | Msg::Pick(Setting::Effort, _)
+                | Msg::Edit { .. }
+        ) {
             self.open_model_menu(false);
         }
         // So does the efforts' panel; a pick in it closes it too.
@@ -2007,6 +2105,9 @@ impl Driver {
             Msg::CloseChanges => self.t.changes = None,
             Msg::AccessMenu(open) => self.t.access = open,
             Msg::EffortMenu(open) => self.t.effort_menu = open,
+            Msg::ModelTab(tab) => self.show_model_tab(tab),
+            Msg::Favourite(model) => self.toggle_favourite(model),
+            Msg::DefaultModel(on) => self.set_default_model(on),
             Msg::ShowUsage => {
                 self.t.usage = true;
                 // Opening the panel and clicking Refresh both request fresh data.
@@ -2258,6 +2359,56 @@ mod tests {
         Key { ctrl: true, ..Key::named(name) }
     }
 
+    /// The models the picker lists, by id.
+    fn listed(d: &Driver) -> Vec<String> {
+        d.t.model_matches(&d.info.harness).into_iter().map(|r| r.choice.id).collect()
+    }
+
+    #[test]
+    fn favourites_and_the_default_model_carry_over_to_new_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        let dirs = crate::paths::Dirs {
+            data: dir.path().into(),
+            home: dir.path().into(),
+            config_file: dir.path().join("config.toml"),
+        };
+        fs::create_dir_all(dirs.locks_dir()).unwrap();
+        fs::write(&dirs.config_file, "default_harness = \"codex\"\n").unwrap();
+        let (mut d, _) = with_history(dir.path());
+        d.info.dirs = Some(dirs.clone());
+        d.t.set_options(&configured("opus", "high")["configOptions"]);
+        d.msg(Msg::ModelMenu(true));
+        d.key(&ctrl("f"));
+        d.key(&ctrl("s"));
+        assert!(d.t.model_menu.is_some() && d.composer.alert().is_none(), "the picker stays open");
+        // A plain `sand` starts the default model's harness.
+        assert_eq!(fs::read_to_string(&dirs.config_file).unwrap(), "default_harness = \"claude\"\n");
+        d.key(&Key::named("left"));
+        assert_eq!(d.t.model_menu.as_ref().unwrap().tab, Tab::Favourites);
+        assert_eq!(listed(&d), ["opus"]);
+
+        // Another run: the agent starts on its own default, then goes to the person's.
+        let new = |d: &mut Driver| {
+            let mut result = configured("sonnet", "medium");
+            result["sessionId"] = "N".into();
+            d.response(Call::NewSession, Ok(result), Instant::now());
+        };
+        let (mut d, sent) = with_history(dir.path());
+        d.info.dirs = Some(dirs);
+        new(&mut d);
+        d.response(Call::SetConfig, Ok(configured("opus", "medium")), Instant::now());
+        d.response(Call::SetConfig, Ok(configured("opus", "high")), Instant::now());
+        assert_eq!((in_use(&d), d.t.turn), ((Some("opus"), Some("high")), Turn::Idle));
+        assert_eq!(sent.methods().iter().filter(|m| *m == "session/set_config_option").count(), 2);
+        d.msg(Msg::ModelMenu(true));
+        assert_eq!(d.t.model_menu.as_ref().unwrap().tab, Tab::Favourites, "it opens on the favourites");
+        // Cleared, the agent's own default stands.
+        d.msg(Msg::DefaultModel(false));
+        d.msg(Msg::ModelMenu(false));
+        new(&mut d);
+        assert_eq!((in_use(&d), d.t.turn), ((Some("sonnet"), Some("medium")), Turn::Idle));
+    }
+
     #[test]
     fn the_model_menu_searches_from_the_keys_and_leaves_the_draft_alone() {
         let mut d = idle();
@@ -2272,16 +2423,16 @@ mod tests {
             d.key(&Key { text: Some(ch.into()), ..Key::named(ch.to_lowercase()) });
         }
         assert_eq!(d.t.model_menu.as_ref().map(|m| m.query.as_str()), Some("Ha"));
-        assert_eq!(d.t.model_matches().iter().map(|(_, m)| m.id.as_str()).collect::<Vec<_>>(), ["haiku"]);
+        assert_eq!(listed(&d), ["haiku"]);
         assert!(d.composer.is_empty());
         d.key(&Key::named("backspace"));
         d.key(&Key::named("backspace"));
-        assert_eq!(d.t.model_matches().len(), 3);
+        assert_eq!(listed(&d).len(), 3);
         // Words match anywhere, in any order.
         for ch in ["5", " ", "s", "o"] {
             d.key(&Key { text: Some(ch.into()), ..Key::named(if ch == " " { "space" } else { ch }) });
         }
-        assert_eq!(d.t.model_matches().iter().map(|(_, m)| m.id.as_str()).collect::<Vec<_>>(), ["sonnet"]);
+        assert_eq!(listed(&d), ["sonnet"]);
         d.key(&Key::named("escape"));
         assert!(d.t.model_menu.is_none());
         // Enter picks and closes; the keys are the composer's again.

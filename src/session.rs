@@ -1581,7 +1581,13 @@ fn usage_source(profile: &Profile, dirs: &Dirs, config: &Config) -> Option<crate
 /// What the native surface shows about the session before the sandbox is set up.
 fn native_info(req: &Request, dirs: &Dirs) -> native::Info {
     let profile = &req.profile;
-    let (model, effort) = sync::host_model(profile, &dirs.home);
+    let (mut model, mut effort) = sync::host_model(profile, &dirs.home);
+    // The default the person set in the model picker comes before the host's settings.
+    let preferences = native::models::Preferences::load(dirs).unwrap_or_default();
+    if let Some(default) = preferences.default.filter(|d| d.model.harness == profile.name) {
+        model = Some(default.model.name);
+        effort = default.effort.map(|(_, name)| name).or(effort);
+    }
     let api_host = profile.api_check_url.as_deref().map(|url| {
         let rest = url.split("//").nth(1).unwrap_or(url);
         rest.split('/').next().unwrap_or(rest).to_string()
@@ -1607,6 +1613,7 @@ fn native_info(req: &Request, dirs: &Dirs) -> native::Info {
         agent: None,
         verbose: crate::log::verbose(),
         prompts: Some(dirs.history_dir(&req.name).join(native::prompts::FILE)),
+        dirs: Some(dirs.clone()),
     }
 }
 

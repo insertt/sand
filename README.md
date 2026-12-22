@@ -752,8 +752,18 @@ ACP server in the sandbox and becomes its client:
   when one needs attention or failed, and each server's state in a dropdown. The
   model, effort and mode chips are pickers of the choices the agent offers
   (Shift+Tab also steps through the modes, and a mode other than the default
-  shows in the warning color); until it says, they show what your harness settings pick.
+  shows in the warning color); until it says, they show your default model or
+  what your harness settings pick.
   Branch, API and MCP are checked again while the session runs.
+
+The model picker has a tab for your favourites and one for each model
+provider (click them, or use ←/→). Typing searches every tab. The star on a
+model (Ctrl+F for the highlighted one) adds it to your favourites or removes
+it. **Set as default** (Ctrl+S) makes the model and reasoning effort in use
+the default for new sessions, and their harness the one a plain `sand`
+starts (`default_harness`). Sessions you resume keep their own model, and
+the harness's terminal UI (`--no-native`) keeps its own settings. Both are
+saved in `models.json` beside `config.toml`.
 
 Typing `/` completes commands under the caret (↑↓ choose, Tab completes,
 Enter runs, Esc hides): the agent's own (`/init`, `/review`, …), sent to it

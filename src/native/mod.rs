@@ -23,6 +23,7 @@ mod files;
 mod git;
 mod images;
 mod model;
+pub mod models;
 pub mod prompts;
 mod settings;
 mod view;
@@ -779,12 +780,12 @@ mod tests {
                 ),
                 after(
                     "sand.models.slider",
-                    event(json!({"ev":"change","sf":"s1","id":"layer.models.body.reasoning.slider","value":0})),
+                    event(json!({"ev":"change","sf":"s1","id":"layer.models.frame.body.reasoning.slider","value":0})),
                 ),
                 after(
                     r#""level":"low""#,
                     event(
-                        json!({"ev":"select","sf":"s1","id":"layer.models.body.list","item":"layer.models.body.list.m1"}),
+                        json!({"ev":"select","sf":"s1","id":"layer.models.frame.body.list","item":"layer.models.frame.body.list.m1"}),
                     ),
                 ),
                 after("Haiku 5.5", "hi\r"),

@@ -28,6 +28,7 @@ use super::model::{
     Approval, Blocked, Entry, Image, Permission, Question, SessionPicker, Setting, Setup, StepStatus, TargetKind,
     Thought, ToolCall, ToolContent, ToolStatus, Transcript, Turn, TurnUsage,
 };
+use super::models::{DefaultModel, Tab};
 use crate::activity::{self, Activity};
 use crate::mcp::{McpState, McpStatus};
 use crate::runtime::ApiState;
@@ -204,12 +205,33 @@ pub const STYLE: &str = r#"
 	text-overflow: ellipsis;
 }
 .sf-overlay.sf[data-role='sand.models'] > .sf-ov-card {
-	width: min(520px, calc(100vw - 32px));
+	width: min(560px, calc(100vw - 32px));
 	border-radius: 14px;
 	padding: 0;
 	overflow: hidden;
 }
-.sf-col.sf[data-role='sand.models.body'] { gap: 0; min-height: 0; }
+.sf-row.sf[data-role='sand.models.frame'] { gap: 0; min-height: 0; align-items: stretch; }
+.sf-col.sf[data-role='sand.models.body'] { flex: 1 1 0; gap: 0; min-width: 0; min-height: 0; }
+/* The tabs, a column of icons: the favourites' star, then each provider's logo. */
+.sf-col.sf[data-role='sand.models.tabs'] {
+	flex: none;
+	gap: 4px;
+	padding: 6px;
+	border-right: 1px solid var(--l2);
+}
+.sf-row.sf[data-role='sand.models.tab'] {
+	flex: none;
+	justify-content: center;
+	width: 32px;
+	height: 32px;
+	padding: 0;
+	border-radius: 8px;
+	color: var(--t3);
+	cursor: pointer;
+}
+.sf-row.sf[data-role='sand.models.tab'] .ico { width: 17px; height: 17px; }
+.sf-row.sf[data-role='sand.models.tab']:hover { background: var(--fill-2); color: var(--t1); }
+.sf-row.sf[data-role='sand.models.tab'][data-tone] { background: var(--fill-3); color: var(--t1); }
 .sf-row.sf[data-role='sand.models.search'],
 .sf-row.sf[data-role='sand.models.reasoning'] {
 	flex: none;
@@ -230,13 +252,31 @@ pub const STYLE: &str = r#"
 	border-left: 1px solid var(--t2);
 	padding-left: 1px;
 }
-.sf[data-role='sand.models.list'] { padding: 4px 8px 6px; min-height: 0; overflow-y: auto; }
+/* One height for every tab, so that the tabs stay put as they are clicked. */
+.sf[data-role='sand.models.list'] { flex: 0 1 auto; height: 234px; padding: 4px 8px 6px; min-height: 0; box-sizing: border-box; overflow-y: auto; }
 .sf[data-role='sand.models.choice'] {
+	position: relative;
 	min-height: 28px;
-	padding: 0 10px;
+	padding: 0 34px 0 10px;
 	border-radius: 7px;
 	font: 500 13px/1.3 var(--sans);
 }
+.sf[data-role='sand.models.choice'] > .sf-item-field { flex: 0 1 auto; }
+/* The star at the row's end: gold for a favourite, else faint until hovered. */
+.sf-row.sf[data-role='sand.models.star'] {
+	position: absolute;
+	right: 4px;
+	top: calc(50% - 12px);
+	justify-content: center;
+	width: 24px;
+	height: 24px;
+	padding: 0;
+	border-radius: 6px;
+	color: var(--t4);
+	cursor: pointer;
+}
+.sf-row.sf[data-role='sand.models.star'] .ico { width: 14px; height: 14px; }
+.sf-row.sf[data-role='sand.models.star']:hover { background: var(--fill-3); color: var(--t1); }
 .sf[data-role='sand.models.choice']:hover { background: var(--fill-2); }
 .sf[data-role='sand.models.choice'] > .sf-item-detail {
 	min-width: 0;
@@ -283,6 +323,15 @@ pub const STYLE: &str = r#"
 	color: var(--t1);
 }
 .sf-row.sf[data-role='sand.models.level'] > .sf-effort { width: 11px; height: 11px; }
+.sf-row.sf[data-role='sand.models.default'] {
+	flex: none;
+	gap: 10px;
+	height: 36px;
+	padding: 0 8px 0 14px;
+	border-top: 1px solid var(--l2);
+	font: 400 12px/1.3 var(--sans);
+}
+.sf-row.sf[data-role='sand.models.default'] > .sf-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 /* The effort: Tern's ring, 13px, leading the model's pill; a click on it
    opens the efforts' panel. Hovered or open, a --l2 halo as omp's. */
 .sf-row.sf[data-role='sand.composer.effort'] {
@@ -681,6 +730,12 @@ pub enum Msg {
     /// The model picker's menu opened (`true`) or closed.
     ModelMenu(bool),
     OtherModel(String),
+    /// A tab of the model picker: the favourites or a provider.
+    ModelTab(super::models::Tab),
+    /// A star in the model picker: adds the model to the favourites or removes it.
+    Favourite(super::models::Model),
+    /// Makes the model and effort in use the default for new sessions (`true`), or clears it.
+    DefaultModel(bool),
     /// A click on a completion of the draft.
     Complete(usize),
     /// A session picked in the session picker, or highlighted there (the
@@ -790,6 +845,8 @@ pub struct Info {
     pub verbose: bool,
     /// Where the sandbox's messages sent are kept, for the composer's ↑ (`prompts`).
     pub prompts: Option<std::path::PathBuf>,
+    /// Where sand keeps the person's preferences.
+    pub dirs: Option<crate::paths::Dirs>,
 }
 
 impl Info {
@@ -3053,7 +3110,7 @@ const MODEL_FAMILIES: &[(&[&str], &str)] = &[
 /// Claude; then by a provider its id names (`groq/…`); then by the harness,
 /// for an agent whose models are all one maker's (Claude Code's `default`).
 /// Otherwise Tern's sparkle.
-fn model_icon(harness: &str, value: &str, name: &str) -> String {
+pub(super) fn model_icon(harness: &str, value: &str, name: &str) -> String {
     // As in Tern's Icon::of_model, check the last path segment before the
     // host. The display name may repeat the whole qualified id.
     let family = |id: &str| {
@@ -3088,19 +3145,22 @@ fn model_icon(harness: &str, value: &str, name: &str) -> String {
 /// Keep the keyboard highlight separate from the check on the model in use.
 fn model_panel(t: &Transcript, info: &Info, menu: &super::model::ModelMenu) -> Node<Msg> {
     let (_, current) = t.choices(Setting::Model);
-    let matches = t.model_matches();
-    let mut list = ui::list().key("list").role("sand.models.list").max_lines(9).empty("No models match");
+    let matches = t.model_matches(&info.harness);
+    let searching = !menu.query.trim().is_empty();
+    let empty = if menu.tab == Tab::Favourites && !searching {
+        "No favourites yet. Star a model to add it."
+    } else {
+        "No models match"
+    };
+    let mut list = ui::list().key("list").role("sand.models.list").max_lines(9).empty(empty);
     if !matches.is_empty() {
         let active = menu.active.min(matches.len() - 1);
-        list = list.selected(format!("layer.models.body.list.m{active}"));
+        list = list.selected(format!("layer.models.frame.body.list.m{active}"));
     }
-    let items = matches.into_iter().enumerate().map(|(i, (other, model))| {
-        let harness = if other { t.other_harness.as_deref().unwrap_or_default() } else { &info.harness };
-        let mut item = ui::item(model.name.clone()).key(format!("m{i}")).role("sand.models.choice").icon(model_icon(
-            harness,
-            &model.id,
-            &model.name,
-        ));
+    let items = matches.into_iter().enumerate().map(|(i, row)| {
+        let (other, harness, model) = (row.other, row.harness.as_str(), &row.choice);
+        let mut item =
+            ui::item(model.name.clone()).key(format!("m{i}")).role("sand.models.choice").icon(row.icon.clone());
         // Some agents send descriptions only in availableModels.
         let description =
             model.description.as_ref().or_else(|| t.models.iter().find(|m| m.id == model.id)?.description.as_ref());
@@ -3109,13 +3169,31 @@ fn model_panel(t: &Transcript, info: &Info, menu: &super::model::ModelMenu) -> N
         }
         if other {
             item = item.detail(crate::tern::product_name(harness).to_string());
-        } else if current == Some(&model.id) {
-            item = item.value(vec![Span::new("✓").style("success")]);
+        }
+        let mut value = Vec::new();
+        if t.preferences.is_default(harness, &model.id) {
+            value.push(Span::new("Default ").style("muted"));
+        }
+        if !other && current == Some(&model.id) {
+            value.push(Span::new("✓").style("success"));
+        }
+        if !value.is_empty() {
+            item = item.value(value);
         }
         let id = model.id.clone();
         let pick =
             move |_: &str| if other { Msg::OtherModel(id.clone()) } else { Msg::Pick(Setting::Model, id.clone()) };
-        item.on_select(pick.clone()).on_activate(pick)
+        let item = Node::from(item.on_select(pick.clone()).on_activate(pick));
+        // Children take the label's place, so the name is one beside the star.
+        let Some(favourite) = row.model() else { return item };
+        let (hint, icon) = if t.preferences.is_favourite(harness, &model.id) {
+            ("Remove from favourites (Ctrl+F)", ui::icon("star").tone("warning"))
+        } else {
+            ("Add to favourites (Ctrl+F)", ui::icon("star"))
+        };
+        let star = ui::row().key("star").role("sand.models.star").align("center").title(hint).child(icon.key("i"));
+        item.child(ui::text(model.name.clone()).key("name").prop("wrap", "none"))
+            .child(star.on_click(Msg::Favourite(favourite)))
     });
     let query = if menu.query.is_empty() {
         spans(&[("Search models…", "muted")])
@@ -3167,6 +3245,15 @@ fn model_panel(t: &Transcript, info: &Info, menu: &super::model::ModelMenu) -> N
                 ),
         );
     }
+    if let Some(now) = t.as_default(&info.harness) {
+        body = body.child(default_row(&now, t.preferences.default.as_ref()));
+    }
+    let frame = ui::row()
+        .key("frame")
+        .role("sand.models.frame")
+        .align("stretch")
+        .child(model_tabs(t, info, (!searching).then_some(&menu.tab)))
+        .child(body);
     ui::overlay()
         .key("models")
         .role("sand.models")
@@ -3174,7 +3261,59 @@ fn model_panel(t: &Transcript, info: &Info, menu: &super::model::ModelMenu) -> N
         .size("md")
         .actions(ui::Actions::new().outside("close"))
         .on_action("close", Msg::ModelMenu(false))
-        .child(body)
+        .child(frame)
+        .into()
+}
+
+/// The picker's tabs, down its left side: the favourites, then each provider.
+/// `shown` is the one listed; a search lists every tab's.
+fn model_tabs(t: &Transcript, info: &Info, shown: Option<&Tab>) -> Node<Msg> {
+    let tab = |key: String, icon: String, name: String, tab: Tab| {
+        let on = shown == Some(&tab);
+        let row = ui::row()
+            .key(key)
+            .role("sand.models.tab")
+            .align("center")
+            .title(name.clone())
+            .aria(name)
+            .child(ui::icon(icon).key("i"))
+            .on_click(Msg::ModelTab(tab));
+        if on { row.tone("accent") } else { row }
+    };
+    let providers = t.model_providers(&info.harness).into_iter().map(|icon| {
+        let name = super::models::provider_name(&icon);
+        tab(icon.replace(':', "-"), icon.clone(), name, Tab::Provider(icon))
+    });
+    ui::col()
+        .key("tabs")
+        .role("sand.models.tabs")
+        .child(tab("favourites".into(), "star".into(), "Favourites".into(), Tab::Favourites))
+        .children(providers)
+        .into()
+}
+
+/// What new sessions start with, and the button that makes it `now`, the
+/// model and effort in use.
+fn default_row(now: &DefaultModel, default: Option<&DefaultModel>) -> Node<Msg> {
+    let text = match default {
+        Some(default) => format!("Default: {}", default.label()),
+        None => "No default model".to_string(),
+    };
+    let button = if default == Some(now) {
+        ui::button("Clear default")
+            .title("Start new sessions as the agent's settings say")
+            .on_click(Msg::DefaultModel(false))
+    } else {
+        ui::button("Set as default")
+            .title(format!("Start new sessions with {} (Ctrl+S)", now.label()))
+            .on_click(Msg::DefaultModel(true))
+    };
+    ui::row()
+        .key("default")
+        .role("sand.models.default")
+        .align("center")
+        .child(ui::text(text).key("t").tone("muted").grow(1.0).prop("wrap", "none"))
+        .child(button.key("set").variant("quiet").size("sm"))
         .into()
 }
 
@@ -4081,6 +4220,7 @@ mod tests {
             checkout_shown: false,
             agent: Some(("Claude Agent".into(), "0.116.0".into())),
             verbose: true,
+            dirs: None,
             prompts: None,
         }
     }
@@ -4736,19 +4876,40 @@ mod tests {
                 {"value":"gpt","name":"GPT","description":"Complex coding"}]}]},
             {"id":"effort","currentValue":"medium","options":[
                 {"value":"low"},{"value":"medium"},{"value":"high"}]}]));
-        t.model_menu = Some(super::super::model::ModelMenu { query: String::new(), active: 1 });
+        t.model_menu = Some(super::super::model::ModelMenu {
+            query: String::new(),
+            active: 0,
+            tab: Tab::Provider("provider:openai".into()),
+        });
         let v = view(&t, &Composer::default(), &info());
         let panel = region(&v, 2);
         assert_eq!(panel[0].props()["anchor"], json!({"node":"dock.composer.bar.model","side":"above"}));
         let list = find(panel, "sand.models.list").unwrap();
-        assert_eq!(list.props()["selected"], "layer.models.body.list.m1");
+        assert_eq!(list.props()["selected"], "layer.models.frame.body.list.m0");
+        // The tab's models alone, though the model in use is another provider's.
         let rows = list.child_nodes();
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].props().get("value").is_none());
+        assert_eq!(rows[0].props()["icon"], "provider:openai");
+        assert_eq!(rows[0].props()["detail"], "Complex coding");
+        let tabs = find(panel, "sand.models.tabs").unwrap().child_nodes();
+        let shown: Vec<_> = tabs
+            .iter()
+            .map(|tab| (tab.child_nodes()[0].props()["name"].as_str().unwrap(), tab.props().get("tone").is_some()))
+            .collect();
+        assert_eq!(shown, [("star", false), ("provider:anthropic", false), ("provider:openai", true)]);
+
+        t.model_menu.as_mut().unwrap().tab = Tab::Provider("provider:anthropic".into());
+        t.preferences.default = t.as_default("claude");
+        let v = view(&t, &Composer::default(), &info());
+        let panel = region(&v, 2);
+        let rows = find(panel, "sand.models.list").unwrap().child_nodes();
         assert_eq!(rows[0].props()["icon"], "provider:anthropic");
         assert_eq!(rows[0].props()["detail"], "Everyday work");
-        assert!(rows[0].props()["value"].to_string().contains('✓'));
-        assert!(rows[1].props().get("value").is_none());
-        assert_eq!(rows[1].props()["icon"], "provider:openai");
-        assert_eq!(rows[1].props()["detail"], "Complex coding");
+        let value = rows[0].props()["value"].to_string();
+        assert!(value.contains('✓') && value.contains("Default"));
+        let default = find(panel, "sand.models.default").unwrap().child_nodes();
+        assert_eq!(default[0].props()["text"], "Default: Sonnet · medium");
         let slider = find(panel, "sand.models.slider").unwrap().props();
         assert_eq!((slider["value"].as_f64(), slider["max"].as_f64()), (Some(1.0), Some(2.0)));
         t.model_menu.as_mut().unwrap().query = "gpt".into();

@@ -146,6 +146,13 @@ impl Dialog {
     }
 }
 
+/// Makes `harness` the one a plain `sand` starts, if it is not already.
+pub fn set_default_harness(path: &Path, harness: &str) -> Result<()> {
+    let mut dialog = Dialog::open(path.to_path_buf())?;
+    dialog.draft.harness = harness.to_owned();
+    dialog.save()
+}
+
 fn updates_value(mode: NightlyUpdates) -> &'static str {
     match mode {
         NightlyUpdates::Ask => "ask",

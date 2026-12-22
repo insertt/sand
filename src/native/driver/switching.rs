@@ -204,7 +204,13 @@ impl Driver {
         if !matches!(self.t.turn, Turn::Working | Turn::Idle) {
             return;
         }
-        let Some(choice) = self.t.other_models.iter().find(|c| c.id == id).cloned() else { return };
+        // A favourite can be picked before the other agent has listed its models.
+        let rows = self.t.model_matches(&self.info.harness);
+        let listed = self.t.other_models.iter().find(|c| c.id == id).cloned();
+        let Some(choice) = listed.or_else(|| rows.into_iter().find(|r| r.other && r.choice.id == id).map(|r| r.choice))
+        else {
+            return;
+        };
         self.t.model_menu = None;
         self.t.next_model = Some(choice);
         if self.t.turn == Turn::Idle {
@@ -353,7 +359,7 @@ mod tests {
         d.send(Prompt::text("Current message"));
         d.composer.set("Unsent draft");
         d.open_model_menu(true);
-        d.model_menu_key(&Key::named("down"));
+        d.model_menu_key(&Key::named("right"));
         d.model_menu_key(&Key::named("enter"));
         assert_eq!(d.t.turn, Turn::Working);
         assert_eq!(d.t.next_model.as_ref().unwrap().id, "gpt");

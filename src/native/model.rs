@@ -261,6 +261,7 @@ fn unix_seconds(iso: &str) -> Option<i64> {
 pub struct ModelMenu {
     pub query: String,
     pub active: usize,
+    pub tab: super::models::Tab,
 }
 
 /// Subscription quota windows, in percent used.
@@ -668,6 +669,8 @@ pub struct Transcript {
     pub picker: Option<SessionPicker>,
     /// The model picker's menu, while open.
     pub model_menu: Option<ModelMenu>,
+    /// The person's favourite models and the default for new sessions.
+    pub preferences: super::models::Preferences,
     pub other_harness: Option<String>,
     pub other_models: Vec<Choice>,
     pub loading_models: bool,
@@ -740,6 +743,7 @@ impl Default for Transcript {
             checking: HashMap::new(),
             picker: None,
             model_menu: None,
+            preferences: Default::default(),
             other_harness: None,
             other_models: Vec::new(),
             loading_models: false,
@@ -1442,22 +1446,6 @@ impl Transcript {
             (None, Setting::Mode) => (&self.modes, self.mode.as_deref()),
             (None, Setting::Effort) => (&[], None),
         }
-    }
-
-    /// Keep the provider with the selection, even for identical model IDs.
-    pub fn model_matches(&self) -> Vec<(bool, &Choice)> {
-        let (choices, _) = self.choices(Setting::Model);
-        let query = self.model_menu.as_ref().map(|m| m.query.to_lowercase()).unwrap_or_default();
-        choices
-            .iter()
-            .map(|c| (false, c))
-            .chain(self.other_models.iter().map(|c| (true, c)))
-            .filter(|(other, choice)| {
-                let provider = if *other { self.other_harness.as_deref().unwrap_or_default() } else { "" };
-                let hay = format!("{provider} {} {}", choice.name, choice.id).to_lowercase();
-                query.split_whitespace().all(|word| hay.contains(word))
-            })
-            .collect()
     }
 
     /// The name of the current mode, as the agent calls it.
