@@ -42,6 +42,24 @@ fn address(tern: &Tern, owner: u64, block: u64) -> Result<String, String> {
         .ok_or_else(|| "Preview closed, detached, or no longer on an HTTP(S) page".into())
 }
 
+/// The element behind `target` as the page describes it now, for the person to
+/// judge an action by: the ref alone says nothing to them.
+fn element(tern: &Tern, block: u64, target: &str) -> Result<String, String> {
+    // Two nodes: the document and the element.
+    let op = json!({"op":"snapshot","block":block,"root":target,"depth":0,"nodes":2});
+    let reply = command(tern, op)?;
+    let node = reply["tree"]["children"]
+        .as_array()
+        .and_then(|nodes| nodes.iter().find(|node| node["ref"] == target))
+        .ok_or("Element not found. Take a fresh snapshot")?;
+    let role = node["role"].as_str().unwrap_or("element");
+    Ok(match node["name"].as_str().filter(|name| !name.is_empty()) {
+        // Page text: quoted, with control and direction characters escaped.
+        Some(name) => format!("the {role:?} the page names {name:?}"),
+        None => format!("a {role:?} the page gives no name"),
+    })
+}
+
 impl Worker {
     pub(super) fn browser(&mut self, input: Option<&Value>) -> Outcome {
         let Some(tern) = &self.tern else { return super::not_in_tern() };
@@ -58,6 +76,7 @@ impl Worker {
                     _ => Err("Browser action declined".into()),
                 }
             };
+            let mut acted = None;
             let (block, description, op) = match request {
                 Request::Open { url } => {
                     if !web(&url) {
@@ -81,28 +100,38 @@ impl Worker {
                 ),
                 Request::Close { block } => (block, "Close the preview".into(), json!({"op":"close","block":block})),
                 Request::Act { block, action, r#ref: target, text } => {
-                    if target.is_empty() || target.len() > 80 || !target.bytes().all(|b| b.is_ascii_graphic()) {
+                    // Tern reads any other root as a CSS selector.
+                    let id = target.strip_prefix('e').unwrap_or_default();
+                    if id.is_empty() || id.len() > 20 || !id.bytes().all(|b| b.is_ascii_digit()) {
                         return Err("Use an element ref from a fresh snapshot".into());
                     }
                     let mut op = json!({"op":"act","block":block,"action":action,"ref":target});
-                    let mut description = format!("{action} element {target}");
+                    let mut with = String::new();
                     match (action.as_str(), text) {
                         ("click" | "check" | "uncheck" | "hover" | "scroll", None) => {}
                         ("fill" | "select", Some(value)) if value.len() <= 512 => {
-                            description.push_str(&format!(" with {:?}", value));
+                            with = format!(", with {value:?},");
                             op["text"] = Value::String(value);
                         }
                         _ => return Err("Unsupported preview action or invalid text".into()),
                     }
-                    (block, description, op)
+                    acted = Some((target, with));
+                    (block, action, op)
                 }
             };
             if !self.previews.contains(&block) {
                 return Err("Use a preview opened by this session".into());
             }
             let url = address(tern, owner, block)?;
+            let seen = acted.as_ref().map(|(target, _)| element(tern, block, target)).transpose()?;
+            let description = match (&seen, &acted) {
+                (Some(seen), Some((_, with))) => format!("{description} {seen}{with}"),
+                _ => description,
+            };
             approve(format!("{description} in preview {block}?\n\n{url}"))?;
-            if address(tern, owner, block)? != url {
+            if address(tern, owner, block)? != url
+                || acted.as_ref().map(|(target, _)| element(tern, block, target)).transpose()? != seen
+            {
                 return Err("Preview changed while awaiting permission".into());
             }
             let closing = op["op"] == "close";

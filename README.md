@@ -321,7 +321,8 @@ In Tern, Sand's MCP server also offers `tern_browser_open`,
 `tern_browser_close`. They work on HTTP(S) previews the session opened over
 its own pane. Tern's browser data setting for agent pages applies. You approve
 each operation, including reading a page or sharing a screenshot, even with
-**Allow all** enabled. A screenshot or page snapshot can contain private data.
+**Allow all** enabled. For a click or a fill, the card names the element as
+the page does, so read that name as the page's claim. A screenshot or page snapshot can contain private data.
 These tools require Tern dialogs and a Tern build with browser automation.
 
 **Allow all**, on a card in Tern, approves later host commands and pane reads

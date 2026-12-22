@@ -3382,7 +3382,15 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let (mut worker, _) = worker(tmp.path(), Answer::Allow);
         worker.own_pane = Some("7".into());
-        worker.confirm = Box::new(|_| Answer::Allow);
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let heard = asked.clone();
+        worker.confirm = Box::new(move |question| {
+            heard.lock().unwrap().push(question.to_owned());
+            Answer::Allow
+        });
+        fn element(name: &str) -> Value {
+            json!({"tree":{"role":"document","children":[{"role":"textbox","name":name,"ref":"e1"}]}})
+        }
         worker.tern = Some(Box::new(|args| {
             assert_eq!(args[0], "browser");
             let op: Value = serde_json::from_str(args[1]).unwrap();
@@ -3394,10 +3402,11 @@ mod tests {
                 }
                 "blocks" => json!({"blocks":[{"block":42,"owner":7,"url":"http://localhost:3000/"}]}),
                 "act" => {
-                    assert_eq!(op, json!({"op":"act","block":42,"action":"fill","ref":"r1","text":"private"}));
+                    assert_eq!(op, json!({"op":"act","block":42,"action":"fill","ref":"e1","text":"private"}));
                     json!({"done":true})
                 }
                 "capture" => json!({"data":"AQID"}),
+                "snapshot" if op["root"] == "e1" => element("API\u{202e} token"),
                 "snapshot" => json!({"tree":"untrusted"}),
                 "close" => json!({}),
                 _ => panic!("unexpected {op}"),
@@ -3409,11 +3418,18 @@ mod tests {
         assert!(worker.browser(Some(&open)).ok);
         assert!(worker.browser(Some(&json!({"op":"snapshot","block":42}))).ok);
         assert_eq!(worker.browser(Some(&json!({"op":"screenshot","block":42}))).text.as_deref(), Some("AQID"));
-        let act = json!({"op":"act","block":42,"action":"fill","ref":"r1","text":"private"});
+        let act = json!({"op":"act","block":42,"action":"fill","ref":"e1","text":"private"});
         let path = tmp.path().join("br1.json");
         fs::write(&path, json!({"kind":"browser","browser":act}).to_string()).unwrap();
         let Intake::Request(request) = read_request_file(&path) else { panic!("invalid browser request") };
         assert_eq!(file(&mut worker, "br1", request)["ok"], true);
+        let question = asked.lock().unwrap().last().unwrap().clone();
+        assert!(
+            question
+                .contains(r#"fill the "textbox" the page names "API\u{202e} token", with "private", in preview 42?"#),
+            "{question}"
+        );
+        assert!(!worker.browser(Some(&json!({"op":"act","block":42,"action":"click","ref":"body"}))).ok);
         assert!(!fs::read_to_string(&worker.log).unwrap().contains("private"));
         let close = json!({"op":"close","block":42});
         assert!(worker.browser(Some(&close)).ok);
@@ -3421,12 +3437,31 @@ mod tests {
         assert!(worker.browser(Some(&open)).ok);
         let count = std::cell::Cell::new(0);
         worker.tern = Some(Box::new(move |args| {
+            if args[1].contains("snapshot") {
+                return Ok(json!({"ok":element("Token")}).to_string());
+            }
             assert!(args[1].contains("blocks"));
             count.set(count.get() + 1);
             let owner = if count.get() == 1 { 7 } else { 9 };
             Ok(json!({"ok":{"blocks":[{"block":42,"owner":owner,"url":"https://example.com/"}]}}).to_string())
         }));
         assert!(!worker.browser(Some(&act)).ok);
+        // The same ref now names something else than what was approved.
+        let reads = std::cell::Cell::new(0);
+        worker.tern = Some(Box::new(move |args| {
+            let op: Value = serde_json::from_str(args[1]).unwrap();
+            let reply = match op["op"].as_str().unwrap() {
+                "blocks" => json!({"blocks":[{"block":42,"owner":7,"url":"https://example.com/"}]}),
+                "snapshot" => {
+                    reads.set(reads.get() + 1);
+                    element(if reads.get() == 1 { "Cancel" } else { "Delete" })
+                }
+                _ => panic!("must not run {op}"),
+            };
+            Ok(json!({"ok":reply}).to_string())
+        }));
+        let changed = worker.browser(Some(&json!({"op":"act","block":42,"action":"click","ref":"e1"})));
+        assert!(changed.message.contains("changed"), "{}", changed.message);
     }
 
     #[test]
@@ -3540,6 +3575,8 @@ mod tests {
             Command::new("node")
                 .arg(&script)
                 .args(args)
+                // The tests may run in a sandbox of sand's, which sets it.
+                .env_remove("SAND_ASK_ON_HOST")
                 .env("SAND_REQUESTS_DIR", &requests)
                 .env("SAND_POLICY_DIR", tmp.path().join("policy"))
                 .stdin(Stdio::piped())
