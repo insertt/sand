@@ -60,7 +60,7 @@ pub const STYLE: &str = r#"
 }
 /* Tern flattens the dock's root column. Size each row like the composer. */
 .sf:is([data-role='sand.composer'], [data-role='sand.composer.alert'], [data-role='sand.notes'],
-       [data-role='sand.queue'], [data-role='agent.request'],
+       [data-role='sand.queue'], [data-role='sand.queue.editing'], [data-role='agent.request'],
        [data-role='omp.hud.todo'], [data-role='omp.working'], [data-role='omp.hud.activity'], [data-role='omp.tray']) {
 	width: calc(100% - 24px) !important;
 	max-width: var(--rd-composer, 736px) !important;
@@ -652,17 +652,17 @@ pub const STYLE: &str = r#"
 	overflow-wrap: anywhere;
 }
 /* Over the composer: sand's notes, what waits its turn and the working line. */
-.sf:is([data-role='sand.notes'], [data-role='sand.queue'], [data-role='sand.composer.alert'],
+.sf:is([data-role='sand.notes'], [data-role='sand.queue'], [data-role='sand.queue.editing'], [data-role='sand.composer.alert'],
        [data-role='agent.request'], [data-role='omp.working']) {
 	margin-bottom: 6px !important;
 }
-.sf:is([data-role='sand.notes'], [data-role='sand.queue'], [data-role='sand.composer.alert']) {
+.sf:is([data-role='sand.notes'], [data-role='sand.queue'], [data-role='sand.queue.editing'], [data-role='sand.composer.alert']) {
 	padding: 6px 10px;
 	border-radius: 10px;
 	background: var(--l2);
 	font: 12.5px/1.4 var(--sans);
 }
-.sf-row[data-role='omp.queue.item'] { min-width: 0; }
+.sf-row[data-role='omp.queue.item'], .sf-row[data-role='sand.queue.editing'] > .sf-text { min-width: 0; }
 .sf-row[data-role='sand.queue.paused'] { margin-top: 6px; }
 .sf-row[data-role='omp.working'] {
 	padding: 0 4px !important;
