@@ -1872,6 +1872,11 @@ fn tool_verb(tool: &ToolCall) -> &'static str {
         Some("host_capture") => "Host capture",
         Some("host_stop") => "Host stop",
         Some("tern_ls") => "Tern ls",
+        Some("tern_browser_open") => "Open preview",
+        Some("tern_browser_snapshot") => "Read preview",
+        Some("tern_browser_act") => "Interact with preview",
+        Some("tern_browser_screenshot") => "Screenshot preview",
+        Some("tern_browser_close") => "Close preview",
         Some("request_mount") => "Request mount",
         _ => verb(&tool.kind),
     }

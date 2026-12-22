@@ -316,6 +316,15 @@ In Tern, the agent can also list your window's panes (`tern_ls`) and read one
 (`host_capture`). Listing needs no approval; reading a pane you opened is asked
 once per pane.
 
+In Tern, Sand's MCP server also offers `tern_browser_open`,
+`tern_browser_snapshot`, `tern_browser_act`, `tern_browser_screenshot` and
+`tern_browser_close`. They work on HTTP(S) previews the session opened over
+its own pane. Tern's browser data setting for agent pages applies. You approve
+each operation, including reading a page or sharing a screenshot, even with
+**Allow all** enabled. For a click or a fill, the card names the element as
+the page does, so read that name as the page's claim. A screenshot or page snapshot can contain private data.
+These tools require Tern dialogs and a Tern build with browser automation.
+
 **Allow all**, on a card in Tern, approves later host commands and pane reads
 without asking, for the rest of the session (**Allow all in pane** also runs the
 commands in panes). Click the bolt icon to turn it off. Mounts and network
