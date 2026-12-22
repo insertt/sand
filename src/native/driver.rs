@@ -1365,6 +1365,10 @@ impl Driver {
                 self.composer.refuse("Enter a message or cancel to keep the original", "warning");
                 return;
             }
+            if self.composer.images.is_empty() && commands::parse(&text).is_some() {
+                self.composer.refuse("sand's commands cannot wait in the queue. Cancel to run one", "warning");
+                return;
+            }
             if !self.composer.images.is_empty() && !self.can_image && self.session.is_some() {
                 self.composer.refuse("Remove the images before saving with this agent", "warning");
                 return;
@@ -3051,6 +3055,26 @@ mod tests {
         assert_eq!(d.t.queue, [Prompt::text("later")]);
         assert_eq!(d.composer.images[0].id, 2);
         assert_eq!(d.composer.expand(&d.composer.draft), "one\ntwo\nthree\nfour");
+    }
+
+    #[test]
+    fn a_queued_message_cannot_become_one_of_sands_commands() {
+        let mut d = working();
+        type_and_send(&mut d, "start");
+        type_and_send(&mut d, "queued");
+        d.msg(Msg::Queue(d.t.queue_revision, QueueAction::Edit(0)));
+        d.composer.set("/ne");
+        assert!(d.completions().is_empty(), "sand's commands are not offered");
+        for command in ["/new", "/clear", "/mount ~/x"] {
+            d.composer.set(command);
+            d.key(&Key::named("enter"));
+            assert!(d.t.queue_edit.is_some() && d.composer.alert().is_some(), "{command}");
+            assert_eq!(d.t.queue, [Prompt::text("queued")]);
+        }
+        // The agent's own commands go as prompts, queued or not.
+        d.composer.set("/review");
+        d.key(&Key::named("enter"));
+        assert_eq!(d.t.queue, [Prompt::text("/review")]);
     }
 
     #[test]

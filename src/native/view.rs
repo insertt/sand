@@ -944,7 +944,11 @@ pub fn completions(t: &Transcript, composer: &Composer) -> Vec<Completion> {
     if composer.dismissed || composer.has_selection() {
         return Vec::new();
     }
-    let commands = commands::complete(&composer.draft, &t.commands);
+    let mut commands = commands::complete(&composer.draft, &t.commands);
+    if t.queue_edit.is_some() {
+        // sand's commands run at once: none can wait in the queue.
+        commands.retain(|c| !c.builtin);
+    }
     if !commands.is_empty() {
         return commands.into_iter().map(Completion::Command).collect();
     }
