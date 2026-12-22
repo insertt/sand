@@ -661,6 +661,9 @@ pub struct Transcript {
     /// as each turn ends; paused after a stop or a failure.
     pub queue: Vec<Prompt>,
     pub queue_paused: bool,
+    /// Position from the end (a failed forced prompt can still be prepended)
+    /// and the original draft, including undo history, pastes and attachments.
+    pub queue_edit: Option<(usize, Box<super::composer::Composer>)>,
     /// The pane is hidden (another tab): what happens meanwhile is noted.
     pub hidden: bool,
     /// Notes for the person, about what happened while the pane was hidden.
@@ -772,6 +775,7 @@ impl Default for Transcript {
             question: None,
             queue: Vec::new(),
             queue_paused: false,
+            queue_edit: None,
             hidden: false,
             notes: Vec::new(),
             last_session: None,

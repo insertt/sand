@@ -1299,9 +1299,44 @@ impl Driver {
         self.flush_queue();
     }
 
+    /// Park the entire composer while editing. Keep the original in the queue
+    /// until Save so that Escape never has to reconstruct it.
+    fn edit_queued(&mut self, index: usize) {
+        let Some(prompt) = self.t.queue.get(index) else { return };
+        let draft = std::mem::take(&mut self.composer);
+        self.t.queue_edit = Some((self.t.queue.len() - index, Box::new(draft)));
+        self.composer.set(&prompt.text);
+        self.composer.images.clone_from(&prompt.images);
+    }
+
+    fn finish_queue_edit(&mut self, save: bool) {
+        let Some((from_end, _)) = self.t.queue_edit else { return };
+        if save {
+            let text = self.composer.expand(&self.composer.draft);
+            if text.trim().is_empty() && self.composer.images.is_empty() {
+                self.composer.refuse("Enter a message or cancel to keep the original", "warning");
+                return;
+            }
+            if !self.composer.images.is_empty() && !self.can_image && self.session.is_some() {
+                self.composer.refuse("Remove the images before saving with this agent", "warning");
+                return;
+            }
+            let links = self.links(&text);
+            let index = self.t.queue.len() - from_end;
+            let prompt = &mut self.t.queue[index];
+            prompt.text = text;
+            prompt.links = links;
+            prompt.images = std::mem::take(&mut self.composer.images);
+        }
+        if let Some((_, draft)) = self.t.queue_edit.take() {
+            self.composer = *draft;
+        }
+        self.flush_queue();
+    }
+
     /// Sends the next follow-up, when the agent is free and the queue runs.
     fn flush_queue(&mut self) {
-        if self.t.turn != Turn::Idle || self.t.queue_paused || self.t.queue.is_empty() {
+        if self.t.turn != Turn::Idle || self.t.queue_paused || self.t.queue.is_empty() || self.t.queue_edit.is_some() {
             return;
         }
         let prompt = self.t.queue.remove(0);
@@ -1735,6 +1770,9 @@ impl Driver {
     }
 
     fn submit(&mut self) {
+        if self.t.queue_edit.is_some() {
+            return self.finish_queue_edit(true);
+        }
         if (self.composer.is_empty() && self.composer.images.is_empty()) || self.t.turn == Turn::Exited {
             return;
         }
@@ -2143,6 +2181,20 @@ impl Driver {
             }
             return;
         }
+        if self.t.queue_edit.is_some()
+            && matches!(
+                msg,
+                Msg::Send(_)
+                    | Msg::EditQueued(_)
+                    | Msg::Unqueue(_)
+                    | Msg::ForceQueued(_)
+                    | Msg::QueueContinue
+                    | Msg::QueueDiscard
+                    | Msg::MoveQueued(..)
+            )
+        {
+            return;
+        }
         // Tern runs the panel's `outside` only for presses outside the
         // composer: any other control the person uses, a chip of the bar
         // included, closes it here, so what that control opens shows. The
@@ -2224,6 +2276,17 @@ impl Driver {
             Msg::ClosePicker => self.t.picker = None,
             Msg::Edit { from, to, text, cursor, len } => self.composer.edit(from, to, &text, cursor, len),
             Msg::Undo => self.composer.undo(),
+            Msg::EditQueued(index) => self.edit_queued(index),
+            Msg::SaveQueued => self.finish_queue_edit(true),
+            Msg::CancelQueued => self.finish_queue_edit(false),
+            Msg::MoveQueued(index, step) => {
+                let len = self.t.queue.len();
+                if index < len
+                    && let Some(to) = index.checked_add_signed(step).filter(|to| *to < len)
+                {
+                    self.t.queue.swap(index, to);
+                }
+            }
             Msg::Unqueue(index) => {
                 if index < self.t.queue.len() {
                     self.t.queue.remove(index);
@@ -2452,6 +2515,14 @@ impl Driver {
                 return;
             } else if key.is("tab") || key.is("enter") {
                 return self.accept(self.composer.pick.min(count - 1), key.is("enter"));
+            }
+        }
+        if self.t.queue_edit.is_some() {
+            if key.is("escape") {
+                return self.finish_queue_edit(false);
+            }
+            if key.is("enter") || key.is("ctrl+enter") || key.is("meta+enter") {
+                return self.finish_queue_edit(true);
             }
         }
         if let Some(question) = &self.t.question {
@@ -2894,6 +2965,57 @@ mod tests {
         d.msg(Msg::Unqueue(0));
         d.msg(Msg::Send(d.composer.draft.clone()));
         assert_eq!(d.t.queue.last().map(|p| p.text.as_str()), Some("one\ntwo\nthree\nfour"));
+    }
+
+    #[test]
+    fn queue_edits_keep_the_draft_and_hold_delivery_until_save() {
+        let mut d = working();
+        d.can_image = true;
+        type_and_send(&mut d, "start");
+        type_and_send(&mut d, "later");
+        d.command(Command::Pasted(Ok(Clip::Image(vec![1], "image/png"))));
+        type_and_send(&mut d, "check");
+        d.msg(Msg::MoveQueued(1, -1));
+        d.msg(Msg::MoveQueued(0, -1));
+        assert_eq!(d.t.queue[0].text, "check");
+        d.composer.paste("one\ntwo\nthree\nfour");
+        d.command(Command::Pasted(Ok(Clip::Image(vec![2], "image/png"))));
+        d.msg(Msg::EditQueued(0));
+        assert_eq!(d.composer.images[0].id, 1);
+        d.composer.insert(" again");
+        end_turn(&mut d, "end_turn");
+        assert_eq!(d.t.turn, Turn::Idle);
+        d.msg(Msg::QueueDiscard);
+        d.msg(Msg::Send("accidental".into()));
+        d.key(&Key::named("enter"));
+        assert!(
+            matches!(d.t.entries.last(), Some(Entry::User(text, images)) if text == "check again" && images[0].id == 1)
+        );
+        assert_eq!(d.t.queue, [Prompt::text("later")]);
+        assert_eq!(d.composer.images[0].id, 2);
+        assert_eq!(d.composer.expand(&d.composer.draft), "one\ntwo\nthree\nfour");
+    }
+
+    #[test]
+    fn cancelling_a_queue_edit_keeps_the_message_and_the_pause() {
+        let mut d = working();
+        type_and_send(&mut d, "start");
+        type_and_send(&mut d, "queued");
+        d.composer.set("draft");
+        d.msg(Msg::EditQueued(0));
+        d.composer.take();
+        d.msg(Msg::SaveQueued);
+        assert!(d.composer.alert().is_some());
+        end_turn(&mut d, "cancelled");
+        d.key(&Key::named("escape"));
+        assert_eq!(d.composer.draft, "draft");
+        assert_eq!(d.t.queue, [Prompt::text("queued")]);
+        assert!(d.t.queue_paused);
+        d.msg(Msg::EditQueued(0));
+        d.composer.insert(" edited");
+        d.msg(Msg::SaveQueued);
+        assert_eq!(d.t.queue, [Prompt::text("queued edited")]);
+        assert!(d.t.queue_paused);
     }
 
     #[test]

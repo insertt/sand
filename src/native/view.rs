@@ -790,6 +790,10 @@ pub enum Msg {
     },
     Undo,
     /// A queued follow-up taken back, or sent at once (stopping the turn).
+    EditQueued(usize),
+    MoveQueued(usize, isize),
+    SaveQueued,
+    CancelQueued,
     Unqueue(usize),
     ForceQueued(usize),
     QueueContinue,
@@ -2484,7 +2488,34 @@ fn dock(t: &Transcript, composer: &Composer, info: &Info) -> Vec<Node<Msg>> {
         }
         None => nodes.extend(working),
     }
-    if !t.queue.is_empty() {
+    if let Some((from_end, _)) = &t.queue_edit {
+        let number = t.queue.len().saturating_sub(*from_end) + 1;
+        nodes.push(
+            ui::row()
+                .key("editing")
+                .role("sand.queue.editing")
+                .gap("sm")
+                .align("center")
+                .child(ui::text(format!("Editing follow-up {number}")).key("label").grow(1.0))
+                .child(
+                    ui::button("Cancel")
+                        .key("cancel")
+                        .variant("quiet")
+                        .size("sm")
+                        .title("Restore the original message (Esc)")
+                        .on_click(Msg::CancelQueued),
+                )
+                .child(
+                    ui::button("Save")
+                        .key("save")
+                        .variant("primary")
+                        .size("sm")
+                        .title("Update the queued message (Enter)")
+                        .on_click(Msg::SaveQueued),
+                )
+                .into(),
+        );
+    } else if !t.queue.is_empty() {
         nodes.push(queue(t));
     }
     nodes.push(composer_node(t, composer, info));
@@ -2698,6 +2729,29 @@ fn queue(t: &Transcript) -> Node<Msg> {
         if i == 0 && total > 1 {
             row = row.child(ui::badge(format!("{total} queued")).key("n").role("omp.queue.count"));
         }
+        let move_button = |label: &str, title: &str, step: isize| {
+            ui::button(label.to_owned())
+                .key(format!("move{step}"))
+                .variant("quiet")
+                .size("sm")
+                .title(title.to_owned())
+                .on_click(Msg::MoveQueued(i, step))
+        };
+        if i > 0 {
+            row = row.child(move_button("↑", "Move earlier", -1));
+        }
+        if i + 1 < total {
+            row = row.child(move_button("↓", "Move later", 1));
+        }
+        row = row.child(
+            ui::button("")
+                .key("edit")
+                .icon("pencil")
+                .title("Edit follow-up")
+                .variant("quiet")
+                .size("sm")
+                .on_click(Msg::EditQueued(i)),
+        );
         col = col.child(
             row.child(
                 ui::button("Send now")
@@ -3016,6 +3070,7 @@ fn working(t: &Transcript, info: &Info) -> Option<Node<Msg>> {
 /// face Tern gives omp's.
 fn composer_node(t: &Transcript, composer: &Composer, info: &Info) -> Node<Msg> {
     let placeholder = match t.turn {
+        _ if t.queue_edit.is_some() => "Enter saves · Esc cancels".to_string(),
         _ if t.question.is_some() => "Answer the question above".to_string(),
         _ if !t.queue.is_empty() && t.turn != Turn::Idle => "Another follow-up? It waits its turn".to_string(),
         Turn::Setup | Turn::Starting => format!("Ask {} anything — it is sent once the agent is ready", info.product),
@@ -3032,7 +3087,7 @@ fn composer_node(t: &Transcript, composer: &Composer, info: &Info) -> Node<Msg> 
         .text(composer.draft.clone())
         .cursor(composer.cursor_utf16())
         .placeholder(placeholder)
-        .sendable(t.turn == Turn::Idle)
+        .sendable(t.turn == Turn::Idle && t.queue_edit.is_none())
         // Always a line of its own, however empty, as omp's.
         .min(Bound::h(Extent::Lines(1.0)))
         .max_lines(12u32)
@@ -4508,6 +4563,9 @@ fn bar(t: &Transcript, info: &Info) -> Node<Msg> {
             .on_click(Msg::Settings(super::settings::Action::Open)),
     );
     row = row.child(notices_menu(&notices(t, info))).child(usage_chip(t, info));
+    if t.queue_edit.is_some() {
+        return row.into();
+    }
     let action = if t.turn == Turn::Working {
         ui::row()
             .key("stop")
