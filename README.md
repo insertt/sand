@@ -161,11 +161,12 @@ sandbox on the repository's top directory. `--worktree` does not work with
 ### Reopening a conversation in Tern
 
 Run `sand open 0199a3f2` from any directory with a unique ID prefix from
-`sand sessions --all`. To reopen the latest sandbox conversation in this
+`sand sessions --all`. To reopen the latest eligible sandbox conversation in this
 directory, run `sand open --last`. Sand follows harness switches and asks
 the original agent to resume the conversation in its existing sandbox. This
 requires a native Tern pane, a saved primary workspace matching the session,
-and an agent that supports resuming. If the sandbox is gone, use `--from`
+and an agent that supports resuming. For legacy or terminal handoffs and
+conversations whose sandbox is gone, use `--from`
 to continue from the transcript.
 
 ### Continuing a session in another harness

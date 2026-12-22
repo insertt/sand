@@ -1057,7 +1057,15 @@ pub fn list(args: SessionsArgs, dirs: &Dirs, config: &Config) -> Result<i32> {
         let dir = dunce::canonicalize(&dir).with_context(|| format!("no directory {}", dir.display()))?;
         Some(container_path(&dir.to_string_lossy()))
     };
-    let sessions: Vec<Session> = discover(dirs, config)
+    let all = discover(dirs, config);
+    // Resolve ambiguity against every project, just like `sand open`.
+    let mut prefixes = HashMap::new();
+    for session in &all {
+        for part in session.parts() {
+            *prefixes.entry(part.short_id().to_ascii_lowercase()).or_insert(0) += 1;
+        }
+    }
+    let sessions: Vec<Session> = all
         .into_iter()
         .filter(|s| kind.is_none_or(|k| s.parts().any(|p| p.kind == k)))
         .filter(|s| workspace.as_deref().is_none_or(|w| s.in_workspace(w)))
@@ -1069,13 +1077,21 @@ pub fn list(args: SessionsArgs, dirs: &Dirs, config: &Config) -> Result<i32> {
         }
         return Ok(0);
     }
+    // Two conversations can continue the same parent. The full leaf
+    // selector still distinguishes them when even the short ids collide.
+    let selector = |s: &Session| {
+        let short = s.root().short_id();
+        let id = if prefixes[&short.to_ascii_lowercase()] > 1 { s.key() } else { short.to_string() };
+        // A sandbox can write any text as an id. Show only plain identifiers in copyable commands.
+        if id.bytes().all(|c| c.is_ascii_alphanumeric() || b"-_.:".contains(&c)) { id } else { "<id>".into() }
+    };
     for s in &sessions {
         let used = s.last_used();
         let place = used.sandbox.as_deref().map_or("host".to_string(), |name| format!("sandbox {name}"));
         let mut line = format!(
             "{:<6} {}  {}  {}",
             used.kind.harness(),
-            s.root().short_id(),
+            selector(s),
             date(used.updated),
             s.title.as_deref().unwrap_or("(no message yet)")
         );
@@ -1089,14 +1105,13 @@ pub fn list(args: SessionsArgs, dirs: &Dirs, config: &Config) -> Result<i32> {
         line.push(']');
         println!("{line}");
     }
-    if sessions.iter().any(|s| s.sandbox.is_some()) {
+    if sessions.iter().any(|s| s.sandbox.is_some() && s.origin.is_none()) {
         println!("\nIn Tern, reopen a sandbox conversation with `sand open <id>`.");
     }
     let example = &sessions[0];
     println!(
-        "\nContinue one in another harness with `sand <harness> --from {}:{}` (or `--from {}` for the latest).",
-        example.root().kind.harness(),
-        example.root().short_id(),
+        "\nContinue one in another harness with `sand <harness> --from {}` (or `--from {}` for the latest).",
+        selector(example),
         example.kind.harness()
     );
     Ok(0)
@@ -1323,6 +1338,10 @@ mod tests {
             link("claude:next", "codex:left"),
         ]);
         let merged = group(vec![original, left, right, next], &links);
+        assert!(pick(&merged, "claude:a", None).is_err());
+        for leaf in &merged {
+            assert_eq!(pick(&merged, &leaf.key(), None).unwrap(), leaf);
+        }
         let chains: Vec<Vec<&str>> = merged.iter().map(|s| s.parts().map(|p| p.id.as_str()).collect()).collect();
         assert_eq!(
             chains,
