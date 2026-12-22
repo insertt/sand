@@ -548,6 +548,8 @@ pub struct PermissionOption {
 /// A `session/request_permission` the agent waits on.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Permission {
+    /// Distinct even when a new ACP connection reuses both RPC and tool ids.
+    pub serial: u64,
     /// The JSON-RPC id to answer.
     pub request: Value,
     pub tool: String,
@@ -556,6 +558,19 @@ pub struct Permission {
     pub selected: usize,
     /// The subagent that asks, by its session's id.
     pub agent: Option<String>,
+}
+
+impl Permission {
+    /// Tern offers Allow / Deny on an asking tool, with no ACP option picker.
+    /// Leave ambiguous or persistent-only choices to the list in the pane.
+    pub fn notification_choices(&self) -> Option<(usize, usize)> {
+        let unique = |kind: &str| {
+            let mut matching = self.options.iter().enumerate().filter(|(_, o)| o.kind == kind);
+            let (index, _) = matching.next()?;
+            matching.next().is_none().then_some(index)
+        };
+        Some((unique("allow_once")?, unique("reject_once")?))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1469,7 +1484,9 @@ impl Transcript {
             .unwrap_or_default();
         // As omp: the highlight starts on allowing once.
         let selected = options.iter().position(|o: &PermissionOption| o.kind == "allow_once").unwrap_or(0);
-        self.asks.push_back(Permission { request, tool: id.to_string(), options, selected, agent });
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let serial = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.asks.push_back(Permission { serial, request, tool: id.to_string(), options, selected, agent });
         if self.permission.is_none() {
             self.permission = self.asks.pop_front();
         }

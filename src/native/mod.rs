@@ -791,6 +791,25 @@ mod tests {
 
     #[test]
     fn a_native_session_shows_setup_asks_then_chats() {
+        chat_with_approval(Box::new(|frame| {
+            let suffix = frame.split_once(r#""id":"dock.composer.approval"#)?.1;
+            let serial = suffix.split_once('"')?.0.parse::<u64>().ok()?;
+            let id = format!("dock.composer.approval{serial}.actions.approve0");
+            Some(event(json!({"ev":"action","sf":"s1","id":id,"act":"click"})))
+        }));
+    }
+
+    #[test]
+    fn a_notification_answers_the_asking_tool() {
+        // Tern's needs-attention card sends an action to the asking tool.
+        chat_with_approval(Box::new(|frame| {
+            let suffix = frame.split_once(r#""id":"main.ask"#)?.1;
+            let serial = suffix.split_once('"')?.0.parse::<u64>().ok()?;
+            Some(event(json!({"ev":"action","sf":"s1","id":format!("main.ask{serial}"),"act":"allow"})))
+        }));
+    }
+
+    fn chat_with_approval(approval: Step) {
         let output = Rc::new(RefCell::new(String::new()));
         let pane = Pane::new(
             &output,
@@ -813,13 +832,7 @@ mod tests {
                     ),
                 ),
                 after("Haiku 5.5", "hi\r"),
-                // The tool waits for permission: Approve, over the composer.
-                after(
-                    r#""role":"sand.approval""#,
-                    event(
-                        json!({"ev": "action", "sf": "s1", "id": "dock.composer.approval.actions.approve", "act": "click"}),
-                    ),
-                ),
+                approval,
                 // Ctrl+D twice in a row quits.
                 after("this turn", [0x04, 0x04]),
             ],
