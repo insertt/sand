@@ -61,8 +61,14 @@ pub(super) fn sheet(t: &Transcript, info: &Info, panel: &Inspector) -> Node<Msg>
     let mut network = ui::card().key("network").head("Network").icon("globe");
     let (api, _) = api_status(info);
     network = network.child(line("api", info.api_host.as_deref().unwrap_or("Agent API"), api));
-    for (i, pending) in t.network.iter().enumerate() {
-        network = network.child(line(&format!("pending{i}"), "Awaiting approval", &pending.host));
+    for pending in &t.network {
+        network = network.child(
+            ui::col()
+                .key(format!("pending{}", pending.id))
+                .gap("xs")
+                .child(line("host", "Awaiting approval", &pending.host))
+                .child(network_answers(pending)),
+        );
     }
     for (i, blocked) in t.blocked.iter().enumerate().filter(|(_, b)| !t.network.iter().any(|a| a.host == b.host)) {
         network = network.child(line(

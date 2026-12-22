@@ -1466,7 +1466,12 @@ fn cost(usd: f64) -> String {
 /// text, thoughts, errors and the turn's usage), or a node of its own (a
 /// tool, a group of reads, a message, a notice).
 enum Block {
-    Reply(String, Vec<Node<Msg>>),
+    Reply {
+        key: String,
+        children: Vec<Node<Msg>>,
+        /// The turn was stopped here: Tern then leaves the work before it open.
+        interrupted: bool,
+    },
     Node(Node<Msg>),
 }
 
@@ -1588,9 +1593,17 @@ fn blocks(entries: &[Entry], prefix: &str, live: bool, t: &Transcript) -> Vec<No
             Entry::TurnEnd(usage) => {
                 // The turn's usage closes its last reply, or stands alone after a tool.
                 let footer = usage_footer(key, usage);
+                let stopped = usage.stopped.is_some();
                 match blocks.last_mut() {
-                    Some(Block::Reply(_, children)) if open => children.push(footer),
-                    _ => blocks.push(Block::Reply(format!("{prefix}r{i}"), vec![footer])),
+                    Some(Block::Reply { children, interrupted, .. }) if open => {
+                        children.push(footer);
+                        *interrupted = stopped;
+                    }
+                    _ => blocks.push(Block::Reply {
+                        key: format!("{prefix}r{i}"),
+                        children: vec![footer],
+                        interrupted: stopped,
+                    }),
                 }
                 open = false;
             }
@@ -1602,8 +1615,12 @@ fn blocks(entries: &[Entry], prefix: &str, live: bool, t: &Transcript) -> Vec<No
                     _ => unreachable!("matched above"),
                 };
                 match blocks.last_mut() {
-                    Some(Block::Reply(_, children)) if open => children.push(child),
-                    _ => blocks.push(Block::Reply(format!("{prefix}r{i}"), vec![child])),
+                    Some(Block::Reply { children, .. }) if open => children.push(child),
+                    _ => blocks.push(Block::Reply {
+                        key: format!("{prefix}r{i}"),
+                        children: vec![child],
+                        interrupted: false,
+                    }),
                 }
                 open = true;
             }
@@ -1611,8 +1628,12 @@ fn blocks(entries: &[Entry], prefix: &str, live: bool, t: &Transcript) -> Vec<No
         i += 1;
     }
     let node = |block| match block {
-        Block::Reply(key, children) => {
-            ui::col().key(key).role("omp.assistant").prop("chatPart", "reply").children(children).into()
+        Block::Reply { key, children, interrupted } => {
+            let mut reply = ui::col().key(key).role("omp.assistant").prop("chatPart", "reply");
+            if interrupted {
+                reply = reply.prop("interrupted", true);
+            }
+            reply.children(children).into()
         }
         Block::Node(node) => node,
     };
@@ -2953,8 +2974,8 @@ fn confirm_card(index: usize, ask: &super::Confirm) -> Node<Msg> {
     card.child(answers).into()
 }
 
-/// Network access sbx blocked and holds for the person, with its own options.
-fn network_card(approval: &crate::network::Approval, info: &Info) -> Node<Msg> {
+/// The answers sbx offers to an approval, the first that allows it leading.
+fn network_answers(approval: &crate::network::Approval) -> ui::Row<Msg> {
     let mut answers = ui::row().key("answers").gap("sm").wrap(true);
     let mut first_allow = true;
     for (i, choice) in approval.options.iter().enumerate() {
@@ -2967,6 +2988,11 @@ fn network_card(approval: &crate::network::Approval, info: &Info) -> Node<Msg> {
         }
         answers = answers.child(button.on_click(Msg::Network(approval.id.clone(), choice.id.clone())));
     }
+    answers
+}
+
+/// Network access sbx blocked and holds for the person, with its own options.
+fn network_card(approval: &crate::network::Approval, info: &Info) -> Node<Msg> {
     ui::card()
         .key(format!("net-{}", approval.id))
         .role("agent.request")
@@ -2980,7 +3006,7 @@ fn network_card(approval: &crate::network::Approval, info: &Info) -> Node<Msg> {
             )]))
             .key("why"),
         )
-        .child(answers)
+        .child(network_answers(approval))
         .into()
 }
 
@@ -5863,6 +5889,27 @@ mod tests {
     }
 
     #[test]
+    fn a_stopped_reply_is_marked_interrupted_with_or_without_text() {
+        let now = Instant::now();
+        for text in [true, false] {
+            for (reason, stopped) in [("cancelled", true), ("end_turn", false)] {
+                let mut t = Transcript::default();
+                t.prompt(&super::super::model::Prompt::text("go"), now);
+                if text {
+                    let chunk =
+                        json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "a"}});
+                    t.apply(&chunk, now);
+                }
+                t.turn_ended(Some(reason), &json!({}), now);
+                let v = view(&t, &Composer::default(), &info());
+                let reply = find(region(&v, 0), "omp.assistant").unwrap();
+                assert_eq!(reply.props()["chatPart"], "reply");
+                assert_eq!(reply.props().get("interrupted").is_some_and(|v| v == true), stopped, "{reason}");
+            }
+        }
+    }
+
+    #[test]
     fn tern_recognises_sands_queue_and_notices_as_chat_parts() {
         let mut t = Transcript::default();
         t.turn = Turn::Working;
@@ -6231,7 +6278,7 @@ mod tests {
         t.network.push(crate::network::Approval {
             id: "approval".into(),
             host: "pending.example".into(),
-            options: vec![],
+            options: vec![crate::network::Choice { id: "once".into(), label: "Allow once".into() }],
         });
         t.inspector = Some(Inspector {
             request: Default::default(),
@@ -6258,6 +6305,7 @@ mod tests {
             "claude-app",
             "/tmp/checkout",
             "pending.example",
+            "Allow once",
             "Allowed · github.com",
             "sbx mcp auth github",
             "/src/app (rw)",

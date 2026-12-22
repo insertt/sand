@@ -147,6 +147,8 @@ pub struct ChatSpec {
     /// The `sbx exec` that reads what fills a session's context, its id to be
     /// added; `None` for a harness that cannot say.
     pub context: Option<Vec<OsString>>,
+    /// The `sbx exec` of a login shell in the session's working directory.
+    pub shell: Vec<OsString>,
     /// Where the agent's stderr goes.
     pub log: PathBuf,
     pub paths: Option<PathMap>,

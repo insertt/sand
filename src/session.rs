@@ -1832,6 +1832,7 @@ fn native_spec(
         sbx: sbx.clone(),
         launch: acp_launch(profile, state, workdir),
         context: context_launch(profile, state, workdir),
+        shell: shell_launch(state, workdir, shell_env(profile, state)),
         log: dirs.runtime_dir(&state.name).join("acp-agent.log"),
         paths: acp::PathMap::new(&state.mounts),
         cwd: workspace
@@ -2016,6 +2017,13 @@ fn shell_launch(state: &SandboxState, workdir: Option<&Path>, env: Vec<String>) 
     cmd
 }
 
+/// What an interactive shell gets of the agent's environment, and of this terminal's.
+fn shell_env(profile: &Profile, state: &SandboxState) -> Vec<String> {
+    let mut env: Vec<String> = vertex_env(profile, &state.name).into_iter().collect();
+    env.extend(terminal_env(|name| env::var(name).ok()));
+    env
+}
+
 /// Opens a shell in the sandbox instead of the agent and waits for it to
 /// exit. `keep_alive` is let go once it does.
 fn attach_shell(
@@ -2030,8 +2038,7 @@ fn attach_shell(
         "the agent is not started; exit the shell to end the session, or `sand {} --resume --no-shell` to open the agent",
         profile.name
     ));
-    let mut env: Vec<String> = vertex_env(profile, &state.name).into_iter().collect();
-    env.extend(terminal_env(|name| env::var(name).ok()));
+    let env = shell_env(profile, state);
     IN_SESSION.store(true, Ordering::SeqCst);
     let status = sbx.attach(shell_launch(state, workdir, env));
     IN_SESSION.store(false, Ordering::SeqCst);

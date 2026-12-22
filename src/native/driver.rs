@@ -160,6 +160,8 @@ pub struct Driver {
     usage_poke: Option<Box<dyn Fn() + Send>>,
     /// How to read what fills the context (`ChatSpec::context`).
     context_launch: Option<Vec<OsString>>,
+    /// The `sbx exec` of a login shell beside the chat.
+    shell_launch: Vec<OsString>,
     /// The model it was last read for, and whether to read it again once the
     /// read under way is done.
     context_model: Option<String>,
@@ -255,6 +257,7 @@ impl Driver {
             mount_mode: crate::mounts::Mode::Rw,
             usage_poke: None,
             context_launch: None,
+            shell_launch: Vec::new(),
             context_model: None,
             context_again: false,
             activity_ask: None,
@@ -655,11 +658,25 @@ impl Driver {
 
     fn activate(&mut self, spec: ChatSpec) {
         let ChatSpec {
-            sbx, cwd, profile, sandbox, mcp, workspace, mounts, activate, from, others, mode, context, ..
+            sbx,
+            cwd,
+            profile,
+            sandbox,
+            mcp,
+            workspace,
+            mounts,
+            activate,
+            from,
+            others,
+            mode,
+            context,
+            shell,
+            ..
         } = spec;
         self.exact = spec.exact;
         self.mount_mode = mode;
         self.context_launch = context;
+        self.shell_launch = shell;
         if workspace.is_some() {
             self.t.other_harness = match profile.name.as_str() {
                 "codex" => Some("claude".into()),
@@ -849,16 +866,16 @@ impl Driver {
     }
 
     fn sandbox_shell(&mut self) {
-        let (Some((sbx, sandbox, cwd, _)), Some(pane), Some(tern)) =
+        let (Some((sbx, sandbox, ..)), Some(pane), Some(tern)) =
             (&self.sandbox_files, crate::panes::own_pane(), crate::panes::host_tern())
         else {
             self.t.error("Open a sandbox session in a Tern pane first", None);
             return;
         };
-        let (sbx, sandbox, cwd) = (sbx.clone(), sandbox.clone(), cwd.clone());
+        let (sbx, sandbox, launch) = (sbx.clone(), sandbox.clone(), self.shell_launch.clone());
         let (tx, waker) = (self.commands.clone(), self.waker.clone());
         thread::spawn(move || {
-            if let Err(err) = crate::panes::sandbox_shell(&tern, &pane, &sbx, &sandbox, &cwd) {
+            if let Err(err) = crate::panes::sandbox_shell(&tern, &pane, &sbx, &launch) {
                 let message = format!("Could not open a shell in {sandbox}: {err}");
                 let _ = tx.send(Command::Log(Line::Error(message)));
                 if let Some(waker) = waker {

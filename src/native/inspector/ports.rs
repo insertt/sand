@@ -108,8 +108,8 @@ impl Listener {
             return format!("To serve on all sandbox interfaces, bind to {bind} and refresh.");
         }
         let port = self.0.port();
-        let family = if self.0.is_ipv4() { "" } else { "/tcp6" };
-        format!("sbx port publish {} {port}:{port}{family}", crate::sbx::shell_quote(sandbox))
+        // The default, tcp4: a server on `::` takes IPv4 too unless it asked not to.
+        format!("sbx port publish {} {port}:{port}", crate::sbx::shell_quote(sandbox))
     }
 
     pub fn covered(&self, published: &[Binding]) -> bool {
@@ -117,7 +117,7 @@ impl Listener {
             b.sandbox_port == self.0.port()
                 && match b.protocol.as_str() {
                     "tcp" => true,
-                    "tcp4" => self.0.is_ipv4(),
+                    "tcp4" => self.0.is_ipv4() || self.0.ip().is_unspecified(),
                     "tcp6" => self.0.is_ipv6(),
                     _ => false,
                 }
@@ -236,10 +236,14 @@ mod tests {
         let bindings = parse_bindings(MAPPINGS).unwrap();
         let instructions: Vec<_> =
             rows.iter().filter(|l| !l.covered(&bindings[..1])).map(|l| l.instruction("dev")).collect();
-        assert_eq!(instructions.len(), 3);
+        assert_eq!(instructions.len(), 2, "tcp4 also reaches the server on ::");
         assert_eq!(instructions[0], "sbx port publish dev 3001:3001");
         assert!(instructions[1].contains("bind to 0.0.0.0"));
-        assert_eq!(instructions[2], "sbx port publish dev 3000:3000/tcp6");
+        let dual = rows.iter().find(|l| l.label() == "[::]:3000").unwrap();
+        assert!(!dual.covered(&[]));
+        assert_eq!(dual.instruction("dev"), "sbx port publish dev 3000:3000");
+        let local = Listener("[::1]:3000".parse().unwrap());
+        assert!(!local.covered(&bindings[..1]), "IPv6 loopback alone takes no IPv4");
     }
 
     #[test]
