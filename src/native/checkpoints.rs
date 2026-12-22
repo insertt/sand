@@ -134,14 +134,20 @@ pub struct Snapshot {
 
 // A Git path can refer to a removed file, a submodule, or a link into
 // another mount. Reject links in every component and confine I/O to dir.
-fn parent(dir: &Dir, path: &Path) -> anyhow::Result<Dir> {
+// None when a folder is missing, unless `create` makes it.
+fn parent(dir: &Dir, path: &Path, create: bool) -> anyhow::Result<Option<Dir>> {
     let mut at = dir.try_clone()?;
     for part in path.parent().unwrap_or(Path::new("")).components() {
         let Component::Normal(name) = part else { anyhow::bail!("invalid path") };
-        anyhow::ensure!(at.symlink_metadata(name)?.is_dir(), "folder replaced");
+        match at.symlink_metadata(name) {
+            Ok(meta) => anyhow::ensure!(meta.is_dir(), "folder replaced"),
+            Err(e) if e.kind() == ErrorKind::NotFound && create => at.create_dir(name)?,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        }
         at = at.open_dir(name)?;
     }
-    Ok(at)
+    Ok(Some(at))
 }
 
 fn read(dir: &Dir, name: &Path) -> anyhow::Result<Option<Contents>> {
@@ -175,7 +181,8 @@ fn listed(root: &Path) -> anyhow::Result<Vec<String>> {
 fn contents(dir: &Dir, path: &str) -> anyhow::Result<Option<Contents>> {
     let path = Path::new(path);
     let name = path.file_name().ok_or_else(|| anyhow::anyhow!("missing filename"))?;
-    read(&parent(dir, path)?, Path::new(name))
+    // A file goes with its folder.
+    parent(dir, path, false)?.map_or(Ok(None), |parent| read(&parent, Path::new(name)))
 }
 
 impl Snapshot {
@@ -232,7 +239,13 @@ impl Checkpoint {
         anyhow::ensure!(!change.restored, "already restored");
         let before = change.before.as_ref().ok_or_else(|| anyhow::anyhow!("no original file"))?;
         let path = Path::new(&change.path);
-        let parent = parent(&self.dir, path)?;
+        let parent = match parent(&self.dir, path, false)? {
+            Some(parent) => parent,
+            None => {
+                anyhow::ensure!(change.after.is_none(), "file changed again after this turn");
+                parent(&self.dir, path, true)?.ok_or_else(|| anyhow::anyhow!("folder missing"))?
+            }
+        };
         let name = path.file_name().ok_or_else(|| anyhow::anyhow!("missing filename"))?;
         let mut tmp = TempFile::new(&parent)?;
         tmp.as_file_mut().set_permissions(before.permissions.clone())?;
@@ -324,6 +337,34 @@ mod tests {
         fs::remove_file(&file).unwrap();
         deleted.restore(root, 0).unwrap();
         assert_eq!(fs::read_to_string(&file).unwrap(), "first");
+    }
+
+    #[test]
+    fn a_folder_deleted_in_a_turn_can_be_restored() {
+        let tmp = repo();
+        let root = tmp.path();
+        fs::create_dir_all(root.join("nested/deep")).unwrap();
+        for name in ["nested/deep/a", "nested/deep/b", "nested/c"] {
+            fs::write(root.join(name), name).unwrap();
+        }
+        let snapshot = Snapshot::start(root.into()).unwrap();
+        fs::remove_dir_all(root.join("nested")).unwrap();
+        fs::write(root.join("nested-new"), "kept").unwrap();
+        let mut point = snapshot.finish("rm -r nested".into()).unwrap();
+        let paths: Vec<_> = point.files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!((paths, point.skipped), (vec!["nested-new", "nested/c", "nested/deep/a", "nested/deep/b"], 0));
+        // One at a time: the folders come back with the first file in them.
+        point.restore(root, 3).unwrap();
+        assert!(!root.join("nested/deep/a").exists());
+        point.restore(root, 2).unwrap();
+        assert_eq!(fs::read_to_string(root.join("nested/deep/a")).unwrap(), "nested/deep/a");
+        // A folder deleted after the turn that edited its file is not brought back.
+        let before = Snapshot::start(root.into()).unwrap();
+        fs::write(root.join("nested/deep/a"), "edited").unwrap();
+        let mut edited = before.finish("edit".into()).unwrap();
+        fs::remove_dir_all(root.join("nested")).unwrap();
+        assert!(edited.restore(root, 0).is_err());
+        assert!(!root.join("nested").exists());
     }
 
     #[cfg(unix)]

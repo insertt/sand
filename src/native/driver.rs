@@ -482,6 +482,8 @@ impl Driver {
                     return;
                 }
                 if self.cancelled {
+                    // The agent never saw this prompt: what sand had to tell it goes with the next.
+                    self.agent_notes.splice(0..0, prompt.context);
                     self.response(Call::Prompt, Ok(serde_json::json!({"stopReason":"cancelled"})), now);
                     return;
                 }
@@ -496,6 +498,17 @@ impl Driver {
                     }
                 }
                 self.dispatch(&prompt);
+            }
+            Command::AfterTurn(result, _) if self.t.turn == Turn::Exited => {
+                // The chat takes no more commands: show what the unfinished turn changed.
+                if let Ok(point) = result
+                    && !point.files.is_empty()
+                {
+                    let history = &mut self.t.checkpoints;
+                    history.record(point);
+                    history.message = Some(format!("{} exited during this turn.", self.info.product));
+                    history.open = true;
+                }
             }
             Command::AfterTurn(result, response) => {
                 if self.t.turn != Turn::Working {
@@ -817,6 +830,7 @@ impl Driver {
         {
             let detail = log_tail(self.agent.as_ref().and_then(|a| a.log.as_deref()));
             self.t.exited(format!("Lost the connection to {}: {err}", self.info.product), detail, Instant::now());
+            self.finish_snapshot(Err("the agent exited".into()));
         }
     }
 
@@ -867,6 +881,7 @@ impl Driver {
                     let detail = log_tail(self.agent.as_ref().and_then(|a| a.log.as_deref()));
                     self.t.exited(format!("{} exited", self.info.product), detail, now);
                     self.t.note(format!("{} exited", self.info.product), "error");
+                    self.finish_snapshot(Err("the agent exited".into()));
                 }
             }
         }
@@ -919,13 +934,21 @@ impl Driver {
         }
     }
 
-    pub(super) fn response(&mut self, call: Call, result: Result<Value, String>, now: Instant) {
+    /// Reads what the turn changed, off this thread; `response` follows it.
+    /// Hands `response` back when the turn is not recorded.
+    fn finish_snapshot(&mut self, response: Result<Value, String>) -> Option<Result<Value, String>> {
+        let Some((before, label)) = self.snapshot.take() else { return Some(response) };
+        self.background(move || Command::AfterTurn(before.finish(label), response));
+        None
+    }
+
+    pub(super) fn response(&mut self, call: Call, mut result: Result<Value, String>, now: Instant) {
         // Finish reading the working tree before any queued prompt can run.
-        if call == Call::Prompt
-            && let Some((before, label)) = self.snapshot.take()
-        {
-            self.background(move || Command::AfterTurn(before.finish(label), result));
-            return;
+        if call == Call::Prompt {
+            match self.finish_snapshot(result) {
+                Some(unrecorded) => result = unrecorded,
+                None => return,
+            }
         }
         match (call, result) {
             (Call::Options, _) => {}
@@ -2339,7 +2362,7 @@ impl Driver {
                     self.t.checkpoints.open = false;
                     self.t.checkpoints.confirm = false;
                     self.t.checkpoints.compare = false;
-                } else if self.t.turn == Turn::Idle
+                } else if matches!(self.t.turn, Turn::Idle | Turn::Exited)
                     && self.mount_mode == crate::mounts::Mode::Rw
                     && let Some(root) = &self.workspace
                 {
@@ -2901,6 +2924,39 @@ mod tests {
         drain(&mut d);
         assert_eq!(d.t.turn, Turn::Idle);
         assert_eq!(d.t.checkpoints.turns.len(), 1);
+
+        // Notes for the agent wait for a prompt that reaches it.
+        d.agent_notes.push("[sand] allowed pypi.org".into());
+        type_and_send(&mut d, "never sent");
+        assert!(d.preparing && d.agent_notes.is_empty());
+        d.cancel();
+        drain(&mut d);
+        assert_eq!(d.agent_notes, ["[sand] allowed pypi.org"]);
+    }
+
+    #[test]
+    fn an_agent_that_exits_leaves_the_turns_changes_to_restore() {
+        use super::super::checkpoints::{Action, Snapshot};
+        let dir = tempfile::tempdir().unwrap();
+        assert!(std::process::Command::new("git").args(["init", "-q"]).arg(dir.path()).status().unwrap().success());
+        let file = dir.path().join("draft");
+        fs::write(&file, "first").unwrap();
+        let mut d = working();
+        let (tx, rx) = std::sync::mpsc::channel();
+        d.commands = tx;
+        d.workspace = Some(dir.path().into());
+        d.t.turn = Turn::Working;
+        d.snapshot = Some((Snapshot::start(dir.path().into()).unwrap(), "edit".into()));
+        fs::write(&file, "half done").unwrap();
+        d.incoming(Incoming::Closed);
+        assert_eq!(d.t.turn, Turn::Exited);
+        d.command(rx.recv_timeout(Duration::from_secs(10)).unwrap());
+        assert!(d.t.checkpoints.open);
+        d.msg(Msg::Checkpoint(Action::Ask));
+        d.msg(Msg::Checkpoint(Action::Restore));
+        assert_eq!(fs::read_to_string(&file).unwrap(), "first");
+        d.key(&Key::named("escape"));
+        assert!(!d.t.checkpoints.open && !d.closed);
     }
 
     #[test]

@@ -424,7 +424,8 @@ includes changes you made during the turn, too.
 Recording is off by default. Sand keeps up to ten turns in memory (32 MiB),
 reads tracked and untracked non-ignored UTF-8 files up to 128 KiB each, and
 skips links and binaries. Recording pauses if the initial scan exceeds 10,000
-files or 32 MiB of text. Leaving the conversation clears the history.
+files or 32 MiB of text. If the agent exits during a turn, the panel opens with
+what that turn changed. Leaving the conversation clears the history.
 
 ### Other ways to run in Tern
 
