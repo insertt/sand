@@ -700,8 +700,9 @@ pub const STYLE: &str = r#"
 }
 .sf[data-role='omp.approval.details'] { font: 12px/1.3 var(--mono); }
 .sf-col[data-role='sand.approval'] .sf-row[data-role='omp.actions'] { gap: 8px; }
-/* Room under the last turn, so that its footer clears the floating composer. */
-.sf-spacer[data-role='sand.tail'] { height: calc(2 * var(--sf-lh, 18px)) !important; }
+/* Room under the last turn, so that its footer clears the floating composer. Padding, not a
+   block: to Tern a block after a call says the agent went on, which folds the call while it runs. */
+.sf-main:not(.sf-fresh) { padding-bottom: calc(20px + 2 * var(--sf-lh, 18px)) !important; }
 
 /* The header, as omp's: the logo beside the name in large type, the versions under it. */
 .sf-col[data-role='sand.header'] { padding: 28px 0 20px; text-align: center; }
@@ -1495,9 +1496,7 @@ fn groupable_read<'a>(entry: &'a Entry, asking: Option<&ToolCall>) -> Option<&'a
 fn transcript(t: &Transcript, info: &Info) -> Vec<Node<Msg>> {
     if let Some(agent) = t.viewed() {
         // Its keys are its own: folds, and Tern's nodes, go by them.
-        let mut nodes = blocks(&agent.talk.entries, &format!("{}-", agent.id), agent.state.live(), t);
-        nodes.push(tail());
-        return nodes;
+        return blocks(&agent.talk.entries, &format!("{}-", agent.id), agent.state.live(), t);
     }
     // Setup's log only with `--verbose`, or when it failed; otherwise the working line says how it goes.
     let log = !t.setup.steps.is_empty() && (info.verbose || (t.setup.failed() && t.failure.is_none()));
@@ -1518,14 +1517,7 @@ fn transcript(t: &Transcript, info: &Info) -> Vec<Node<Msg>> {
         }
     }
     nodes.extend(blocks(&t.entries, "", t.turn == Turn::Working, t));
-    nodes.push(tail());
     nodes
-}
-
-/// Room under the last turn, so that its end and its tooltips clear the floating composer.
-/// (A spacer: Tern hides an empty row, whatever its size.)
-fn tail() -> Node<Msg> {
-    ui::node("spacer").key("tail").role("sand.tail").prop("size", "lg")
 }
 
 /// The blocks of a conversation, the main one or a subagent's, `live` while it
@@ -5301,7 +5293,7 @@ mod tests {
         // The card holds the header then, and is all of the transcript: the
         // opening Tern centers a floating composer in.
         let main = v.regions()[0].unwrap().child_nodes();
-        assert_eq!(main.len(), 2, "the card and the spacer under it");
+        assert_eq!(main.len(), 1, "the card alone");
         assert_eq!(main[0].props()["role"], "omp.welcome");
         assert_eq!(main[0].child_nodes()[0].props()["role"], "sand.header");
         // Unless setup failed.
@@ -5561,8 +5553,6 @@ mod tests {
         assert_eq!(usage["spans"][0]["t"], "$0.04");
         assert_eq!(usage["spend"], json!({"paid": 0.04, "subscription": 0.0}), "no limits: the API pays");
         assert_eq!(usage["composerPart"], "usage");
-        assert_eq!(main.last().unwrap().props()["role"], "sand.tail");
-        assert_eq!(main.last().unwrap().kind(), "spacer");
     }
 
     #[test]
