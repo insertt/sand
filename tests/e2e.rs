@@ -1961,3 +1961,41 @@ fn codex_without_an_openai_credential_is_told_how_to_sign_in() {
         .unwrap();
     assert!(!stderr(&out).contains("not signed in") && !stderr(&out).contains("--recreate"), "{}", stderr(&out));
 }
+
+#[test]
+fn from_uses_background_context_and_sessions_resolves_the_original_id() {
+    let env = Env::new();
+    let project = env.home.join(".claude/projects/project");
+    fs::create_dir_all(&project).unwrap();
+    let first = serde_json::json!({"type":"user","sessionId":"original-claude","cwd":env.proj,"message":{"content":"Original request"}});
+    fs::write(project.join("original-claude.jsonl"), format!("{first}\n")).unwrap();
+    env.ok(&["codex", "--from", "claude:original"]);
+    let log = env.take_log().join("\n");
+    assert!(log.contains("developer_instructions=") && !log.contains("[sand] This session continues"), "{log}");
+    let history = env.sandbox_dir("codex-proj").join("history");
+    let links: serde_json::Value =
+        serde_json::from_slice(&fs::read(history.join("conversations.json")).unwrap()).unwrap();
+    let token = links.as_object().unwrap().keys().next().unwrap();
+    assert!(log.contains(token));
+    let lines = [
+        serde_json::json!({"type":"session_meta","payload":{"id":"codex-second","cwd":env.proj}}),
+        serde_json::json!({"type":"response_item","payload":{"type":"message","role":"developer","content":[{"type":"input_text","text":format!("Sand conversation reference: {token}")}]}}),
+        serde_json::json!({"type":"turn_context","payload":{"model":"astra"}}),
+        serde_json::json!({"type":"event_msg","payload":{"type":"user_message","message":"Follow-up"}}),
+        serde_json::json!({"type":"event_msg","payload":{"type":"agent_message","message":"Finished"}}),
+    ];
+    fs::write(
+        history.join(".codex_sessions/rollout-second.jsonl"),
+        lines.iter().map(|l| format!("{l}\n")).collect::<String>(),
+    )
+    .unwrap();
+    let listing = String::from_utf8(env.ok(&["sessions"]).stdout).unwrap();
+    assert_eq!(listing.matches("Original request").count(), 1, "{listing}");
+    assert!(listing.contains("astra") && !listing.contains("Follow-up"), "{listing}");
+    env.ok(&["claude", "--from", "original"]);
+    let log = env.take_log().join("\n");
+    assert!(log.contains("--append-system-prompt") && log.contains("--session-id") && !log.contains("[sand]"), "{log}");
+    let staged =
+        fs::read_to_string(env.sandbox_dir("claude-proj").join("runtime/transcripts/codex-codex-second.md")).unwrap();
+    assert!(staged.contains("Original request") && staged.contains("Follow-up") && staged.contains("Finished"));
+}

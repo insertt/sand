@@ -154,7 +154,7 @@ pub(super) fn parse(line: &[u8], rollout: &mut Rollout) -> Vec<Change> {
 fn counted(at: i64, model: &str, usage: &Usage) -> Counted {
     let tokens = usage.total_tokens.max(0) as u64;
     let cost = cost(model, usage).unwrap_or(0.0);
-    Counted { day: local_day(at), usage: Day { cost, requests: 1, tokens } }
+    Counted { day: local_day(at), usage: Day { cost, requests: 1, tokens }, vertex: false }
 }
 
 /// A model's standard rates in USD per million tokens, and those of its

@@ -3,7 +3,7 @@
 //! permission waiting for an answer, usage and where the turn is. Pure state;
 //! `view` draws it.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
@@ -12,6 +12,9 @@ use super::commands::SlashCommand;
 use super::files::Link;
 use super::images::{Inline, Preview, Reply};
 use crate::log::Line;
+
+mod agents;
+pub use agents::{AgentState, Subagent};
 
 /// An image pasted into the composer, sent with a prompt.
 #[derive(Clone, Debug, PartialEq)]
@@ -63,6 +66,14 @@ pub enum Entry {
     TurnEnd(TurnUsage),
     /// Where a resumed session's earlier conversation ends.
     Resumed(String),
+    /// A subagent launched here, by its session's id.
+    Subagent(String),
+    /// A subagent ended after the conversation went on past its launch.
+    AgentEnded {
+        id: String,
+        state: AgentState,
+        took: Option<Duration>,
+    },
 }
 
 /// A note above the composer about something that happened while the pane was hidden.
@@ -261,6 +272,7 @@ fn unix_seconds(iso: &str) -> Option<i64> {
 pub struct ModelMenu {
     pub query: String,
     pub active: usize,
+    pub tab: super::models::Tab,
 }
 
 /// Subscription quota windows, in percent used.
@@ -269,6 +281,18 @@ pub struct Limits {
     pub windows: crate::usage::Windows,
     pub fetched_at: u64,
     pub stale: bool,
+    pub banked: Option<crate::usage::Banked>,
+}
+
+impl From<crate::daemon::proto::Limits> for Limits {
+    fn from(limits: crate::daemon::proto::Limits) -> Self {
+        Self {
+            windows: limits.windows,
+            fetched_at: limits.fetched_at,
+            stale: limits.stale.is_some(),
+            banked: limits.banked,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -508,6 +532,8 @@ pub struct Permission {
     pub options: Vec<PermissionOption>,
     /// The option ↑/↓ highlight in the approval above the composer, which Enter picks.
     pub selected: usize,
+    /// The subagent that asks, by its session's id.
+    pub agent: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -581,6 +607,24 @@ impl ConfigOption {
     }
 }
 
+/// The choice that stands for the model `model`: the choice's own value, or
+/// the name a transcript has for it (`claude-opus-5-6` for "Opus 5.6"), or
+/// else its family's (`opus`), once that version is no longer offered.
+pub fn model_choice<'a>(choices: &'a [Choice], model: &str) -> Option<&'a Choice> {
+    if let Some(exact) = choices.iter().find(|c| c.id == model) {
+        return Some(exact);
+    }
+    let plain = |name: &str| name.to_lowercase().replace(['-', '.'], " ");
+    let name = plain(model.strip_prefix("claude-")?);
+    // Some ids end in their date (`claude-haiku-4-5-20251001`).
+    let name = match name.rsplit_once(' ') {
+        Some((rest, date)) if date.len() == 8 && date.bytes().all(|b| b.is_ascii_digit()) => rest,
+        _ => &name,
+    };
+    let family = name.split(' ').next()?;
+    choices.iter().find(|c| plain(&c.name) == name).or_else(|| choices.iter().find(|c| c.id == family))
+}
+
 /// Which setting a chip changes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Setting {
@@ -639,6 +683,14 @@ pub struct Transcript {
     tools: HashMap<String, usize>,
     pub plan: Vec<PlanEntry>,
     pub permission: Option<Permission>,
+    /// Requests that came while that one waits: subagents work side by side.
+    asks: VecDeque<Permission>,
+    /// The subagents, their own too, in the order they were launched.
+    pub agents: Vec<Subagent>,
+    /// The subagent whose conversation is on screen, by its session's id.
+    pub viewing: Option<String>,
+    /// Since when the conversation on screen is.
+    shown_since: Instant,
     pub turn: Turn,
     pub modes: Vec<Choice>,
     pub mode: Option<String>,
@@ -650,6 +702,12 @@ pub struct Transcript {
     pub picker: Option<SessionPicker>,
     /// The model picker's menu, while open.
     pub model_menu: Option<ModelMenu>,
+    /// The person's favourite models and the default for new sessions.
+    pub preferences: super::models::Preferences,
+    pub other_harness: Option<String>,
+    pub other_models: Vec<Choice>,
+    pub loading_models: bool,
+    pub next_model: Option<Choice>,
     /// An image shown full size over the session.
     pub preview: Option<Preview>,
     /// The workspace's changes, in a sheet the branch chip opens; `None`
@@ -676,6 +734,8 @@ pub struct Transcript {
     pub cost: Option<f64>,
     /// The subscription limits; `None` for API keys and Vertex AI, which have none.
     pub limits: Option<Limits>,
+    /// Every account there is, once sandd listed them for the usage panel.
+    pub accounts: Vec<crate::accounts::Account>,
     /// The agents' activity of the past year, once sandd sent it.
     pub activity: Option<crate::activity::Activity>,
     pub activity_updated_at: Option<u64>,
@@ -703,6 +763,10 @@ impl Default for Transcript {
             tools: HashMap::new(),
             plan: Vec::new(),
             permission: None,
+            asks: VecDeque::new(),
+            agents: Vec::new(),
+            viewing: None,
+            shown_since: Instant::now(),
             turn: Turn::Setup,
             modes: Vec::new(),
             mode: None,
@@ -718,6 +782,11 @@ impl Default for Transcript {
             checking: HashMap::new(),
             picker: None,
             model_menu: None,
+            preferences: Default::default(),
+            other_harness: None,
+            other_models: Vec::new(),
+            loading_models: false,
+            next_model: None,
             preview: None,
             changes: None,
             usage: false,
@@ -732,6 +801,7 @@ impl Default for Transcript {
             context: None,
             cost: None,
             limits: None,
+            accounts: Vec::new(),
             activity: None,
             activity_updated_at: None,
             turn_start: None,
@@ -986,6 +1056,41 @@ impl ToolCall {
 }
 
 impl Transcript {
+    /// Tool identifiers and pending permissions belong to a single connection.
+    pub fn reset_provider(&mut self) {
+        self.stop_agents(Instant::now());
+        self.tools.clear();
+        self.permission = None;
+        self.asks.clear();
+        self.network.clear();
+        self.blocked.clear();
+        self.blocked_seen.clear();
+        self.checks.clear();
+        self.checking.clear();
+    }
+
+    /// Replay stored history without running live tool side effects or scanning
+    /// historical output for network approval requests.
+    pub fn replay(&mut self, items: Vec<crate::transcript::Item>) {
+        use crate::transcript::Item;
+        for item in items {
+            self.entries.push(match item {
+                Item::User(text) => Entry::User(text, Vec::new()),
+                Item::Agent(text) => Entry::Agent(Reply { text, ..Reply::default() }),
+                Item::Summary(text) => Entry::Notice(text),
+                Item::Tool { name, input, output, .. } => {
+                    let now = Instant::now();
+                    let mut tool = ToolCall::new(&format!("history-{}", self.entries.len()), now);
+                    tool.title = name;
+                    tool.finished = Some(now);
+                    tool.status = if output.is_some() { ToolStatus::Done } else { ToolStatus::Cancelled };
+                    tool.content = std::iter::once(input).chain(output).map(ToolContent::Text).collect();
+                    Entry::Tool(tool)
+                }
+            });
+        }
+    }
+
     /// Applies one `session/update`.
     pub fn apply(&mut self, update: &Value, now: Instant) {
         match update["sessionUpdate"].as_str().unwrap_or_default() {
@@ -1115,7 +1220,6 @@ impl Transcript {
         }
     }
 
-    #[cfg(test)]
     pub fn tool(&self, id: &str) -> Option<&ToolCall> {
         match self.entries.get(*self.tools.get(id)?) {
             Some(Entry::Tool(tool)) => Some(tool),
@@ -1136,6 +1240,9 @@ impl Transcript {
     pub fn prompt(&mut self, prompt: &Prompt, now: Instant) {
         self.settle_thought(now);
         self.entries.push(Entry::User(prompt.text.clone(), prompt.images.clone()));
+        for agent in &mut self.agents {
+            agent.put_away = !agent.state.live();
+        }
         self.turn = Turn::Working;
         self.turn_start = Some((now, self.cost));
     }
@@ -1197,16 +1304,21 @@ impl Transcript {
             if !self.blocked_seen.insert((id.to_string(), host.clone())) {
                 continue;
             }
-            if let Some(known) = self.blocked.iter_mut().find(|b| b.host == host) {
-                known.ruled |= ruled;
-                continue;
-            }
-            match self.checking.get_mut(&host) {
-                Some(known) => *known |= ruled,
-                None => {
-                    self.checking.insert(host.clone(), ruled);
-                    self.checks.push(host);
-                }
+            self.check_host(host, ruled);
+        }
+    }
+
+    /// Queues `host`, which a tool's output says was blocked, for a check.
+    fn check_host(&mut self, host: String, ruled: bool) {
+        if let Some(known) = self.blocked.iter_mut().find(|b| b.host == host) {
+            known.ruled |= ruled;
+            return;
+        }
+        match self.checking.get_mut(&host) {
+            Some(known) => *known |= ruled,
+            None => {
+                self.checking.insert(host.clone(), ruled);
+                self.checks.push(host);
             }
         }
     }
@@ -1233,6 +1345,9 @@ impl Transcript {
         self.folds.clear();
         self.plan.clear();
         self.permission = None;
+        self.asks.clear();
+        self.agents.clear();
+        self.viewing = None;
         self.context = None;
         self.cost = None;
         self.turn_start = None;
@@ -1265,7 +1380,17 @@ impl Transcript {
     pub fn ask(&mut self, request: Value, params: &Value, now: Instant) {
         let fields = &params["toolCall"];
         let Some(id) = fields["toolCallId"].as_str() else { return };
-        self.tool_mut(id, now).merge(fields, now);
+        let agent = params["sessionId"].as_str().and_then(|s| self.agents.iter_mut().find(|a| a.id == s));
+        let agent = match agent {
+            Some(agent) => {
+                agent.talk.tool_mut(id, now).merge(fields, now);
+                Some(agent.id.clone())
+            }
+            None => {
+                self.tool_mut(id, now).merge(fields, now);
+                None
+            }
+        };
         let options: Vec<PermissionOption> = params["options"]
             .as_array()
             .map(|options| {
@@ -1283,7 +1408,10 @@ impl Transcript {
             .unwrap_or_default();
         // As omp: the highlight starts on allowing once.
         let selected = options.iter().position(|o: &PermissionOption| o.kind == "allow_once").unwrap_or(0);
-        self.permission = Some(Permission { request, tool: id.to_string(), options, selected });
+        self.asks.push_back(Permission { request, tool: id.to_string(), options, selected, agent });
+        if self.permission.is_none() {
+            self.permission = self.asks.pop_front();
+        }
     }
 
     /// Records the answer to the waiting permission on its tool and hands the
@@ -1300,8 +1428,8 @@ impl Transcript {
             Some(index) => self.answer_option(index),
             // The agent offers no such option: the request is cancelled.
             None => {
-                let permission = self.permission.take()?;
-                self.record_approval(&permission.tool, approval);
+                let permission = std::mem::replace(&mut self.permission, self.asks.pop_front())?;
+                self.record_approval(&permission, approval);
                 Some((permission.request, None))
             }
         }
@@ -1310,19 +1438,26 @@ impl Transcript {
     /// Answers the waiting permission with its option at `index`.
     pub fn answer_option(&mut self, index: usize) -> Option<(Value, Option<String>)> {
         let option = self.permission.as_ref()?.options.get(index)?.clone();
-        let permission = self.permission.take()?;
+        let permission = std::mem::replace(&mut self.permission, self.asks.pop_front())?;
         let recorded = match option.kind.as_str() {
             "allow_always" => Approval::Always,
             kind if kind.starts_with("reject") => Approval::Denied,
             _ => Approval::Once,
         };
-        self.record_approval(&permission.tool, recorded);
+        self.record_approval(&permission, recorded);
         Some((permission.request, Some(option.id)))
     }
 
-    fn record_approval(&mut self, tool: &str, approval: Approval) {
-        if let Some(&index) = self.tools.get(tool)
-            && let Entry::Tool(tool) = &mut self.entries[index]
+    fn record_approval(&mut self, permission: &Permission, approval: Approval) {
+        let talk = match &permission.agent {
+            Some(id) => {
+                let Some(agent) = self.agents.iter_mut().find(|a| a.id == *id) else { return };
+                &mut agent.talk
+            }
+            None => self,
+        };
+        if let Some(&index) = talk.tools.get(&permission.tool)
+            && let Entry::Tool(tool) = &mut talk.entries[index]
         {
             tool.approval = Some(approval);
         }
@@ -1332,7 +1467,9 @@ impl Transcript {
     pub fn exited(&mut self, message: impl Into<String>, detail: Option<String>, now: Instant) {
         self.settle_thought(now);
         self.settle_tools(ToolStatus::Cancelled, now);
+        self.stop_agents(now);
         self.permission = None;
+        self.asks.clear();
         self.error(message, detail);
         self.turn = Turn::Exited;
     }
@@ -1383,19 +1520,6 @@ impl Transcript {
             (None, Setting::Mode) => (&self.modes, self.mode.as_deref()),
             (None, Setting::Effort) => (&[], None),
         }
-    }
-
-    /// Every search word must occur in the model name or id, ignoring case.
-    pub fn model_matches(&self) -> Vec<&Choice> {
-        let (choices, _) = self.choices(Setting::Model);
-        let query = self.model_menu.as_ref().map(|m| m.query.to_lowercase()).unwrap_or_default();
-        choices
-            .iter()
-            .filter(|choice| {
-                let hay = format!("{} {}", choice.name, choice.id).to_lowercase();
-                query.split_whitespace().all(|word| hay.contains(word))
-            })
-            .collect()
     }
 
     /// The name of the current mode, as the agent calls it.
@@ -1486,6 +1610,24 @@ mod tests {
             updated: Some(updated.into()),
             ..SessionEntry::default()
         }
+    }
+
+    #[test]
+    fn a_transcripts_model_finds_the_agents_choice() {
+        let choice = |id: &str, name: &str| Choice { id: id.into(), name: name.into(), description: None };
+        let choices = [
+            choice("opus[1m]", "Opus 5.6 (1M context)"),
+            choice("opus", "Opus 5.6"),
+            choice("haiku", "Haiku 4.5"),
+            choice("gpt-6.3-astra", "GPT-6.3 Astra"),
+        ];
+        let found = |model: &str| model_choice(&choices, model).map(|c| c.id.as_str());
+        assert_eq!(found("opus[1m]"), Some("opus[1m]"), "the agent's own value");
+        assert_eq!(found("claude-opus-5-6"), Some("opus"));
+        assert_eq!(found("claude-haiku-4-5-20251001"), Some("haiku"));
+        assert_eq!(found("claude-opus-5-5"), Some("opus"), "its family, once the version is gone");
+        assert_eq!(found("gpt-6.3-astra"), Some("gpt-6.3-astra"));
+        assert_eq!((found("claude-sonnet-5-6"), found("gpt-5")), (None, None));
     }
 
     #[test]

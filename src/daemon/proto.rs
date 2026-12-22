@@ -11,8 +11,9 @@ use std::io::{self, BufRead, Write};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// The protocol this build speaks (3: quota providers and arbitrary windows).
-pub const PROTOCOL: u32 = 3;
+/// The protocol this build speaks (3: quota providers and arbitrary
+/// windows; 4: every account, and banked resets).
+pub const PROTOCOL: u32 = 4;
 /// The oldest protocol of a client this build's daemon still serves.
 pub const MIN_PROTOCOL: u32 = 1;
 
@@ -87,7 +88,7 @@ pub enum ToDaemon {
     Unquestion {
         id: String,
     },
-    /// Send this login's subscription limits.
+    /// Send the limits of the login this session's agent uses.
     Usage {
         #[serde(flatten)]
         source: crate::usage::Source,
@@ -96,6 +97,14 @@ pub enum ToDaemon {
     UsagePoke,
     /// Send the agents' activity of the past year, read afresh.
     Activity,
+    /// Send every account, now and as their limits are read.
+    Accounts {
+        /// The person opened or refreshed the usage panel, so a stopped
+        /// sandbox may be started to ask from. Not so when a session that
+        /// reconnects asks again, or an older one.
+        #[serde(default)]
+        refresh: bool,
+    },
     /// `Control`: who is attached, and how the daemon is.
     Status,
     /// `Control` (or a newer client): the daemon ends; sessions reconnect to the next one.
@@ -159,6 +168,8 @@ pub struct Limits {
     // Older clients read these two fields and ignore windows.
     pub five_hour: Option<f64>,
     pub seven_day: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub banked: Option<crate::usage::Banked>,
     /// When they were read (unix seconds).
     pub fetched_at: u64,
     /// Why they may be out of date, when they may.
@@ -167,11 +178,13 @@ pub struct Limits {
 }
 
 impl Limits {
-    pub fn new(windows: crate::usage::Windows, fetched_at: u64) -> Self {
+    pub fn new(quota: crate::usage::Quota, fetched_at: u64) -> Self {
+        let crate::usage::Quota { windows, banked } = quota;
         Self {
             five_hour: windows.iter().find(|w| w.seconds == 18_000).map(|w| w.used),
             seven_day: windows.iter().find(|w| w.seconds == 604_800).map(|w| w.used),
             windows,
+            banked,
             fetched_at,
             stale: None,
         }
@@ -226,6 +239,9 @@ pub enum ToClient {
     /// The agents' activity of the past year, as asked.
     Activity {
         activity: crate::activity::Activity,
+    },
+    Accounts {
+        accounts: Vec<crate::accounts::Account>,
     },
     Status {
         status: DaemonStatus,
@@ -291,13 +307,13 @@ mod tests {
     #[test]
     fn usage_routes_by_provider_and_accepts_older_claude_clients() {
         use crate::usage::Source;
-        let dir = std::path::Path::new("shared");
-        let claude = Source::new("claude", dir).unwrap();
-        let codex = Source::new("codex", dir).unwrap();
+        let claude = Source::of("claude").unwrap();
+        let codex = Source::of("codex").unwrap();
         assert_ne!(claude, codex);
-        assert!(Source::new("other", dir).is_none());
         let old: ToDaemon = serde_json::from_str(r#"{"op":"usage","config_dir":"shared"}"#).unwrap();
         assert_eq!(old, ToDaemon::Usage { source: claude });
+        let old: ToDaemon = serde_json::from_str(r#"{"op":"accounts"}"#).unwrap();
+        assert_eq!(old, ToDaemon::Accounts { refresh: false });
         let request = ToDaemon::Usage { source: codex };
         let json = serde_json::to_value(&request).unwrap();
         assert_eq!(json["provider"], "codex");

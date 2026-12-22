@@ -1,5 +1,6 @@
 //! sand — a wrapper around Docker Sandboxes (`sbx`) for day-to-day agent work.
 
+mod accounts;
 mod acp;
 mod activity;
 mod attention;
@@ -65,13 +66,9 @@ fn dispatch(cli: Cli, native_default: &mut bool) -> Result<i32> {
     match cli.command {
         None => {
             let code = session::run(cli.run, &dirs, &config)?;
-            // The person chose to continue a session of another harness in that harness.
-            if let Some(switch) = native::switch_requested() {
-                return session::switch(switch, &dirs);
-            }
             // The person chose to restart on a newer nightly image the session downloaded.
             match update::restart_requested() {
-                Some(digest) => update::restart(&digest),
+                Some(digest) => update::restart(&digest, native::moved_to()),
                 None => Ok(code),
             }
         }

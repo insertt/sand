@@ -7,9 +7,10 @@
 //! closing its last reply), and in the dock the plan, a working line that
 //! stops the turn, what waits its turn, a context bar, and a floating composer
 //! with the tool waiting for permission over its editor and the status line's
-//! facts: sandbox and branch, then API, limits and MCP servers on a second
-//! line with sand's notifications at its right end, mode, model and cost. A
-//! function of the state alone: the SDK sends only what changed.
+//! facts: sandbox (its menu has the API, the MCP servers and the mounts) and
+//! branch, then limits on a second line with sand's notifications at its right
+//! end, mode, model and cost. A function of the state alone: the SDK sends only
+//! what changed.
 
 use std::time::Duration;
 
@@ -25,12 +26,16 @@ use super::files;
 use super::git::{DiffBody, FileDiff, Git};
 use super::images::{Inline, Preview, Reply, State};
 use super::model::{
-    Approval, Blocked, Entry, Image, Permission, Question, SessionPicker, Setting, Setup, StepStatus, TargetKind,
-    Thought, ToolCall, ToolContent, ToolStatus, Transcript, Turn, TurnUsage,
+    Approval, Blocked, Entry, Image, Limits, Permission, Question, SessionEntry, SessionPicker, Setting, Setup,
+    StepStatus, TargetKind, Thought, ToolCall, ToolContent, ToolStatus, Transcript, Turn, TurnUsage,
 };
+use super::models::{DefaultModel, Tab};
+use super::servers::{Server, ServerState};
 use crate::activity::{self, Activity};
 use crate::mcp::{McpState, McpStatus};
 use crate::runtime::ApiState;
+
+mod agents;
 
 /// sand's own sheet for its surface: the composer after Tern's omp composer,
 /// whose values (sizes, gaps, radii, icon sizes) are copied here from
@@ -55,13 +60,24 @@ pub const STYLE: &str = r#"
 /* Tern flattens the dock's root column. Size each row like the composer. */
 .sf:is([data-role='sand.composer'], [data-role='sand.composer.alert'], [data-role='sand.notes'],
        [data-role='sand.queue'], [data-role='sand.context'], [data-role='agent.request'],
-       [data-role='omp.hud.todo'], [data-role='omp.working']) {
+       [data-role='omp.hud.todo'], [data-role='omp.working'], [data-role='omp.hud.activity'], [data-role='omp.tray']) {
 	width: calc(100% - 24px) !important;
 	max-width: var(--rd-composer, 736px) !important;
 	min-width: 0;
 	margin-inline: auto !important;
 	box-sizing: border-box;
 }
+/* The subagents' tray tucks behind the composer, a little narrower; the
+   working line then sits in the status row Tern folds the tray into. */
+.sf-col.sf[data-role='omp.tray'] {
+	width: calc(100% - 56px) !important;
+	max-width: calc(var(--rd-composer, 736px) - 32px) !important;
+}
+.sf-row[data-role='omp.hud.activity'] .sf[data-role='omp.hud.status'] { flex: 1 1 auto; min-width: 0; }
+.sf-row[data-role='omp.hud.activity'] .sf[data-role='omp.working'] { width: 100% !important; }
+/* A subagent's row and the line that says it ended open its conversation. */
+.sf[data-role='sand.agent'] > .sf-agent-row, .sf-row[data-role='sand.agent.ended'] { cursor: pointer; }
+.sf[data-role='sand.agent']:hover > .sf-agent-row { background: var(--fill-2); }
 /* The floating composer: a card at the bottom of the column, the editor over a
    bar of chips, measured as Tern measures omp's in the floating chat. */
 .sf-col[data-role='sand.composer'] {
@@ -204,20 +220,41 @@ pub const STYLE: &str = r#"
 	text-overflow: ellipsis;
 }
 .sf-overlay.sf[data-role='sand.models'] > .sf-ov-card {
-	width: min(650px, calc(100vw - 32px));
-	border-radius: 18px;
+	width: min(560px, calc(100vw - 32px));
+	border-radius: 14px;
 	padding: 0;
 	overflow: hidden;
 }
-.sf-col.sf[data-role='sand.models.body'] { gap: 0; min-height: 0; }
+.sf-row.sf[data-role='sand.models.frame'] { gap: 0; min-height: 0; align-items: stretch; }
+.sf-col.sf[data-role='sand.models.body'] { flex: 1 1 0; gap: 0; min-width: 0; min-height: 0; }
+/* The tabs, a column of icons: the favourites' star, then each provider's logo. */
+.sf-col.sf[data-role='sand.models.tabs'] {
+	flex: none;
+	gap: 4px;
+	padding: 6px;
+	border-right: 1px solid var(--l2);
+}
+.sf-row.sf[data-role='sand.models.tab'] {
+	flex: none;
+	justify-content: center;
+	width: 32px;
+	height: 32px;
+	padding: 0;
+	border-radius: 8px;
+	color: var(--t3);
+	cursor: pointer;
+}
+.sf-row.sf[data-role='sand.models.tab'] .ico { width: 17px; height: 17px; }
+.sf-row.sf[data-role='sand.models.tab']:hover { background: var(--fill-2); color: var(--t1); }
+.sf-row.sf[data-role='sand.models.tab'][data-tone] { background: var(--fill-3); color: var(--t1); }
 .sf-row.sf[data-role='sand.models.search'],
 .sf-row.sf[data-role='sand.models.reasoning'] {
 	flex: none;
-	gap: 12px;
-	padding: 0 16px;
-	height: 44px;
+	gap: 10px;
+	padding: 0 14px;
+	height: 36px;
 	color: var(--t2);
-	font: 500 15px/1.3 var(--sans);
+	font: 500 13px/1.3 var(--sans);
 }
 .sf-row.sf[data-role='sand.models.search'] { border-bottom: 1px solid var(--l2); }
 .sf-row.sf[data-role='sand.models.search'] > .sf-text {
@@ -230,27 +267,46 @@ pub const STYLE: &str = r#"
 	border-left: 1px solid var(--t2);
 	padding-left: 1px;
 }
-.sf[data-role='sand.models.list'] { padding: 4px 10px 10px; min-height: 0; overflow-y: auto; }
+/* One height for every tab, so that the tabs stay put as they are clicked. */
+.sf[data-role='sand.models.list'] { flex: 0 1 auto; height: 234px; padding: 4px 8px 6px; min-height: 0; box-sizing: border-box; overflow-y: auto; }
 .sf[data-role='sand.models.choice'] {
-	min-height: 34px;
-	padding: 0 12px;
-	border-radius: 9px;
-	font: 500 15px/1.3 var(--sans);
+	position: relative;
+	min-height: 28px;
+	padding: 0 34px 0 10px;
+	border-radius: 7px;
+	font: 500 13px/1.3 var(--sans);
 }
+.sf[data-role='sand.models.choice'] > .sf-item-field { flex: 0 1 auto; }
+/* The star at the row's end: gold for a favourite, else faint until hovered. */
+.sf-row.sf[data-role='sand.models.star'] {
+	position: absolute;
+	right: 4px;
+	top: calc(50% - 12px);
+	justify-content: center;
+	width: 24px;
+	height: 24px;
+	padding: 0;
+	border-radius: 6px;
+	color: var(--t4);
+	cursor: pointer;
+}
+.sf-row.sf[data-role='sand.models.star'] .ico { width: 14px; height: 14px; }
+.sf-row.sf[data-role='sand.models.star']:hover { background: var(--fill-3); color: var(--t1); }
 .sf[data-role='sand.models.choice']:hover { background: var(--fill-2); }
 .sf[data-role='sand.models.choice'] > .sf-item-detail {
 	min-width: 0;
 	overflow: hidden;
 	text-overflow: ellipsis;
 	white-space: nowrap;
-	font: 400 14px/1.3 var(--sans);
+	font: 400 12px/1.3 var(--sans);
 	color: var(--t2);
 }
 .sf-row.sf[data-role='sand.models.reasoning'] { position: relative; border-top: 1px solid var(--l2); }
 .sf[data-role='sand.models.slider'] { min-width: 0; }
 .sf[data-role='sand.models.slider'] .sf-slider-value,
 .sf[data-role='sand.models.slider'] .sf-slider-bubble { display: none; }
-.sf[data-role='sand.models.slider'] .sf-slider-track {
+.sf.sf-slider.ticked[data-role='sand.models.slider'] .sf-slider-track {
+	padding: 6px 8px 12px;
 	border-radius: 999px;
 	background: var(--fill-2);
 	box-shadow: inset 0 0 0 1px var(--l2);
@@ -259,7 +315,7 @@ pub const STYLE: &str = r#"
 .sf[data-role='sand.models.slider'] .sf-slider-fill {
 	top: calc(50% + 3px);
 	transform: translateY(-50%);
-	height: 26px;
+	height: 22px;
 	margin-left: -8px;
 	padding-right: 16px;
 	box-sizing: content-box;
@@ -275,13 +331,22 @@ pub const STYLE: &str = r#"
 	pointer-events: none;
 	background: var(--bg-6);
 	gap: 6px;
-	padding: 4px 9px;
+	padding: 3px 8px;
 	border-radius: 999px;
 	box-shadow: inset 0 0 0 1px var(--l3);
-	font: 500 12px/1 var(--sans);
+	font: 500 11px/1 var(--sans);
 	color: var(--t1);
 }
-.sf-row.sf[data-role='sand.models.level'] > .sf-effort { width: 12px; height: 12px; }
+.sf-row.sf[data-role='sand.models.level'] > .sf-effort { width: 11px; height: 11px; }
+.sf-row.sf[data-role='sand.models.default'] {
+	flex: none;
+	gap: 10px;
+	height: 36px;
+	padding: 0 8px 0 14px;
+	border-top: 1px solid var(--l2);
+	font: 400 12px/1.3 var(--sans);
+}
+.sf-row.sf[data-role='sand.models.default'] > .sf-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 /* The effort: Tern's ring, 13px, leading the model's pill; a click on it
    opens the efforts' panel. Hovered or open, a --l2 halo as omp's. */
 .sf-row.sf[data-role='sand.composer.effort'] {
@@ -466,9 +531,9 @@ pub const STYLE: &str = r#"
 }
 .sf-row.sf[data-role='sand.composer.loading'] { height: 28px; padding: 0 6px; }
 
-/* Where it runs, in the bar as omp's place and git chips are: the sandbox and
-   the MCP servers (menus), and, when Tern's chips do not say it, the
-   directory and the branch; each a 22px chip in --t3, its icon 12px. */
+/* Where it runs, in the bar as omp's place and git chips are: the sandbox (a
+   menu) and, when Tern's chips do not say it, the directory and the branch;
+   each a 22px chip in --t3, its icon 12px. */
 .sf-row.sf:is([data-role='sand.composer.fact'], [data-role='sand.composer.branch']) {
 	flex: 0 1 auto;
 	min-width: 0;
@@ -508,9 +573,8 @@ pub const STYLE: &str = r#"
 	font-variant-numeric: tabular-nums;
 	color: var(--warn-ink, var(--tc));
 }
-/* The sandbox, the MCP servers and the bell: menus whose triggers sit in the
-   bar as its chips do. */
-.sf-menu.sf:is([data-role='sand.composer.sandbox'], [data-role='sand.composer.mcp'], [data-role='sand.notices']) > .sf-menu-trigger {
+/* The sandbox and the bell: menus whose triggers sit in the bar as its chips do. */
+.sf-menu.sf:is([data-role='sand.composer.sandbox'], [data-role='sand.notices']) > .sf-menu-trigger {
 	display: inline-flex;
 	align-items: center;
 	gap: 4px;
@@ -525,14 +589,13 @@ pub const STYLE: &str = r#"
 	color: var(--tc, var(--t3));
 	transition: background-color 0.15s var(--ease);
 }
-.sf-menu.sf:is([data-role='sand.composer.sandbox'], [data-role='sand.composer.mcp'], [data-role='sand.notices']) > .sf-menu-trigger:hover,
-.sf-menu.sf:is([data-role='sand.composer.sandbox'], [data-role='sand.composer.mcp'], [data-role='sand.notices']).open > .sf-menu-trigger {
+.sf-menu.sf:is([data-role='sand.composer.sandbox'], [data-role='sand.notices']) > .sf-menu-trigger:hover,
+.sf-menu.sf:is([data-role='sand.composer.sandbox'], [data-role='sand.notices']).open > .sf-menu-trigger {
 	background: var(--fill-2);
 	transition-duration: 0s;
 }
-.sf-menu.sf:is([data-role='sand.composer.sandbox'], [data-role='sand.composer.mcp']) > .sf-menu-trigger :is(.ico, .sf-btn-ic) { flex: none; width: 12px; height: 12px; margin: 0; }
-.sf-menu.sf:is([data-role='sand.composer.sandbox'], [data-role='sand.composer.mcp']) > .sf-menu-trigger .sf-btn-label { font: inherit; color: inherit; }
-.sf-menu.sf[data-role='sand.composer.mcp'] > .sf-menu-trigger .sf-menu-caret { width: 10px; height: 10px; color: var(--t4); }
+.sf-menu.sf[data-role='sand.composer.sandbox'] > .sf-menu-trigger :is(.ico, .sf-btn-ic) { flex: none; width: 12px; height: 12px; margin: 0; }
+.sf-menu.sf[data-role='sand.composer.sandbox'] > .sf-menu-trigger .sf-btn-label { font: inherit; color: inherit; }
 /* The sandbox alone is its icon; while it is not ready, what it is doing too. */
 .sf-menu.sf[data-role='sand.composer.sandbox'] > .sf-menu-trigger.only-ic { justify-content: center; gap: 0; width: 28px; padding: 0; }
 /* sand's notifications: a bell just left of the cost, in the tone of the most
@@ -628,15 +691,17 @@ pub const STYLE: &str = r#"
 .sf[data-role='sand.header.wordmark'] { font: 700 36px/1.05 var(--sans); color: var(--t1); letter-spacing: -0.02em; }
 .sf[data-role='sand.header.version'] { font: 12px/1.4 var(--sans); color: var(--t3); }
 .sf-col[data-role='sand.header'] .sf[data-role='agent.where'] { font: 12.5px/1.4 var(--sans); }
-/* The welcome card in the header (no setup log above it): just under the line of where it runs. */
-.sf-col[data-role='sand.header'] > .sf[data-role='omp.welcome'] { margin: 14px 0 0 !important; text-align: left; }
-/* The welcome card's Continue and suggested prompts: roomier than a small button. */
-.sf[data-role='agent.starters'] { gap: 10px !important; }
+/* The keys under them: centered too, where Tern's omp sheet left-aligns the line in its box. */
+.sf[data-role='omp.welcome.tip'] { align-self: center; margin-inline: auto !important; text-align: center; }
+/* The welcome card's session buttons: centered as the header, roomier than a small button. */
+.sf[data-role='agent.starters'] { gap: 10px !important; justify-content: center; }
 .sf[data-role='agent.starters'] > .sf-button {
 	padding: 7px 14px !important;
 	gap: 8px;
 	border-radius: 10px !important;
 }
+/* The Continue's model logo at the size of the other icons: a button does not bound a provider's. */
+.sf[data-role='agent.starters'] > .sf-button.sf > :is(.ico, .sf-btn-ic) { width: 14px !important; height: 14px !important; margin: 0 !important; }
 
 /* A tool's head: its label centered on its icon, however many lines it takes. */
 .sf-tool > .sf-tool-head { align-items: center; }
@@ -665,6 +730,10 @@ pub enum Msg {
     Submit,
     /// The stop button.
     Stop,
+    /// Shows the conversation of the subagent called so, or the main one again.
+    ViewAgent(Option<String>),
+    /// Stops the subagent with this session id.
+    StopAgent(String),
     /// A click asked for the keys.
     Focus,
     /// An approval button of the tool waiting for permission.
@@ -679,16 +748,24 @@ pub enum Msg {
     Pick(Setting, String),
     /// The model picker's menu opened (`true`) or closed.
     ModelMenu(bool),
+    OtherModel(String),
+    /// A tab of the model picker: the favourites or a provider.
+    ModelTab(super::models::Tab),
+    /// A star in the model picker: adds the model to the favourites or removes it.
+    Favourite(super::models::Model),
+    /// Makes the model and effort in use the default for new sessions (`true`), or clears it.
+    DefaultModel(bool),
     /// A click on a completion of the draft.
     Complete(usize),
     /// A session picked in the session picker, or highlighted there (the
     /// picker's item: the session's id).
     Session(String),
     HoverSession(String),
-    /// The session picker's Resume: the highlighted session.
+    /// The session picker's Resume: the highlighted session, in the harness
+    /// (and with the model) it last used.
     ResumeChosen,
     /// The session picker's Switch: continue the highlighted session, another
-    /// harness's, in that harness.
+    /// harness's, in this one.
     SwitchChosen,
     ClosePicker,
     /// Native editing: UTF-16 `[from, to)` of the draft replaced with `text`.
@@ -722,9 +799,10 @@ pub enum Msg {
     /// The cost in the bar: the usage panel, and that closed.
     ShowUsage,
     CloseUsage,
-    /// The welcome card's Continue, and its suggested prompts.
+    /// The welcome card's Continue.
     ContinueLast,
-    Suggest(String),
+    /// The welcome card's way to the earlier sessions.
+    Sessions,
     /// An option of one of sbx's network approvals (approval id, option id).
     Network(String, String),
     /// A host a tool saw blocked, allowed for this sandbox or put away.
@@ -759,7 +837,12 @@ pub struct Info {
     pub workspace_dir: Option<std::path::PathBuf>,
     /// The mounts, one line each.
     pub mounts: Vec<String>,
+    /// The servers sbx puts behind the sandbox's gateway, as sbx sees them.
     pub mcp: Vec<McpStatus>,
+    /// The servers the agent is connected to itself, as it reports them.
+    pub agent_mcp: Vec<Server>,
+    /// The agent reports its servers, but has not yet: Claude Code does as a turn starts.
+    pub mcp_awaited: bool,
     pub api: Option<ApiState>,
     /// The host the API check reaches.
     pub api_host: Option<String>,
@@ -781,21 +864,19 @@ pub struct Info {
     /// Tern draws the pane's checkout in the bar (its `checkout` event):
     /// sand's probes stop reading it.
     pub checkout_shown: bool,
+    /// Tern draws a tray of subagents over the composer (its `tray` feature).
+    pub tern_tray: bool,
     /// What the agent calls itself and its version (ACP's `agentInfo`), once it starts.
     pub agent: Option<(String, String)>,
     /// `--verbose`: setup's log stays in the transcript.
     pub verbose: bool,
     /// Where the sandbox's messages sent are kept, for the composer's ↑ (`prompts`).
     pub prompts: Option<std::path::PathBuf>,
+    /// Where sand keeps the person's preferences.
+    pub dirs: Option<crate::paths::Dirs>,
 }
 
 impl Info {
-    /// How the agent signs in, as far as the host can tell: ACP does not report
-    /// subscription limits, so only Vertex AI is known, and the rest is just the API's state.
-    fn auth_label(&self) -> &'static str {
-        if self.vertex { "API (Vertex)" } else { "API" }
-    }
-
     fn model<'a>(&'a self, t: &'a Transcript) -> &'a str {
         t.model_name().or(self.model.as_deref()).unwrap_or(self.product.as_str())
     }
@@ -946,7 +1027,7 @@ fn model_chip(t: &Transcript, info: &Info) -> Node<Msg> {
         .align("center")
         .child(ui::icon(icon).key("i"))
         .child(ui::text(name.to_owned()).key("t").prop("wrap", "none"));
-    if models.len() > 1 {
+    if models.len() > 1 || t.other_harness.is_some() {
         model = model
             .title("Model · click to change")
             .child(ui::icon("chev").key("chev").role("sand.models.chevron"))
@@ -1142,14 +1223,9 @@ fn session_picker(picker: &SessionPicker, info: &Info) -> Node<Msg> {
         if let Some(model) = &session.model {
             facts.insert("model".to_string(), json!(model));
         }
-        // Led by the logo of the model it last used, or else of its harness's maker.
-        let harness = session.harness.as_deref().unwrap_or(&info.harness);
-        let model = session.model.as_deref().unwrap_or_default();
-        let badges = session.harness.iter().map(|h| ui::BadgeSpec::new(crate::tern::product_name(h))).collect();
         ui::PickerItem {
             facts,
-            icon: Some(ui::Icon::from(model_icon(harness, model, model))),
-            badges,
+            icon: Some(ui::Icon::from(session_icon(session, info))),
             ..ui::PickerItem::new(session.id.clone(), session.label())
         }
     });
@@ -1193,16 +1269,13 @@ fn session_picker(picker: &SessionPicker, info: &Info) -> Node<Msg> {
         disabled: (primary && matches.is_empty()).then(|| json!(true)),
         ..ui::PickerAction::default()
     };
-    // Another harness's session: continued here from its transcript, or in its own harness.
+    // Another harness's session resumes in that harness, with the model it last
+    // used, or switches to this one, which goes on from its transcript.
     let mut actions = vec![action("close", "Close", "esc", false)];
-    match picker.chosen().and_then(|s| s.harness.as_deref()) {
-        Some(harness) => {
-            let theirs = crate::tern::product_name(harness);
-            actions.push(action("switch", &format!("Switch to {theirs}"), "tab", false));
-            actions.push(action("resume", &format!("Continue in {}", info.product), "enter", true));
-        }
-        None => actions.push(action("resume", "Resume", "enter", true)),
+    if picker.chosen().is_some_and(|s| s.harness.is_some()) {
+        actions.push(action("switch", &format!("Switch to {}", info.product), "tab", false));
     }
+    actions.push(action("resume", "Resume", "enter", true));
     let project = info.workspace.as_deref().and_then(|w| w.rsplit('/').find(|p| !p.is_empty()));
     let (state, empty) = match (&picker.error, picker.loading) {
         (Some(_), _) => (ui::PickerState::Error, String::new()),
@@ -1299,12 +1372,12 @@ enum Block {
 }
 
 /// Whether `entry` is a read that can join a group of reads: not one waiting for permission.
-fn groupable_read<'a>(entry: &'a Entry, t: &Transcript) -> Option<&'a ToolCall> {
+fn groupable_read<'a>(entry: &'a Entry, permission: Option<&Permission>) -> Option<&'a ToolCall> {
     match entry {
         Entry::Tool(tool)
             if tool.kind == "read"
                 && !tool.content.iter().any(|c| matches!(c, ToolContent::Image(_)))
-                && t.permission.as_ref().is_none_or(|p| p.tool != tool.id) =>
+                && permission.is_none_or(|p| p.tool != tool.id) =>
         {
             Some(tool)
         }
@@ -1316,31 +1389,54 @@ fn groupable_read<'a>(entry: &'a Entry, t: &Transcript) -> Option<&'a ToolCall> 
 /// reply is a column of its own and tools sit between replies rather than in
 /// them, so that Tern spaces and settles each block as its own.
 fn transcript(t: &Transcript, info: &Info) -> Vec<Node<Msg>> {
+    if let Some(agent) = t.viewed() {
+        // Its keys are its own: folds, and Tern's nodes, go by them.
+        let mut nodes = blocks(&agent.talk.entries, &format!("{}-", agent.id), agent.state.live(), t);
+        nodes.push(tail());
+        return nodes;
+    }
     // Setup's log only with `--verbose`, or when it failed; otherwise the working line says how it goes.
     let log = !t.setup.steps.is_empty() && (info.verbose || (t.setup.failed() && t.failure.is_none()));
-    let welcome = (t.entries.is_empty() && !matches!(t.turn, Turn::Setup | Turn::Exited)).then(|| welcome(t, info));
-    // Without the log between them, the welcome card sits in the header, clear of
-    // the room Tern leaves between the transcript's blocks.
+    // While nothing is said, the welcome card holds the header and is all the
+    // transcript shows: what Tern needs to seat a floating composer in the
+    // middle of the pane, until the first prompt or a resumed conversation.
+    let empty = t.entries.is_empty() && t.turn != Turn::Exited;
     let mut nodes = Vec::new();
-    match welcome {
-        Some(welcome) if !log => nodes.push(header(t, info).child(welcome).into()),
-        welcome => {
-            nodes.push(header(t, info).into());
-            if log {
-                nodes.push(setup(&t.setup, info));
-            }
-            nodes.extend(welcome);
+    if empty && !log {
+        nodes.push(welcome(t, info, Some(header(t, info))));
+    } else {
+        nodes.push(header(t, info).into());
+        if log {
+            nodes.push(setup(&t.setup, info));
+        }
+        if empty && t.turn != Turn::Setup {
+            nodes.push(welcome(t, info, None));
         }
     }
+    nodes.extend(blocks(&t.entries, "", t.turn == Turn::Working, t));
+    nodes.push(tail());
+    nodes
+}
+
+/// Room under the last turn, so that its end and its tooltips clear the floating composer.
+/// (A spacer: Tern hides an empty row, whatever its size.)
+fn tail() -> Node<Msg> {
+    ui::node("spacer").key("tail").role("sand.tail").prop("size", "lg")
+}
+
+/// The blocks of a conversation, the main one or a subagent's, `live` while it
+/// is written. Their keys start with `prefix`.
+fn blocks(entries: &[Entry], prefix: &str, live: bool, t: &Transcript) -> Vec<Node<Msg>> {
+    let pending = t.permission.as_ref().filter(|p| p.agent == t.viewing);
     let mut blocks: Vec<Block> = Vec::new();
     // A reply is being written: until a tool, a message or a notice comes between.
     let mut open = false;
-    let last = t.entries.len().saturating_sub(1);
+    let last = entries.len().saturating_sub(1);
     let mut i = 0;
-    while i < t.entries.len() {
-        let entry = &t.entries[i];
-        let key = format!("e{i}");
-        let streaming = i == last && t.turn == Turn::Working;
+    while i < entries.len() {
+        let entry = &entries[i];
+        let key = format!("{prefix}e{i}");
+        let streaming = i == last && live;
         match entry {
             Entry::User(text, images) => {
                 open = false;
@@ -1354,25 +1450,45 @@ fn transcript(t: &Transcript, info: &Info) -> Vec<Node<Msg>> {
             Entry::Tool(tool) => {
                 open = false;
                 // Reads in a row share one line, as omp groups them.
-                let reads: Vec<&ToolCall> = t.entries[i..].iter().map_while(|e| groupable_read(e, t)).collect();
+                let reads: Vec<&ToolCall> = entries[i..].iter().map_while(|e| groupable_read(e, pending)).collect();
                 if reads.len() > 1 {
                     blocks.push(Block::Node(read_group(key, &reads)));
                     i += reads.len();
                     continue;
                 }
-                let permission = t.permission.as_ref().filter(|p| p.tool == tool.id);
+                let permission = pending.filter(|p| p.tool == tool.id);
                 blocks.push(Block::Node(tool_node(key, tool, permission, t)));
             }
             Entry::Notice(text) => {
                 open = false;
                 blocks.push(Block::Node(notice(key, text)));
             }
+            Entry::Subagent(_) => {
+                open = false;
+                // Those launched in a row share a card.
+                let ids = entries[i..].iter().map_while(|e| match e {
+                    Entry::Subagent(id) => Some(id),
+                    _ => None,
+                });
+                let launched: Vec<_> = ids.filter_map(|id| t.agent(id)).collect();
+                i += launched.len().max(1);
+                if !launched.is_empty() {
+                    blocks.push(Block::Node(agents::task_card(key, &launched, t)));
+                }
+                continue;
+            }
+            Entry::AgentEnded { id, state, took } => {
+                open = false;
+                if let Some(agent) = t.agent(id) {
+                    blocks.push(Block::Node(agents::ended(key, agent, *state, *took)));
+                }
+            }
             Entry::TurnEnd(usage) => {
                 // The turn's usage closes its last reply, or stands alone after a tool.
                 let footer = usage_footer(key, usage);
                 match blocks.last_mut() {
                     Some(Block::Reply(_, children)) if open => children.push(footer),
-                    _ => blocks.push(Block::Reply(format!("r{i}"), vec![footer])),
+                    _ => blocks.push(Block::Reply(format!("{prefix}r{i}"), vec![footer])),
                 }
                 open = false;
             }
@@ -1385,21 +1501,18 @@ fn transcript(t: &Transcript, info: &Info) -> Vec<Node<Msg>> {
                 };
                 match blocks.last_mut() {
                     Some(Block::Reply(_, children)) if open => children.push(child),
-                    _ => blocks.push(Block::Reply(format!("r{i}"), vec![child])),
+                    _ => blocks.push(Block::Reply(format!("{prefix}r{i}"), vec![child])),
                 }
                 open = true;
             }
         }
         i += 1;
     }
-    nodes.extend(blocks.into_iter().map(|block| match block {
+    let node = |block| match block {
         Block::Reply(key, children) => ui::col().key(key).role("omp.assistant").children(children).into(),
         Block::Node(node) => node,
-    }));
-    // Room under the last turn, so that its end and its tooltips clear the floating composer.
-    // (A spacer: Tern hides an empty row, whatever its size.)
-    nodes.push(ui::node("spacer").key("tail").role("sand.tail").prop("size", "lg"));
-    nodes
+    };
+    blocks.into_iter().map(node).collect()
 }
 
 /// How long a thought took, as omp says it: whole seconds, at least one, under a minute.
@@ -1547,14 +1660,10 @@ fn header(t: &Transcript, info: &Info) -> ui::Col<Msg> {
         .child(ui::text(where_).key("where").role("agent.where"))
 }
 
-/// What greets the person before the first message, under the header: the
-/// mounts, the API and MCP servers, prompts to start with, and the keys.
-fn welcome(t: &Transcript, info: &Info) -> Node<Msg> {
-    let mut facts = ui::kv().key("facts");
-    for (i, mount) in info.mounts.iter().enumerate() {
-        facts = facts.item(if i == 0 { "mounts" } else { "" }, Span::new(mount.clone()).style("path"));
-    }
-    facts = facts.item(info.auth_label(), api_spans(info)).item("MCP", mcp_spans(&info.mcp));
+/// What greets the person before the first message, under the `header` (which
+/// it holds unless the setup log comes between): the last session to continue,
+/// the way to the others, and the keys.
+fn welcome(t: &Transcript, info: &Info, header: Option<ui::Col<Msg>>) -> Node<Msg> {
     let tips: Vec<Span> = [("⇧Enter", "new line"), ("⇧Tab", "mode"), ("Esc", "stop"), ("Ctrl+C ×2", "quit")]
         .iter()
         .enumerate()
@@ -1563,75 +1672,42 @@ fn welcome(t: &Transcript, info: &Info) -> Node<Msg> {
             gap.into_iter().chain([Span::new(*key).style("key"), Span::new(format!(" {text}")).style("muted")])
         })
         .collect();
-    ui::card()
-        .key("welcome")
-        .role("omp.welcome")
-        .child(facts)
-        .child(starters(t))
-        .child(ui::text(tips).key("tips").role("omp.welcome.tip"))
-        .into()
+    let mut card = ui::card().key("welcome").role("omp.welcome");
+    if let Some(header) = header {
+        card = card.child(header);
+    }
+    if let Some(last) = &t.last_session {
+        card = card.child(starters(last, info));
+    }
+    card.child(ui::text(tips).key("tips").role("omp.welcome.tip")).into()
 }
 
-/// Prompts to start with, and the last conversation to continue.
-const SUGGESTIONS: &[&str] = &["Explain this codebase", "Find and fix a bug", "Review my uncommitted changes"];
-
-fn starters(t: &Transcript) -> Node<Msg> {
-    let mut row = ui::row().key("starters").role("agent.starters").gap("sm").wrap(true);
-    if let Some(last) = &t.last_session {
-        let label: String = last.label().chars().take(48).collect();
-        row = row.child(
+/// The last conversation to continue, led by its model's logo, and the picker
+/// of the earlier ones.
+fn starters(last: &SessionEntry, info: &Info) -> Node<Msg> {
+    let label: String = last.label().chars().take(48).collect();
+    ui::row()
+        .key("starters")
+        .role("agent.starters")
+        .gap("sm")
+        .wrap(true)
+        .child(
             ui::button(format!("Continue “{label}”"))
                 .key("continue")
                 .variant("primary")
                 .size("sm")
-                .icon("history")
+                .icon(session_icon(last, info).as_str())
                 .on_click(Msg::ContinueLast),
-        );
-    }
-    for (i, prompt) in SUGGESTIONS.iter().enumerate() {
-        row = row.child(ui::button(*prompt).key(i).size("sm").on_click(Msg::Suggest(prompt.to_string())));
-    }
-    row.into()
+        )
+        .child(ui::button("All sessions").key("sessions").size("sm").icon("history").on_click(Msg::Sessions))
+        .into()
 }
 
-fn api_spans(info: &Info) -> Vec<Span> {
-    let host = info.api_host.clone().unwrap_or_else(|| "API".to_string());
-    match info.api {
-        Some(ApiState::Ok) => vec![Span::new("✓ ").style("success"), Span::new(format!("{host} reachable"))],
-        Some(ApiState::Blocked) => {
-            vec![
-                Span::new("✗ ").style("error"),
-                Span::new(format!("{host} blocked by the network policy")).style("error"),
-            ]
-        }
-        Some(ApiState::Unreachable) => {
-            vec![Span::new("✗ ").style("error"), Span::new(format!("{host} unreachable")).style("error")]
-        }
-        Some(ApiState::NotConfigured | ApiState::Skipped) | None => vec![Span::new("not checked").style("muted")],
-    }
-}
-
-fn mcp_spans(mcp: &[McpStatus]) -> Vec<Span> {
-    if mcp.is_empty() {
-        return vec![Span::new("none").style("muted")];
-    }
-    mcp.iter()
-        .enumerate()
-        .flat_map(|(i, server)| {
-            let (mark, style) = mcp_mark(server.state);
-            let gap = (i > 0).then(|| Span::new("  "));
-            gap.into_iter().chain([Span::new(format!("{} ", server.name)), Span::new(mark).style(style)])
-        })
-        .collect()
-}
-
-fn mcp_mark(state: McpState) -> (&'static str, &'static str) {
-    match state {
-        McpState::Ok => ("✓", "success"),
-        McpState::NeedsAuth => ("⚠ auth", "warning"),
-        McpState::Error => ("✗", "error"),
-        McpState::Unknown => ("?", "muted"),
-    }
+/// The logo of the model a session last used, or else of its harness's maker.
+fn session_icon(session: &SessionEntry, info: &Info) -> String {
+    let harness = session.harness.as_deref().unwrap_or(&info.harness);
+    let model = session.model.as_deref().unwrap_or_default();
+    model_icon(harness, model, model)
 }
 
 /// A sent message, as omp's user card, with the images sent with it.
@@ -1892,7 +1968,7 @@ fn tool_node(key: String, tool: &ToolCall, permission: Option<&Permission>, t: &
     // Tern counts on from the first `age` it gets (an unchanged one sends
     // nothing); a call that has not started yet has no clock.
     node = match tool.finished {
-        None if tool.status == ToolStatus::Running => node.age(0i64),
+        None if tool.status == ToolStatus::Running => node.age(t.age(tool.started)),
         None => node,
         Some(end) => node.took(millis(end.saturating_duration_since(tool.started))),
     };
@@ -2365,8 +2441,15 @@ fn dock(t: &Transcript, composer: &Composer, info: &Info) -> Vec<Node<Msg>> {
     if !t.plan.is_empty() {
         nodes.push(plan(t));
     }
-    if let Some(working) = working(t, info) {
-        nodes.push(working);
+    let working = working(t, info);
+    match agents::tray(t, info) {
+        // Tern reads the status row right before its tray, empty too.
+        Some(tray) => {
+            let status = ui::col().key("hud").role("omp.hud.status").children(working);
+            let activity = ui::row().key("activity").role("omp.hud.activity").align("center").child(status);
+            nodes.extend([activity.into(), tray]);
+        }
+        None => nodes.extend(working),
     }
     if !t.queue.is_empty() {
         nodes.push(queue(t));
@@ -2718,6 +2801,9 @@ fn working(t: &Transcript, info: &Info) -> Option<Node<Msg>> {
             let step = t.setup.steps.iter().rev().find(|s| s.status == StepStatus::Running);
             ("setup".to_string(), step.map_or_else(|| "Setting up".to_string(), |s| s.title.clone()))
         }
+        Turn::Starting if t.next_model.is_some() => {
+            ("switch".into(), format!("Switching to {}", t.next_model.as_ref().unwrap().name))
+        }
         Turn::Starting => match &t.resuming {
             Some(title) => ("resuming".to_string(), format!("Resuming {title}")),
             None => ("starting".to_string(), format!("Starting {}", info.product)),
@@ -2730,10 +2816,17 @@ fn working(t: &Transcript, info: &Info) -> Option<Node<Msg>> {
                     None => tool.title.clone(),
                 },
                 (None, Some(Entry::Agent(_))) => "Writing…".to_string(),
+                (None, Some(Entry::Subagent(_) | Entry::AgentEnded { .. })) if let Some(who) = agents::waiting(t) => {
+                    who
+                }
                 _ => "Thinking…".to_string(),
             };
             // A new elapsed clock per turn.
             let turn = t.entries.iter().filter(|e| matches!(e, Entry::User(..))).count();
+            let label = match &t.next_model {
+                Some(model) => format!("{label} · {} next", model.name),
+                None => label,
+            };
             (format!("turn{turn}"), label)
         }
         _ => return None,
@@ -2778,7 +2871,10 @@ fn composer_node(t: &Transcript, composer: &Composer, info: &Info) -> Node<Msg> 
         _ if t.question.is_some() => "Answer the question above".to_string(),
         _ if !t.queue.is_empty() && t.turn != Turn::Idle => "Another follow-up? It waits its turn".to_string(),
         Turn::Setup | Turn::Starting => format!("Ask {} anything — it is sent once the agent is ready", info.product),
-        Turn::Working if t.permission.is_some() => "Enter allows · Esc denies".to_string(),
+        _ if t.permission.is_some() => "Enter allows · Esc denies".to_string(),
+        Turn::Idle | Turn::Working if t.viewing.is_some() => {
+            format!("Message {} — goes to the main conversation", info.product)
+        }
         Turn::Working => format!("Esc stops {} · Enter queues · Ctrl+Enter sends now", info.product),
         Turn::Idle => format!("Ask {} anything — / for commands", info.product),
         Turn::Exited => "Enter closes".to_string(),
@@ -2829,6 +2925,9 @@ fn composer_node(t: &Transcript, composer: &Composer, info: &Info) -> Node<Msg> 
     // and answers as Tern's own. It stays open when the pane is not typed in.
     let mut col =
         ui::col().key("composer").role("sand.composer").prop("composerPart", "composer").prop("foldUnfocused", false);
+    if let Some(agent) = t.viewed() {
+        col = col.child(agents::viewing(agent));
+    }
     if let Some(node) = t.permission.as_ref().and_then(|p| approval(t, p)) {
         col = col.child(node);
     }
@@ -2857,21 +2956,22 @@ fn composer_alert(alert: &Alert) -> Node<Msg> {
 /// which keeps the typing, a list of the agent's options (↑↓ choose, Enter
 /// picks) and Deny and Approve.
 fn approval(t: &Transcript, permission: &Permission) -> Option<Node<Msg>> {
-    let tool = t.entries.iter().rev().find_map(|e| match e {
-        Entry::Tool(tool) if tool.id == permission.tool => Some(tool),
-        _ => None,
-    })?;
+    let tool = t.permission_tool(permission)?;
     let title = match &tool.target {
         Some((target, _)) => format!("{} {target}", tool_verb(tool)),
         None if tool.title.is_empty() => tool_verb(tool).to_string(),
         None => tool.title.clone(),
     };
-    let mut node = ui::col().key("approval").role("sand.approval").gap("md").child(
-        ui::text(spans(&[("Allow ", ""), (&title, "strong"), ("?", "")]))
-            .key("title")
-            .role("omp.approval.title")
-            .tone("accent"),
-    );
+    let mut asked = vec![("Allow ", ""), (title.as_str(), "strong")];
+    if let Some(agent) = permission.agent.as_ref().and_then(|id| t.agent(id)) {
+        asked.extend([(" for ", ""), (agent.name.as_str(), "strong")]);
+    }
+    asked.push(("?", ""));
+    let mut node = ui::col()
+        .key("approval")
+        .role("sand.approval")
+        .gap("md")
+        .child(ui::text(spans(&asked)).key("title").role("omp.approval.title").tone("accent"));
     let details = if tool.kind == "execute" { tool.summary().unwrap_or_default() } else { tool.title.as_str() };
     if !details.is_empty() && details != title {
         node = node.child(
@@ -3048,7 +3148,7 @@ const MODEL_FAMILIES: &[(&[&str], &str)] = &[
 /// Claude; then by a provider its id names (`groq/…`); then by the harness,
 /// for an agent whose models are all one maker's (Claude Code's `default`).
 /// Otherwise Tern's sparkle.
-fn model_icon(harness: &str, value: &str, name: &str) -> String {
+pub(super) fn model_icon(harness: &str, value: &str, name: &str) -> String {
     // As in Tern's Icon::of_model, check the last path segment before the
     // host. The display name may repeat the whole qualified id.
     let family = |id: &str| {
@@ -3083,30 +3183,55 @@ fn model_icon(harness: &str, value: &str, name: &str) -> String {
 /// Keep the keyboard highlight separate from the check on the model in use.
 fn model_panel(t: &Transcript, info: &Info, menu: &super::model::ModelMenu) -> Node<Msg> {
     let (_, current) = t.choices(Setting::Model);
-    let matches = t.model_matches();
-    let mut list = ui::list().key("list").role("sand.models.list").max_lines(9).empty("No models match");
+    let matches = t.model_matches(&info.harness);
+    let searching = !menu.query.trim().is_empty();
+    let empty = if menu.tab == Tab::Favourites && !searching {
+        "No favourites yet. Star a model to add it."
+    } else {
+        "No models match"
+    };
+    let mut list = ui::list().key("list").role("sand.models.list").max_lines(9).empty(empty);
     if !matches.is_empty() {
         let active = menu.active.min(matches.len() - 1);
-        list = list.selected(format!("layer.models.body.list.m{active}"));
+        list = list.selected(format!("layer.models.frame.body.list.m{active}"));
     }
-    let items = matches.into_iter().enumerate().map(|(i, model)| {
-        let mut item = ui::item(model.name.clone()).key(format!("m{i}")).role("sand.models.choice").icon(model_icon(
-            &info.harness,
-            &model.id,
-            &model.name,
-        ));
+    let items = matches.into_iter().enumerate().map(|(i, row)| {
+        let (other, harness, model) = (row.other, row.harness.as_str(), &row.choice);
+        let mut item =
+            ui::item(model.name.clone()).key(format!("m{i}")).role("sand.models.choice").icon(row.icon.clone());
         // Some agents send descriptions only in availableModels.
         let description =
             model.description.as_ref().or_else(|| t.models.iter().find(|m| m.id == model.id)?.description.as_ref());
         if let Some(description) = description {
             item = item.detail(description.clone()).title(description.clone());
         }
-        if current == Some(&model.id) {
-            item = item.value(vec![Span::new("✓").style("success")]);
+        if other {
+            item = item.detail(crate::tern::product_name(harness).to_string());
+        }
+        let mut value = Vec::new();
+        if t.preferences.is_default(harness, &model.id) {
+            value.push(Span::new("Default ").style("muted"));
+        }
+        if !other && current == Some(&model.id) {
+            value.push(Span::new("✓").style("success"));
+        }
+        if !value.is_empty() {
+            item = item.value(value);
         }
         let id = model.id.clone();
-        let pick = move |_: &str| Msg::Pick(Setting::Model, id.clone());
-        item.on_select(pick.clone()).on_activate(pick)
+        let pick =
+            move |_: &str| if other { Msg::OtherModel(id.clone()) } else { Msg::Pick(Setting::Model, id.clone()) };
+        let item = Node::from(item.on_select(pick.clone()).on_activate(pick));
+        // Children take the label's place, so the name is one beside the star.
+        let Some(favourite) = row.model() else { return item };
+        let (hint, icon) = if t.preferences.is_favourite(harness, &model.id) {
+            ("Remove from favourites (Ctrl+F)", ui::icon("star").tone("warning"))
+        } else {
+            ("Add to favourites (Ctrl+F)", ui::icon("star"))
+        };
+        let star = ui::row().key("star").role("sand.models.star").align("center").title(hint).child(icon.key("i"));
+        item.child(ui::text(model.name.clone()).key("name").prop("wrap", "none"))
+            .child(star.on_click(Msg::Favourite(favourite)))
     });
     let query = if menu.query.is_empty() {
         spans(&[("Search models…", "muted")])
@@ -3158,6 +3283,15 @@ fn model_panel(t: &Transcript, info: &Info, menu: &super::model::ModelMenu) -> N
                 ),
         );
     }
+    if let Some(now) = t.as_default(&info.harness) {
+        body = body.child(default_row(&now, t.preferences.default.as_ref()));
+    }
+    let frame = ui::row()
+        .key("frame")
+        .role("sand.models.frame")
+        .align("stretch")
+        .child(model_tabs(t, info, (!searching).then_some(&menu.tab)))
+        .child(body);
     ui::overlay()
         .key("models")
         .role("sand.models")
@@ -3165,7 +3299,59 @@ fn model_panel(t: &Transcript, info: &Info, menu: &super::model::ModelMenu) -> N
         .size("md")
         .actions(ui::Actions::new().outside("close"))
         .on_action("close", Msg::ModelMenu(false))
-        .child(body)
+        .child(frame)
+        .into()
+}
+
+/// The picker's tabs, down its left side: the favourites, then each provider.
+/// `shown` is the one listed; a search lists every tab's.
+fn model_tabs(t: &Transcript, info: &Info, shown: Option<&Tab>) -> Node<Msg> {
+    let tab = |key: String, icon: String, name: String, tab: Tab| {
+        let on = shown == Some(&tab);
+        let row = ui::row()
+            .key(key)
+            .role("sand.models.tab")
+            .align("center")
+            .title(name.clone())
+            .aria(name)
+            .child(ui::icon(icon).key("i"))
+            .on_click(Msg::ModelTab(tab));
+        if on { row.tone("accent") } else { row }
+    };
+    let providers = t.model_providers(&info.harness).into_iter().map(|icon| {
+        let name = super::models::provider_name(&icon);
+        tab(icon.replace(':', "-"), icon.clone(), name, Tab::Provider(icon))
+    });
+    ui::col()
+        .key("tabs")
+        .role("sand.models.tabs")
+        .child(tab("favourites".into(), "star".into(), "Favourites".into(), Tab::Favourites))
+        .children(providers)
+        .into()
+}
+
+/// What new sessions start with, and the button that makes it `now`, the
+/// model and effort in use.
+fn default_row(now: &DefaultModel, default: Option<&DefaultModel>) -> Node<Msg> {
+    let text = match default {
+        Some(default) => format!("Default: {}", default.label()),
+        None => "No default model".to_string(),
+    };
+    let button = if default == Some(now) {
+        ui::button("Clear default")
+            .title("Start new sessions as the agent's settings say")
+            .on_click(Msg::DefaultModel(false))
+    } else {
+        ui::button("Set as default")
+            .title(format!("Start new sessions with {} (Ctrl+S)", now.label()))
+            .on_click(Msg::DefaultModel(true))
+    };
+    ui::row()
+        .key("default")
+        .role("sand.models.default")
+        .align("center")
+        .child(ui::text(text).key("t").tone("muted").grow(1.0).prop("wrap", "none"))
+        .child(button.key("set").variant("quiet").size("sm"))
         .into()
 }
 
@@ -3351,7 +3537,7 @@ fn sandbox_state(t: &Transcript) -> Option<(&'static str, &'static str)> {
 
 /// The sandbox: its icon, with what it is doing while it is not ready; its
 /// menu names it, says how the agent signs in and whether the API answers,
-/// and lists what it mounts.
+/// and lists the MCP servers with the state of each, and what it mounts.
 fn sandbox_menu(t: &Transcript, info: &Info) -> Node<Msg> {
     let state = sandbox_state(t);
     // Reported quotas identify a subscription login.
@@ -3371,6 +3557,7 @@ fn sandbox_menu(t: &Transcript, info: &Info) -> Node<Msg> {
     let tone = match (state, api_tone) {
         (Some((_, tone)), _) => tone,
         (None, "error") => "error",
+        _ if mcp_trouble(info) => "warning",
         _ => "accent",
     };
     let status = state.map_or("running", |(text, _)| text);
@@ -3381,19 +3568,23 @@ fn sandbox_menu(t: &Transcript, info: &Info) -> Node<Msg> {
         .icon("box")
         .trigger("quiet")
         .size("sm")
-        .title(format!("Sandbox {} · {status} · {kind} {api}", info.sandbox))
+        .title(format!("Sandbox {} · {status} · {kind} {api}{}", info.sandbox, mcp_summary(info)))
         .item(ui::MenuEntry::header("Sandbox"))
         .item(ui::MenuItem::new("sandbox.name", info.sandbox.clone()).icon("box").detail(status))
         .item(ui::MenuItem::new("sandbox.api", kind).icon("globe").detail(match &info.api_host {
             Some(host) => format!("{api} · {host}"),
             None => api.to_string(),
         }))
-        .item(ui::MenuEntry::header("Mounts"))
+        .item(ui::MenuEntry::header("MCP servers"))
         // Opened, it closes the permissions' panel, as every chip of the bar does.
         .on_toggle(|_| Msg::AccessMenu(false));
     if let Some((text, _)) = state {
         menu = menu.text(text.to_string());
     }
+    for item in mcp_items(info) {
+        menu = menu.item(item);
+    }
+    menu = menu.item(ui::MenuEntry::header("Mounts"));
     if info.mounts.is_empty() {
         menu = menu.item(ui::MenuItem::new("mount.none", "No mounts").icon("folder").disabled(true));
     }
@@ -3401,6 +3592,59 @@ fn sandbox_menu(t: &Transcript, info: &Info) -> Node<Msg> {
         menu = menu.item(ui::MenuItem::new(format!("mount.{i}"), mount.clone()).icon("folder"));
     }
     menu.into()
+}
+
+/// Whether an MCP server needs the person: one failed, or one of sbx's waits
+/// for its sign-in. The agent's own that lack one (an account's connectors)
+/// are the same in every session, so only the menu says so.
+fn mcp_trouble(info: &Info) -> bool {
+    info.mcp.iter().any(|s| matches!(s.state, McpState::NeedsAuth | McpState::Error))
+        || info.agent_mcp.iter().any(|s| s.state == ServerState::Failed)
+}
+
+fn mcp_summary(info: &Info) -> String {
+    let trouble = if mcp_trouble(info) { ", one needs attention" } else { "" };
+    match info.mcp.len() + info.agent_mcp.len() {
+        0 => String::new(),
+        1 => format!(" · 1 MCP server{trouble}"),
+        n => format!(" · {n} MCP servers{trouble}"),
+    }
+}
+
+/// A row for each MCP server: those sbx puts behind the gateway, then those
+/// the agent is connected to itself (the gateway, sand's, its own).
+fn mcp_items(info: &Info) -> Vec<ui::MenuItem> {
+    let sbx = info.mcp.iter().enumerate().map(|(i, server)| {
+        let (icon, detail) = match server.state {
+            McpState::Ok => ("check", "connected".to_string()),
+            McpState::NeedsAuth => ("warn", format!("needs authorization: sbx mcp auth {}", server.name)),
+            McpState::Error => ("x-circle", "failed".to_string()),
+            McpState::Unknown => ("help", "not checked yet".to_string()),
+        };
+        let row = ui::MenuItem::new(format!("mcp.{i}"), server.name.clone()).icon(icon).detail(detail);
+        if server.state == McpState::Error { row.danger(true) } else { row }
+    });
+    let agent = info.agent_mcp.iter().enumerate().map(|(i, server)| {
+        let (icon, detail) = match server.state {
+            ServerState::Connected => ("check", "connected"),
+            ServerState::Connecting => ("clock", "connecting"),
+            ServerState::NeedsAuth => ("warn", "needs authorization"),
+            ServerState::Failed => ("x-circle", "failed"),
+            ServerState::Disabled => ("minus", "disabled"),
+            ServerState::Unreported if info.mcp_awaited => ("help", "known after your first message"),
+            ServerState::Unreported => ("help", "attached; the agent does not report its state"),
+        };
+        let row = ui::MenuItem::new(format!("agent-mcp.{i}"), server.name.clone()).icon(icon).detail(detail);
+        if server.state == ServerState::Failed { row.danger(true) } else { row }
+    });
+    let mut rows: Vec<ui::MenuItem> = sbx.chain(agent).collect();
+    let none = |text: &str| ui::MenuItem::new("mcp.none", text).icon("plug").disabled(true);
+    if info.mcp_awaited && info.agent_mcp.is_empty() {
+        rows.push(none("The agent's servers show after your first message"));
+    } else if rows.is_empty() {
+        rows.push(none("No MCP servers"));
+    }
+    rows
 }
 
 fn limit_tone(used: f64, stale: bool) -> &'static str {
@@ -3437,10 +3681,9 @@ pub(super) fn next_countdown_change(t: &Transcript, now: u64) -> Option<u64> {
     if !t.usage {
         return None;
     }
-    t.limits
-        .as_ref()?
-        .windows
-        .iter()
+    let others = t.accounts.iter().filter(|a| !a.current).filter_map(|a| a.limits.as_ref());
+    let windows = t.limits.iter().flat_map(|l| &l.windows).chain(others.flat_map(|l| &l.windows));
+    windows
         .filter_map(|window| {
             let at = window.resets_at?;
             let (unit, left) = countdown(at, now)?;
@@ -3449,14 +3692,17 @@ pub(super) fn next_countdown_change(t: &Transcript, now: u64) -> Option<u64> {
         .min()
 }
 
-fn reset_label(at: u64, now: u64) -> Option<String> {
-    let left = match countdown(at, now)? {
+fn time_left(at: u64, now: u64) -> Option<String> {
+    Some(match countdown(at, now)? {
         (3600, hours) => format!("{}d{}h", hours / 24, hours % 24),
         (_, 1440) => "1d0h".to_string(),
         (_, minutes) if minutes < 60 => format!("{minutes}m"),
         (_, minutes) => format!("{}h{}m", minutes / 60, minutes % 60),
-    };
-    Some(format!("resets in {left}"))
+    })
+}
+
+fn reset_label(at: u64, now: u64) -> Option<String> {
+    Some(format!("resets in {}", time_left(at, now)?))
 }
 
 /// The session's cost, as omp's: what it bills (`spend`), and a click opens
@@ -3576,13 +3822,11 @@ fn usage_panel(t: &Transcript, info: &Info) -> Node<Msg> {
                 .on_click(Msg::ShowUsage),
         );
 
-    let stale = t.limits.as_ref().is_some_and(|l| l.stale);
-    let meta = if stale {
-        "may be out of date"
-    } else if subscription {
-        "Subscription"
-    } else {
-        ""
+    let rows = account_rows(t, info);
+    let meta = match rows.len() {
+        0 => String::new(),
+        1 => "1 account".to_string(),
+        n => format!("{n} accounts"),
     };
     let head = ui::row()
         .key("head")
@@ -3592,58 +3836,14 @@ fn usage_panel(t: &Transcript, info: &Info) -> Node<Msg> {
         .child(ui::text("Quotas").key("title").role("omp.usage.section.title"))
         .child(ui::spacer().key("gap").grow(1.0))
         .children(t.limits.as_ref().map(|l| updated_ago(l.fetched_at)))
-        .child(ui::text(spans(&[(meta, "muted")])).key("meta").role("omp.usage.section.meta"));
-    let windows = t.limits.as_ref().map_or(&[][..], |l| l.windows.as_slice());
-    let quotas: Node<Msg> = if windows.is_empty() {
+        .child(ui::text(spans(&[(&meta, "muted")])).key("meta").role("omp.usage.section.meta"));
+    let quotas: Vec<Node<Msg>> = if rows.is_empty() {
         let why = if info.vertex { "Vertex AI reports no quotas." } else { "No subscription quotas reported." };
-        ui::text(spans(&[(why, "muted")])).key("none").role("omp.usage.none").prop("wrap", "word").into()
+        vec![ui::text(spans(&[(why, "muted")])).key("none").role("omp.usage.none").prop("wrap", "word").into()]
     } else {
-        let worst = windows.iter().map(|w| w.used).fold(0.0, f64::max);
-        let dot = limit_tone(worst, stale);
-        let now = crate::state::now();
-        let rows = windows.iter().enumerate().map(|(index, window)| {
-            let used = window.used;
-            let tone = limit_tone(used, stale);
-            let pct = format!("{}{}%", if stale { "~" } else { "" }, (100.0 - used).round());
-            let reset = window.resets_at.and_then(|at| reset_label(at, now)).map(|label| {
-                ui::text(spans(&[(&label, "muted")])).key("reset").role("omp.usage.reset").prop("truncate", "end")
-            });
-            ui::row()
-                .key(format!("window-{index}"))
-                .role("omp.usage.window")
-                .gap("md")
-                .align("center")
-                .child(
-                    ui::text(window_label(window.seconds)).key("label").role("omp.usage.label").prop("truncate", "end"),
-                )
-                .child(
-                    ui::meter().key("meter").value((used / 100.0).clamp(0.0, 1.0)).style("bar").size("md").tone(tone),
-                )
-                .child(ui::text(spans(&[(&pct, tone), (" left", "muted")])).key("pct").role("omp.usage.pct"))
-                .children(reset)
-                .into()
-        });
-        ui::row()
-            .key(info.harness.clone())
-            .role("omp.usage.provider")
-            .gap("lg")
-            .align("start")
-            .child(
-                ui::col().key("who").role("omp.usage.provider.head").gap("xs").child(
-                    ui::row()
-                        .key("name")
-                        .gap("sm")
-                        .align("center")
-                        .child(ui::text(spans(&[("●", dot)])).key("dot").role("omp.usage.dot"))
-                        .child(ui::text(info.product.clone()).key("n").role("omp.usage.provider.name")),
-                ),
-            )
-            .child(
-                ui::col().key("windows").role("omp.usage.windows").grow(1.0).children(rows.collect::<Vec<Node<Msg>>>()),
-            )
-            .into()
+        rows.iter().map(account_row).collect()
     };
-    let quotas = ui::col().key("quotas").role("omp.usage.quotas").child(head).child(quotas);
+    let quotas = ui::col().key("quotas").role("omp.usage.quotas").child(head).children(quotas);
     ui::overlay()
         .key("usage")
         .role("omp.overlay.usage")
@@ -3657,6 +3857,186 @@ fn usage_panel(t: &Transcript, info: &Info) -> Node<Msg> {
         .child(quotas)
         .child(activity_section(t.activity.as_ref()))
         .into()
+}
+
+/// An account as the panel shows it.
+struct AccountRow {
+    key: String,
+    name: String,
+    /// Quiet facts under the name.
+    facts: Vec<String>,
+    limits: Option<Limits>,
+    /// In place of the quotas, when there are none.
+    none: String,
+    current: bool,
+    /// Why the figures may be out of date.
+    stale: Option<String>,
+}
+
+/// The accounts sandd listed, the one in use first; before it did, the
+/// session's own when its limits are known.
+fn account_rows(t: &Transcript, info: &Info) -> Vec<AccountRow> {
+    use crate::accounts::Kind;
+    let own = |limits: &Option<Limits>| limits.clone().filter(|_| !info.vertex);
+    if t.accounts.is_empty() {
+        let name = match crate::usage::Source::of(&info.harness) {
+            Some(source) => crate::accounts::provider_name(source.provider).to_string(),
+            None => info.product.clone(),
+        };
+        return own(&t.limits)
+            .map(|limits| AccountRow {
+                key: info.harness.clone(),
+                name,
+                facts: vec![],
+                stale: limits.stale.then(|| "may be out of date".to_string()),
+                limits: Some(limits),
+                none: String::new(),
+                current: true,
+            })
+            .into_iter()
+            .collect();
+    }
+    let mut rows: Vec<AccountRow> = t
+        .accounts
+        .iter()
+        .map(|account| {
+            let current = if account.kind == Kind::Vertex { info.vertex } else { account.current && !info.vertex };
+            let mut limits: Option<Limits> = account.limits.clone().map(Limits::from);
+            let mut stale = account.limits.as_ref().and_then(|l| l.stale.clone());
+            // The agent reports its own between sandd's reads.
+            if current
+                && let Some(newer) = own(&t.limits)
+                && limits.as_ref().is_none_or(|l| l.fetched_at < newer.fetched_at)
+            {
+                stale = stale.filter(|_| newer.stale);
+                limits = Some(newer);
+            }
+            let none = match account.kind {
+                Kind::Subscription => match &account.why {
+                    Some(why) => format!("Quotas: {why}"),
+                    None => "Reading the quotas…".to_string(),
+                },
+                Kind::Connected => "Connected · sand reads no quotas of it".to_string(),
+                Kind::Vertex => match t.activity.as_ref().map(|a| a.vertex) {
+                    Some(spent) if spent.requests > 0 => {
+                        format!(
+                            "{} at list prices · {} in the last 30 days",
+                            money(spent.cost),
+                            requests(spent.requests)
+                        )
+                    }
+                    Some(_) => "No requests in the last 30 days · billed by Google Cloud".to_string(),
+                    None => "Billed by Google Cloud".to_string(),
+                },
+            };
+            AccountRow {
+                key: account.id.clone(),
+                name: account.name.clone(),
+                facts: account.detail.iter().cloned().collect(),
+                limits,
+                none,
+                current,
+                stale,
+            }
+        })
+        .collect();
+    rows.sort_by_key(|row| !row.current);
+    // Which of them the chat spends only needs saying when there are others.
+    if rows.len() > 1
+        && let Some(row) = rows.first_mut().filter(|row| row.current)
+    {
+        row.facts.push("in use".into());
+    }
+    rows
+}
+
+/// An account: who, its banked resets, and its quota windows.
+fn account_row(row: &AccountRow) -> Node<Msg> {
+    let now = crate::state::now();
+    let stale = row.stale.is_some();
+    let windows = row.limits.as_ref().map_or(&[][..], |l| l.windows.as_slice());
+    let worst = windows.iter().map(|w| w.used).fold(0.0, f64::max);
+    let dot = match limit_tone(worst, stale) {
+        "muted" if !stale && !windows.is_empty() => "success",
+        tone => tone,
+    };
+    let meta = |key: &str, text: &str, tone: &str| {
+        ui::text(spans(&[(text, tone)])).key(key).role("omp.usage.provider.meta").prop("truncate", "end")
+    };
+    let mut who = ui::col().key("who").role("omp.usage.provider.head").gap("xs").child(
+        ui::row()
+            .key("name")
+            .gap("sm")
+            .align("center")
+            .child(ui::text(spans(&[("●", dot)])).key("dot").role("omp.usage.dot"))
+            .child(ui::text(row.name.clone()).key("n").role("omp.usage.provider.name")),
+    );
+    if !row.facts.is_empty() {
+        who = who.child(meta("facts", &row.facts.join(" · "), "muted"));
+    }
+    if let Some(banked) = row.limits.as_ref().and_then(|l| l.banked.as_ref()) {
+        let text = format!("{} reset{} banked", banked.count, if banked.count == 1 { "" } else { "s" });
+        let left = banked.expires_at.and_then(|at| time_left(at, now));
+        let title = match left {
+            Some(left) if banked.count == 1 => format!("{text} · expires in {left}"),
+            Some(left) => format!("{text} · the first expires in {left}"),
+            None => text.clone(),
+        };
+        who = who.child(meta("banked", &text, "success").title(title));
+    }
+    if let (Some(why), Some(limits)) = (&row.stale, &row.limits) {
+        let age = ago(now.saturating_sub(limits.fetched_at));
+        who = who.child(meta("stale", &format!("read {age} ago"), "muted").title(why.clone()));
+    }
+    let windows: Node<Msg> = if windows.is_empty() {
+        ui::text(spans(&[(&row.none, "muted")])).key("none").role("omp.usage.none").prop("wrap", "word").into()
+    } else {
+        let rows: Vec<Node<Msg>> = windows
+            .iter()
+            .enumerate()
+            .map(|(index, window)| {
+                let used = window.used;
+                let tone = limit_tone(used, stale);
+                let pct = format!("{}{}%", if stale { "~" } else { "" }, (100.0 - used).round());
+                let reset = window.resets_at.and_then(|at| reset_label(at, now)).map(|label| {
+                    ui::text(spans(&[(&label, "muted")])).key("reset").role("omp.usage.reset").prop("truncate", "end")
+                });
+                ui::row()
+                    .key(format!("window-{index}"))
+                    .role("omp.usage.window")
+                    .gap("md")
+                    .align("center")
+                    .child(
+                        ui::text(window_label(window.seconds))
+                            .key("label")
+                            .role("omp.usage.label")
+                            .prop("truncate", "end"),
+                    )
+                    .child(
+                        ui::meter()
+                            .key("meter")
+                            .value((used / 100.0).clamp(0.0, 1.0))
+                            .style("bar")
+                            .size("md")
+                            .tone(tone),
+                    )
+                    .child(ui::text(spans(&[(&pct, tone), (" left", "muted")])).key("pct").role("omp.usage.pct"))
+                    .children(reset)
+                    .into()
+            })
+            .collect();
+        ui::col().key("windows").role("omp.usage.windows").grow(1.0).children(rows).into()
+    };
+    ui::row().key(row.key.clone()).role("omp.usage.provider").gap("lg").align("start").child(who).child(windows).into()
+}
+
+/// How long ago, in its largest unit.
+fn ago(seconds: u64) -> String {
+    match seconds {
+        s if s >= 86_400 => format!("{}d", s / 86_400),
+        s if s >= 3600 => format!("{}h", s / 3600),
+        s => format!("{}m", (s / 60).max(1)),
+    }
 }
 
 /// A day of the spark of the last 30 days: its cost, and what it was.
@@ -3907,58 +4287,8 @@ fn notices_menu(notices: &[Notice]) -> Node<Msg> {
     menu.into()
 }
 
-/// The MCP servers: a plug, then their worst state as a mark after the count,
-/// as API shows its own (green when all are fine, a warning when one needs
-/// attention, failed when one failed), and each server's state in its menu.
-fn mcp_menu(mcp: &[McpStatus]) -> Node<Msg> {
-    if mcp.is_empty() {
-        return fact("mcp", "plug", "MCP none".to_string(), "muted", "No MCP servers".to_string());
-    }
-    let worst = |state: McpState| match state {
-        McpState::Ok => 0,
-        McpState::Unknown => 1,
-        McpState::NeedsAuth => 2,
-        McpState::Error => 3,
-    };
-    let state = mcp.iter().map(|s| s.state).max_by_key(|s| worst(*s)).unwrap_or(McpState::Unknown);
-    let (mark, tone, summary) = match state {
-        McpState::Ok => ("✓", "success", "all connected"),
-        McpState::Unknown => ("?", "muted", "not checked yet"),
-        McpState::NeedsAuth => ("⚠", "warning", "one needs attention"),
-        McpState::Error => ("✗", "error", "one failed"),
-    };
-    let mut items = vec![json!({"header": "MCP servers"})];
-    items.extend(mcp.iter().map(|server| {
-        let (icon, detail) = match server.state {
-            McpState::Ok => ("check", "connected".to_string()),
-            McpState::NeedsAuth => ("warn", format!("needs authorization: sbx mcp auth {}", server.name)),
-            McpState::Error => ("x-circle", "failed".to_string()),
-            McpState::Unknown => ("help", "not checked yet".to_string()),
-        };
-        let mut item =
-            json!({"id": format!("mcp.{}", server.name), "label": server.name, "icon": icon, "detail": detail});
-        if server.state == McpState::Error {
-            item["danger"] = json!(true);
-        }
-        item
-    }));
-    ui::node("menu")
-        .key("mcp")
-        .role("sand.composer.mcp")
-        .tone(tone)
-        .title(format!("MCP servers: {summary}"))
-        .prop("text", format!("MCP {} {mark}", mcp.len()))
-        .prop("icon", "plug")
-        .prop("trigger", "quiet")
-        .prop("size", "sm")
-        .prop("caret", true)
-        .prop("items", items)
-        // Opened, it closes the permissions' panel, as every chip of the bar does.
-        .on_toggle(|_| Msg::AccessMenu(false))
-}
-
 /// The composer's bar, as omp's: the model, effort and mode pickers and the
-/// auto-approve toggle, the directory, branch, sandbox and MCP servers.
+/// auto-approve toggle, the directory, branch and sandbox.
 /// At the right are the subscription's limits, sand's bell, the
 /// cost, which opens the usage panel, and send.
 fn bar(t: &Transcript, info: &Info) -> Node<Msg> {
@@ -4008,9 +4338,6 @@ fn bar(t: &Transcript, info: &Info) -> Node<Msg> {
         extras = extras.child(branch_chip(git, info.tern_review.as_deref()));
     }
     extras = extras.child(sandbox_menu(t, info));
-    if !info.mcp.is_empty() {
-        extras = extras.child(mcp_menu(&info.mcp));
-    }
     row = row.child(extras).child(
         ui::button("")
             .key("settings")
@@ -4060,6 +4387,8 @@ mod tests {
             workspace_dir: None,
             mounts: vec!["/src/app (rw)  [primary workspace]".into()],
             mcp: vec![McpStatus { name: "github".into(), state: McpState::NeedsAuth }],
+            agent_mcp: vec![Server { name: "sand".into(), state: ServerState::Connected }],
+            mcp_awaited: false,
             api: Some(ApiState::Ok),
             api_host: Some("api.anthropic.com".into()),
             vertex: false,
@@ -4070,8 +4399,10 @@ mod tests {
             tern_review: None,
             tern_chips: false,
             checkout_shown: false,
+            tern_tray: false,
             agent: Some(("Claude Agent".into(), "0.116.0".into())),
             verbose: true,
+            dirs: None,
             prompts: None,
         }
     }
@@ -4121,9 +4452,9 @@ mod tests {
         };
         let (shown, chips) = roles(&info);
         assert_eq!((chips, shown[0].as_str()), (None, "sand.composer.where"), "every chip of Tern's");
-        assert_eq!(extras(&info), ["sand.composer.branch", "sand.composer.sandbox", "sand.composer.mcp"]);
+        assert_eq!(extras(&info), ["sand.composer.branch", "sand.composer.sandbox"]);
         info.checkout_shown = true;
-        assert_eq!(extras(&info), ["sand.composer.sandbox", "sand.composer.mcp"]);
+        assert_eq!(extras(&info), ["sand.composer.sandbox"]);
         // Without OSC 7, show our own directory and branch even if Tern reports a checkout.
         info.tern_chips = false;
         let (shown, chips) = roles(&info);
@@ -4153,11 +4484,12 @@ mod tests {
             fetched_at: crate::state::now().saturating_sub(120),
             windows: vec![crate::usage::Window { seconds: 7200, used: 31.0, resets_at: Some(1) }],
             stale: true,
+            banked: None,
         });
         let v = view(&t, &Composer::default(), &info);
         assert!(find(region(&v, 1), "sand.composer.usage").is_some());
         let panel = region(&v, 2);
-        assert_eq!(find(panel, "omp.usage.provider.name").unwrap().props()["text"], "Codex");
+        assert_eq!(find(panel, "omp.usage.provider.name").unwrap().props()["text"], "OpenAI");
         assert!(find(panel, "omp.usage.reset").is_none(), "a past reset is no longer upcoming");
         assert_eq!(find(panel, "omp.usage.label").unwrap().props()["text"], "2-hour");
         assert_eq!(find(panel, "omp.usage.pct").unwrap().props()["spans"][0]["t"], "~69%");
@@ -4174,6 +4506,7 @@ mod tests {
                 crate::usage::Window { seconds: 604_800, used: 91.0, resets_at: None },
             ],
             stale: false,
+            banked: None,
         });
         assert_eq!(next_countdown_change(&t, 4102444700), None);
         let v = view(&t, &Composer::default(), &info());
@@ -4238,6 +4571,88 @@ mod tests {
     }
 
     #[test]
+    fn every_account_has_a_row_with_its_quotas_and_banked_resets() {
+        use crate::accounts::{Account, Kind};
+        use crate::daemon::proto;
+        use crate::usage::{Banked, Quota, Window};
+        let now = crate::state::now();
+        let account = |id: &str, name: &str, kind| Account {
+            id: id.into(),
+            name: name.into(),
+            detail: None,
+            kind,
+            current: false,
+            limits: None,
+            why: None,
+        };
+        let limits = |used: f64, banked: Option<Banked>, age: u64| {
+            let windows = vec![Window { seconds: 18_000, used, resets_at: Some(4102444800) }];
+            proto::Limits::new(Quota { windows, banked }, now - age)
+        };
+        let stale = Some("read while a Codex sandbox runs".to_string());
+        let mut t = Transcript::default();
+        t.usage = true;
+        t.accounts = vec![
+            Account {
+                limits: Some(proto::Limits { stale, ..limits(20.0, None, 7300) }),
+                ..account("openai", "OpenAI", Kind::Subscription)
+            },
+            Account {
+                current: true,
+                limits: Some(limits(70.0, Some(Banked { count: 1, expires_at: Some(now + 7200) }), 60)),
+                ..account("anthropic", "Anthropic", Kind::Subscription)
+            },
+            Account {
+                why: Some("no Claude Code sandbox runs with this login".into()),
+                detail: Some("claude-work".into()),
+                ..account("anthropic:claude-work", "Anthropic", Kind::Subscription)
+            },
+            account("xai::key", "xAI", Kind::Connected),
+            Account { detail: Some("acme".into()), ..account("vertex", "Vertex AI", Kind::Vertex) },
+        ];
+        t.activity =
+            Some(Activity { vertex: activity::Day { cost: 12.5, requests: 40, tokens: 9 }, ..Default::default() });
+        /// Each row's name, what is under it, and its first quota or why it has none.
+        fn rows(t: &Transcript, info: &Info) -> Vec<(String, Vec<String>, String)> {
+            let v = view(t, &Composer::default(), info);
+            let quotas = find(region(&v, 2)[0].child_nodes(), "omp.usage.quotas").unwrap();
+            let text = |n: &Node<Msg>| n.props()["spans"][0]["t"].as_str().unwrap().to_string();
+            let row = |row: &Node<Msg>| {
+                let who = row.child_nodes()[0].child_nodes();
+                let quota = find(row.child_nodes(), "omp.usage.pct").or(find(row.child_nodes(), "omp.usage.none"));
+                let name = find(who, "omp.usage.provider.name").unwrap().props()["text"].as_str().unwrap().to_string();
+                (name, who[1..].iter().map(text).collect(), text(quota.unwrap()))
+            };
+            quotas.child_nodes()[1..].iter().map(row).collect()
+        }
+        let seen = rows(&t, &info());
+        let seen: Vec<(&str, Vec<&str>, &str)> = seen
+            .iter()
+            .map(|(name, under, quota)| (name.as_str(), under.iter().map(String::as_str).collect(), quota.as_str()))
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                ("Anthropic", vec!["in use", "1 reset banked"], "30%"),
+                ("OpenAI", vec!["read 2h ago"], "~80%"),
+                ("Anthropic", vec!["claude-work"], "Quotas: no Claude Code sandbox runs with this login"),
+                ("xAI", vec![], "Connected · sand reads no quotas of it"),
+                ("Vertex AI", vec!["acme"], "$12.50 at list prices · 40 requests in the last 30 days"),
+            ]
+        );
+
+        // What the agent said since is newer than what sandd read, and keeps the resets it has.
+        t.limits = Some(limits(75.0, Some(Banked { count: 2, expires_at: None }), 0).into());
+        let first = rows(&t, &info()).remove(0);
+        assert_eq!((first.1[1].as_str(), first.2.as_str()), ("2 resets banked", "25%"));
+
+        // On Vertex AI, that is the account in use.
+        let vertex = Info { vertex: true, ..info() };
+        let first = rows(&t, &vertex).remove(0);
+        assert_eq!((first.0.as_str(), first.1), ("Vertex AI", vec!["acme · in use".to_string()]));
+    }
+
+    #[test]
     fn the_usage_panel_draws_the_agents_activity_of_the_year() {
         use crate::activity::{Day, days_from_civil};
         let today = days_from_civil(2026, 12, 18); // a Friday
@@ -4246,7 +4661,8 @@ mod tests {
         let mut t = Transcript::default();
         t.usage = true;
         t.activity_updated_at = Some(crate::state::now() - 56);
-        t.activity = Some(Activity { today, days: vec![(busy, day(4.09, 119)), (today, day(0.23, 11))] });
+        t.activity =
+            Some(Activity { today, days: vec![(busy, day(4.09, 119)), (today, day(0.23, 11))], ..Default::default() });
         let v = view(&t, &Composer::default(), &info());
         let panel = &region(&v, 2)[0];
 
@@ -4408,9 +4824,12 @@ mod tests {
         let quiet = Info { verbose: false, ..info() };
         let v = view(&t, &Composer::default(), &quiet);
         assert!(find(region(&v, 0), "sand.setup").is_none());
-        // The card sits in the header then, with no room between them.
-        let header = &v.regions()[0].unwrap().child_nodes()[0];
-        assert_eq!(header.child_nodes().last().unwrap().props()["role"], "omp.welcome");
+        // The card holds the header then, and is all of the transcript: the
+        // opening Tern centers a floating composer in.
+        let main = v.regions()[0].unwrap().child_nodes();
+        assert_eq!(main.len(), 2, "the card and the spacer under it");
+        assert_eq!(main[0].props()["role"], "omp.welcome");
+        assert_eq!(main[0].child_nodes()[0].props()["role"], "sand.header");
         // Unless setup failed.
         t.setup.log(Line::Error("`sbx run` failed".into()), now);
         let v = view(&t, &Composer::default(), &quiet);
@@ -4628,33 +5047,28 @@ mod tests {
                 "sand.composer.usage",
                 "sand.composer.send"
             ],
-            "started elsewhere: sand's own directory and branch, then the sandbox and MCP"
+            "started elsewhere: sand's own directory and branch, then the sandbox"
         );
         assert_eq!(bar.props()["hostChips"], json!([]), "Tern's chips would name the pane's directory");
         let at = |role: &str| find(bar.child_nodes(), role).unwrap();
         let extras: Vec<&str> =
             at("sand.composer.where").child_nodes().iter().map(|n| n.props()["role"].as_str().unwrap()).collect();
-        assert_eq!(extras, ["sand.composer.sandbox", "sand.composer.mcp"], "after Tern's chips, as omp's extras");
+        assert_eq!(extras, ["sand.composer.sandbox"], "after Tern's chips, as omp's extras");
         assert_eq!(at("sand.composer.where").props()["composerPart"], "extras");
         assert_eq!(at("sand.composer.fact").child_nodes()[1].props()["text"], "~/src/app");
         let branch = at("sand.composer.branch");
         assert_eq!(branch.child_nodes()[1].props()["text"], "main");
         assert!(branch.child_nodes()[1].props().get("tone").is_none(), "the branch is neutral, as omp's");
-        // The sandbox: its icon alone, and in its menu its name, the API and the mounts.
+        // The sandbox: its icon alone, and in its menu its name, the API, the MCP servers and the mounts.
         let sandbox = at("sand.composer.sandbox").props();
         assert_eq!((sandbox["icon"].as_str(), sandbox.get("text")), (Some("box"), None));
-        assert_eq!(sandbox["tone"], "accent");
+        assert_eq!(sandbox["tone"], "warning", "github waits for its sign-in");
         let labels: Vec<&str> =
             sandbox["items"].as_array().unwrap().iter().filter_map(|i| i["label"].as_str()).collect();
-        assert_eq!(labels, ["claude-app", "API", "/src/app (rw)  [primary workspace]"]);
+        assert_eq!(labels, ["claude-app", "API", "github", "sand", "/src/app (rw)  [primary workspace]"]);
         assert_eq!(sandbox["items"][2]["detail"], "reachable · api.anthropic.com");
-        let mcp = at("sand.composer.mcp").props();
-        assert_eq!(
-            (mcp["text"].as_str(), mcp["icon"].as_str(), mcp["tone"].as_str()),
-            (Some("MCP 1 ⚠"), Some("plug"), Some("warning"))
-        );
-        assert_eq!(mcp["items"][1]["label"], "github");
-        assert_eq!(mcp["items"][1]["detail"], "needs authorization: sbx mcp auth github");
+        assert_eq!(sandbox["items"][4]["detail"], "needs authorization: sbx mcp auth github");
+        assert_eq!(sandbox["items"][5]["detail"], "connected");
         let usage = find(dock, "sand.composer.usage").unwrap().props();
         assert_eq!(usage["spans"][0]["t"], "$0.04");
         assert_eq!(usage["spend"], json!({"paid": 0.04, "subscription": 0.0}), "no limits: the API pays");
@@ -4727,19 +5141,40 @@ mod tests {
                 {"value":"gpt","name":"GPT","description":"Complex coding"}]}]},
             {"id":"effort","currentValue":"medium","options":[
                 {"value":"low"},{"value":"medium"},{"value":"high"}]}]));
-        t.model_menu = Some(super::super::model::ModelMenu { query: String::new(), active: 1 });
+        t.model_menu = Some(super::super::model::ModelMenu {
+            query: String::new(),
+            active: 0,
+            tab: Tab::Provider("provider:openai".into()),
+        });
         let v = view(&t, &Composer::default(), &info());
         let panel = region(&v, 2);
         assert_eq!(panel[0].props()["anchor"], json!({"node":"dock.composer.bar.model","side":"above"}));
         let list = find(panel, "sand.models.list").unwrap();
-        assert_eq!(list.props()["selected"], "layer.models.body.list.m1");
+        assert_eq!(list.props()["selected"], "layer.models.frame.body.list.m0");
+        // The tab's models alone, though the model in use is another provider's.
         let rows = list.child_nodes();
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].props().get("value").is_none());
+        assert_eq!(rows[0].props()["icon"], "provider:openai");
+        assert_eq!(rows[0].props()["detail"], "Complex coding");
+        let tabs = find(panel, "sand.models.tabs").unwrap().child_nodes();
+        let shown: Vec<_> = tabs
+            .iter()
+            .map(|tab| (tab.child_nodes()[0].props()["name"].as_str().unwrap(), tab.props().get("tone").is_some()))
+            .collect();
+        assert_eq!(shown, [("star", false), ("provider:anthropic", false), ("provider:openai", true)]);
+
+        t.model_menu.as_mut().unwrap().tab = Tab::Provider("provider:anthropic".into());
+        t.preferences.default = t.as_default("claude");
+        let v = view(&t, &Composer::default(), &info());
+        let panel = region(&v, 2);
+        let rows = find(panel, "sand.models.list").unwrap().child_nodes();
         assert_eq!(rows[0].props()["icon"], "provider:anthropic");
         assert_eq!(rows[0].props()["detail"], "Everyday work");
-        assert!(rows[0].props()["value"].to_string().contains('✓'));
-        assert!(rows[1].props().get("value").is_none());
-        assert_eq!(rows[1].props()["icon"], "provider:openai");
-        assert_eq!(rows[1].props()["detail"], "Complex coding");
+        let value = rows[0].props()["value"].to_string();
+        assert!(value.contains('✓') && value.contains("Default"));
+        let default = find(panel, "sand.models.default").unwrap().child_nodes();
+        assert_eq!(default[0].props()["text"], "Default: Sonnet · medium");
         let slider = find(panel, "sand.models.slider").unwrap().props();
         assert_eq!((slider["value"].as_f64(), slider["max"].as_f64()), (Some(1.0), Some(2.0)));
         t.model_menu.as_mut().unwrap().query = "gpt".into();
@@ -5016,7 +5451,7 @@ mod tests {
         assert_eq!(props["actions"][1]["disabled"], true, "nothing to resume");
 
         // Each session leads with its last model's logo; another harness's says whose
-        // it is, and can be continued here or in its own harness.
+        // it is, and resumes in its own harness or switches to this one.
         let mut theirs = entry("0199aaaa", "Fix the login", "/w", "2026-11-02T11:30:00Z");
         theirs.harness = Some("codex".into());
         theirs.model = Some("astra".into());
@@ -5028,7 +5463,7 @@ mod tests {
         let props = region(&v, 2)[0].props().clone();
         let items = props["items"].as_array().unwrap();
         assert_eq!(items[0]["icon"], "provider:openai");
-        assert_eq!(items[0]["badges"], json!([{"text": "Codex"}]));
+        assert!(items[0].get("badges").is_none());
         assert_eq!(items[0]["facts"]["model"], "astra");
         assert_eq!(items[1]["icon"], "provider:anthropic");
         assert!(items[1].get("badges").is_none());
@@ -5040,7 +5475,7 @@ mod tests {
             .iter()
             .map(|a| (a["id"].as_str().unwrap(), a["label"].as_str().unwrap()))
             .collect();
-        assert_eq!(labels, [("close", "Close"), ("switch", "Switch to Codex"), ("resume", "Continue in Claude Code")]);
+        assert_eq!(labels, [("close", "Close"), ("switch", "Switch to Claude Code"), ("resume", "Resume")]);
         t.picker.as_mut().unwrap().selected = 1;
         let v = view(&t, &Composer::default(), &info());
         let ids: Vec<String> = region(&v, 2)[0].props()["actions"]
@@ -5108,20 +5543,25 @@ mod tests {
     }
 
     #[test]
-    fn the_welcome_offers_the_last_session_and_starters() {
+    fn the_welcome_offers_the_last_session_and_the_others() {
         let mut t = Transcript::default();
         t.turn = Turn::Idle;
         t.last_session = Some(super::super::model::SessionEntry {
             id: "S9".into(),
             title: Some("Fix the build".into()),
+            model: Some("gpt-6".into()),
             ..Default::default()
         });
         let v = view(&t, &Composer::default(), &info());
         let starters = find(v.regions()[0].unwrap().child_nodes(), "agent.starters").unwrap();
-        let labels: Vec<&str> = starters.child_nodes().iter().map(|b| b.props()["text"].as_str().unwrap()).collect();
-        assert_eq!(labels[0], "Continue “Fix the build”");
-        assert_eq!(labels.len(), 1 + SUGGESTIONS.len());
-        assert_eq!(thousands(1_234_567), "1,234,567");
+        let buttons = starters.child_nodes();
+        let labels: Vec<&str> = buttons.iter().map(|b| b.props()["text"].as_str().unwrap()).collect();
+        assert_eq!(labels, ["Continue “Fix the build”", "All sessions"]);
+        assert_eq!(buttons[0].props()["icon"], "provider:openai");
+
+        t.last_session = None;
+        let v = view(&t, &Composer::default(), &info());
+        assert!(find(v.regions()[0].unwrap().child_nodes(), "agent.starters").is_none());
     }
 
     #[test]
@@ -5269,18 +5709,39 @@ mod tests {
     }
 
     #[test]
-    fn the_mcp_menu_shows_the_worst_state() {
-        let server = |name: &str, state| McpStatus { name: name.into(), state };
-        let ok = mcp_menu(&[server("a", McpState::Ok), server("b", McpState::Ok)]);
-        assert_eq!((ok.props()["text"].as_str(), ok.props()["tone"].as_str()), (Some("MCP 2 ✓"), Some("success")));
-        assert_eq!(ok.props()["icon"], "plug");
-        let failed = mcp_menu(&[server("a", McpState::NeedsAuth), server("b", McpState::Error)]);
-        assert_eq!(
-            (failed.props()["text"].as_str(), failed.props()["tone"].as_str()),
-            (Some("MCP 2 ✗"), Some("error"))
-        );
-        assert_eq!(failed.props()["items"][2]["danger"], true);
-        assert_eq!(mcp_menu(&[]).kind(), "row");
+    fn the_sandbox_menu_shows_each_mcp_server() {
+        let mut t = Transcript::default();
+        t.turn = Turn::Idle;
+        let t = t;
+        // The icon's tone, and the icon and detail of each MCP row.
+        let shown = |info: &Info| -> (String, Vec<(String, String)>) {
+            let props = sandbox_menu(&t, info).props().clone();
+            let items = props["items"].as_array().unwrap().iter();
+            let rows = items.filter(|i| i["id"].as_str().is_some_and(|id| id.contains("mcp.")));
+            let text = |v: &Value| v.as_str().unwrap_or_default().to_string();
+            (text(&props["tone"]), rows.map(|i| (text(&i["icon"]), text(&i["detail"]))).collect())
+        };
+        let with =
+            |state| Info { mcp: Vec::new(), agent_mcp: vec![Server { name: "gateway".into(), state }], ..info() };
+        for (state, tone, icon, detail) in [
+            (ServerState::Connected, "accent", "check", "connected"),
+            (ServerState::Connecting, "accent", "clock", "connecting"),
+            (ServerState::NeedsAuth, "accent", "warn", "needs authorization"),
+            (ServerState::Failed, "warning", "x-circle", "failed"),
+            (ServerState::Disabled, "accent", "minus", "disabled"),
+            (ServerState::Unreported, "accent", "help", "attached; the agent does not report its state"),
+        ] {
+            assert_eq!(shown(&with(state)), (tone.to_string(), vec![(icon.to_string(), detail.to_string())]));
+        }
+        // None yet, and none at all.
+        for (mcp_awaited, label) in
+            [(true, "The agent's servers show after your first message"), (false, "No MCP servers")]
+        {
+            let info = Info { mcp: Vec::new(), agent_mcp: Vec::new(), mcp_awaited, ..info() };
+            let menu = sandbox_menu(&t, &info);
+            let items = menu.props()["items"].as_array().unwrap();
+            assert!(items.iter().any(|i| i["label"] == label && i["id"] == "mcp.none"), "{items:?}");
+        }
     }
 
     #[test]

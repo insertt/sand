@@ -16,12 +16,14 @@ use crate::acp::PathMap;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Call {
     Initialize,
+    Options,
     NewSession,
     Prompt,
     SetMode,
     SetModel,
     SetConfig,
     ListSessions,
+    RecentSessions,
     LoadSession,
     ResumeSession,
     ForkSession,
@@ -31,12 +33,13 @@ impl Call {
     fn method(self) -> &'static str {
         match self {
             Self::Initialize => "initialize",
+            Self::Options => "session/options",
             Self::NewSession => "session/new",
             Self::Prompt => "session/prompt",
             Self::SetMode => "session/set_mode",
             Self::SetModel => "session/set_model",
             Self::SetConfig => "session/set_config_option",
-            Self::ListSessions => "session/list",
+            Self::ListSessions | Self::RecentSessions => "session/list",
             Self::LoadSession => "session/load",
             Self::ResumeSession => "session/resume",
             Self::ForkSession => "session/fork",
@@ -48,7 +51,9 @@ impl Call {
 #[derive(Debug, PartialEq)]
 pub enum Incoming {
     /// `session/update`: its `update`.
-    Update(Value),
+    Update(Option<String>, Value),
+    /// The MCP servers Claude Code reports as it starts a turn (see [`Client::learn`]).
+    Servers(Option<String>, Value),
     /// `session/request_permission`, to answer with [`Client::respond`].
     Permission { id: Value, params: Value },
     /// Any other request: sand answers that it has no such method.
@@ -76,7 +81,15 @@ pub fn parse(line: &str) -> Option<Incoming> {
     let method = message["method"].as_str();
     let id = message.get("id").filter(|id| !id.is_null());
     match (method, id) {
-        (Some("session/update"), None) => Some(Incoming::Update(message["params"]["update"].clone())),
+        (Some("session/update"), None) => Some(Incoming::Update(
+            message["params"]["sessionId"].as_str().map(String::from),
+            message["params"]["update"].clone(),
+        )),
+        (Some("_claude/sdkMessage"), None) => {
+            let params = &message["params"];
+            let servers = params["message"].get("mcp_servers")?;
+            Some(Incoming::Servers(params["sessionId"].as_str().map(String::from), servers.clone()))
+        }
         (Some(_), None) => None,
         (Some("session/request_permission"), Some(id)) => {
             Some(Incoming::Permission { id: id.clone(), params: message["params"].clone() })
@@ -130,6 +143,9 @@ pub struct Client {
     pub servers: Value,
     /// Whether the agent takes a `systemPrompt` to append sand's instructions with.
     pub system_prompt: bool,
+    /// Whether the agent can be asked to report its MCP servers.
+    pub reports_servers: bool,
+    pub history: Option<String>,
     /// Whether the agent's own sand mod registers sand's tools and their guidance,
     /// so that the `sand-acp` server would only repeat them.
     pub mod_tools: bool,
@@ -155,6 +171,8 @@ impl Client {
             calls: HashMap::new(),
             servers: json!([]),
             system_prompt: false,
+            reports_servers: false,
+            history: None,
             mod_tools: false,
         }
     }
@@ -200,17 +218,42 @@ impl Client {
             Call::Initialize,
             json!({
                 "protocolVersion": 1,
-                "clientCapabilities": {"fs": {"readTextFile": false, "writeTextFile": false}, "terminal": false},
+                "clientCapabilities": {
+                    "fs": {"readTextFile": false, "writeTextFile": false},
+                    "terminal": false,
+                    // Each subagent's work comes as a session of its own (`Transcript::route`).
+                    "subagents": {},
+                },
                 "clientInfo": {"name": "sand", "version": env!("CARGO_PKG_VERSION")},
             }),
         )
+    }
+
+    /// Takes what matters here of the agent's answer to `initialize`.
+    pub fn learn(&mut self, init: &Value) {
+        self.system_prompt = !init["agentCapabilities"]["sessionCapabilities"]["systemPrompt"].is_null();
+        // ACP has no MCP status. Claude Code's adapter can forward the message
+        // that carries it; no capability says so, so go by its name.
+        self.reports_servers =
+            init["agentInfo"]["name"].as_str().is_some_and(|name| name.ends_with("claude-agent-acp"));
+    }
+
+    /// The names of the MCP servers sand gives a session.
+    pub fn attached(&self) -> Vec<String> {
+        let params = self.session("", json!({}));
+        let servers = params["mcpServers"].as_array().into_iter().flatten();
+        servers.filter_map(|s| s["name"].as_str().map(String::from)).collect()
     }
 
     /// The params of a session to open in `cwd`, with `fields` and sand's instructions.
     fn session(&self, cwd: &str, fields: Value) -> Value {
         let mut params = json!({"cwd": cwd, "mcpServers": self.servers});
         if self.system_prompt {
-            let text = format!("{INSTRUCTIONS}\n\n{IMAGE_INSTRUCTIONS}");
+            let mut text = format!("{INSTRUCTIONS}\n\n{IMAGE_INSTRUCTIONS}");
+            if let Some(history) = &self.history {
+                text.push_str("\n\n");
+                text.push_str(history);
+            }
             params["systemPrompt"] = json!({"mode": "append", "content": [{"type": "text", "text": text}]});
             // The mod already gives the agent these tools and their guidance; a
             // second copy costs context on every turn. Without a system prompt
@@ -229,10 +272,18 @@ impl Client {
                 }
             }
         }
+        if self.reports_servers {
+            params["_meta"] = json!({"claudeCode": {"emitRawSDKMessages": [{"type": "system", "subtype": "init"}]}});
+        }
         if let (Some(params), Value::Object(fields)) = (params.as_object_mut(), fields) {
             params.extend(fields);
         }
         params
+    }
+
+    pub fn new_with_model(&mut self, cwd: &str, config: &str, value: &str) -> io::Result<()> {
+        let params = self.session(cwd, json!({"configOptions":[{"configId":config,"value":value}]}));
+        self.request(Call::NewSession, params)
     }
 
     pub fn new_session(&mut self, cwd: &str) -> io::Result<()> {
@@ -323,7 +374,7 @@ mod tests {
     #[test]
     fn messages_are_told_apart() {
         let update = r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"plan"}}}"#;
-        assert_eq!(parse(update), Some(Incoming::Update(json!({"sessionUpdate": "plan"}))));
+        assert_eq!(parse(update), Some(Incoming::Update(Some("s".into()), json!({"sessionUpdate": "plan"}))));
         let ask = r#"{"jsonrpc":"2.0","id":"a1","method":"session/request_permission","params":{"options":[]}}"#;
         assert_eq!(parse(ask), Some(Incoming::Permission { id: json!("a1"), params: json!({"options": []}) }));
         let read = r#"{"jsonrpc":"2.0","id":3,"method":"fs/read_text_file","params":{}}"#;
@@ -337,6 +388,8 @@ mod tests {
             Some(Incoming::Response { id: 2, result: Err("Authentication required".into()) })
         );
         assert_eq!(parse("npm WARN deprecated"), None);
+        let init = r#"{"jsonrpc":"2.0","method":"_claude/sdkMessage","params":{"sessionId":"s","message":{"type":"system","subtype":"init","mcp_servers":[]}}}"#;
+        assert_eq!(parse(init), Some(Incoming::Servers(Some("s".into()), json!([]))));
         assert_eq!(parse(r#"{"jsonrpc":"2.0","method":"other/notification"}"#), None);
     }
 
@@ -365,6 +418,7 @@ mod tests {
         let lines: Vec<Value> = text.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
         assert_eq!(lines[0]["method"], "initialize");
         assert_eq!(lines[0]["params"]["clientCapabilities"]["terminal"], false);
+        assert!(lines[0]["params"]["clientCapabilities"]["subagents"].is_object());
         assert_eq!((lines[1]["id"].clone(), lines[1]["params"]["cwd"].clone()), (json!(2), json!("/w")));
         assert_eq!(
             lines[2],
@@ -400,6 +454,25 @@ mod tests {
         assert_eq!(client.session("/w", json!({}))["mcpServers"], json!([{"name": "other"}]));
         client.mod_tools = false;
         assert_eq!(client.session("/w", json!({}))["mcpServers"], client.servers);
+    }
+
+    #[test]
+    fn only_claude_codes_adapter_is_asked_to_report_its_servers() {
+        let mut client = Client::new(Box::new(Shared::default()), None);
+        client.servers = json!([crate::network::mcp_server("/home/agent")]);
+        client.mod_tools = true;
+        client.learn(&json!({"agentInfo": {"name": "@agentclientprotocol/codex-acp"}}));
+        assert!(client.session("/w", json!({})).get("_meta").is_none());
+        assert_eq!(client.attached(), ["sand-acp"]);
+        client.learn(&json!({
+            "agentInfo": {"name": "@agentclientprotocol/claude-agent-acp"},
+            "agentCapabilities": {"sessionCapabilities": {"systemPrompt": {}}},
+        }));
+        assert_eq!(
+            client.session("/w", json!({}))["_meta"]["claudeCode"]["emitRawSDKMessages"],
+            json!([{"type": "system", "subtype": "init"}])
+        );
+        assert!(client.attached().is_empty(), "the mod gives the tools instead");
     }
 
     #[test]

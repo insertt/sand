@@ -23,7 +23,9 @@ mod files;
 mod git;
 mod images;
 mod model;
+pub mod models;
 pub mod prompts;
+mod servers;
 mod settings;
 mod view;
 
@@ -54,6 +56,8 @@ const OPT_OUT: &str = "SAND_TERN_NATIVE";
 
 /// What setup tells the surface thread.
 pub enum Command {
+    /// Discard late approvals and status reports after changing sandboxes.
+    Scoped(std::sync::Weak<()>, Box<Command>),
     Log(Line),
     /// A question; the answer (`None`: abort) goes to `reply`.
     Ask {
@@ -89,7 +93,14 @@ pub enum Command {
     /// listed for an `@` mention, and the host directories it mounts.
     Above(String, Vec<String>, Vec<PathBuf>),
     /// The sessions of every harness, found for the session picker.
-    Discovered(Vec<crate::transcript::Session>),
+    Discovered(Vec<model::SessionEntry>, Vec<crate::transcript::Session>),
+    Recent(Option<String>, Vec<model::SessionEntry>, Vec<crate::transcript::Session>),
+    /// The sessions of every harness, found for `/resume <id>` (the id).
+    ResumeId(String, Vec<crate::transcript::Session>),
+    Models(Result<(Box<driver::Candidate>, model::ConfigOption), String>),
+    Switched(Result<Box<driver::Candidate>, String>),
+    /// A session opened in its own harness, ready to show.
+    Reopened(Result<Box<driver::Reopened>, String>),
     /// Talk to this agent (tests stand one in for `sbx exec`).
     #[cfg(test)]
     Agent(client::Client, Receiver<client::Incoming>),
@@ -98,8 +109,10 @@ pub enum Command {
 /// What the status shows, as it changes.
 pub enum Update {
     Api(ApiState),
-    /// The subscription's limits, as the provider reports them to the host.
+    /// The limits of the login the agent uses, as the provider reports them.
     Limits(Limits),
+    /// Every account, with the limits of those that have any.
+    Accounts(Vec<crate::accounts::Account>),
     /// The agents' activity, as sandd read it from every sandbox's history.
     Activity(crate::activity::Activity),
     Mcp(Vec<McpStatus>),
@@ -133,17 +146,12 @@ pub struct ChatSpec {
     pub servers: serde_json::Value,
     /// The primary workspace on the host, for the git branch.
     pub workspace: Option<PathBuf>,
+    pub mode: crate::mounts::Mode,
     /// The host directories the sandbox mounts now, for `@` mentions above the workspace.
     pub mounts: Mounts,
-    /// Tells sandd, which asks for the subscription limits, that a turn ended.
-    pub usage_poke: Option<Box<dyn Fn() + Send>>,
-    /// Asks sandd for the agents' activity, which comes as an `Update`.
-    pub activity_ask: Option<Box<dyn Fn() + Send>>,
-    /// Sent as soon as the session is ready: what continues a session of another harness (`--from`).
-    pub first_prompt: Option<String>,
-    /// A session of this agent to resume instead of starting one (`--from` with its own harness), and its
-    /// title; `first_prompt` carries it over from its transcript should the agent not resume it.
-    pub resume: Option<(String, Option<String>)>,
+    /// Start provider-specific services only once the connection is committed.
+    pub activate: Box<dyn FnOnce() -> crate::session::Services + Send>,
+    pub from: Option<crate::transcript::Session>,
     /// The sessions of the other harnesses, for the session picker.
     pub others: Option<Others>,
 }
@@ -158,36 +166,42 @@ pub struct Others {
     pub sandbox_home: String,
 }
 
-/// A session the person chose to continue in its own harness: the chat ends
-/// and sand starts again with that harness (see [`switch_requested`]).
+/// Where a chat that moved to another harness ended, for sand to start there again.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Switch {
+pub struct Place {
     pub harness: String,
-    /// The sandbox whose history holds the session; `None` for one on the host.
-    pub sandbox: Option<String>,
-    pub session: String,
-    /// The primary workspace on the host, where sand starts again.
+    pub sandbox: String,
+    /// The conversation (`codex:<id>`); `None` before anything was said.
+    pub session: Option<String>,
+    /// The primary workspace on the host.
     pub workspace: Option<PathBuf>,
 }
 
-static SWITCH: Mutex<Option<Switch>> = Mutex::new(None);
-
-fn request_switch(switch: Switch) {
-    *SWITCH.lock().unwrap_or_else(PoisonError::into_inner) = Some(switch);
+impl Place {
+    /// The command line that opens it: the sandbox as it is, without questions.
+    pub fn args(&self) -> Vec<String> {
+        let mut args = vec![self.harness.clone(), "--name".into(), self.sandbox.clone()];
+        args.extend(["--resume".to_string(), "--native".to_string()]);
+        args.extend(self.session.iter().flat_map(|s| ["--from".to_string(), s.clone()]));
+        args
+    }
 }
 
-/// The harness the person chose to switch to, once the chat has ended.
-pub fn switch_requested() -> Option<Switch> {
-    SWITCH.lock().unwrap_or_else(PoisonError::into_inner).take()
+static MOVED: Mutex<Option<Place>> = Mutex::new(None);
+
+/// Where the chat ended, if that is not the harness sand was started with.
+pub fn moved_to() -> Option<Place> {
+    MOVED.lock().unwrap_or_else(PoisonError::into_inner).clone()
 }
 
 /// Reads the host directories a sandbox mounts, as they are at the time.
 pub type Mounts = Arc<dyn Fn() -> Vec<PathBuf> + Send + Sync>;
 
 struct Host {
+    services: Arc<()>,
     tx: Sender<Command>,
     waker: Waker,
-    thread: JoinHandle<Result<i32>>,
+    thread: Option<JoinHandle<Result<i32>>>,
     /// Everything setup logged, to print it again once the surface is gone.
     lines: Arc<Mutex<Vec<Line>>>,
 }
@@ -260,7 +274,7 @@ pub fn start(info: Info) -> bool {
             waker.wake();
         })));
     }
-    *host() = Some(Host { tx, waker, thread, lines });
+    *host() = Some(Host { tx, waker, thread: Some(thread), lines, services: Arc::new(()) });
     true
 }
 
@@ -336,6 +350,9 @@ fn surface(
     let _ = ready.send(Some(waker.clone()));
     let mut driver = Driver::new(info, tx, Some(waker));
     let code = driver.run(&mut session, sf, &rx);
+    // They end once the surface is gone, so that what they log reaches the terminal.
+    *ENDED.lock().unwrap_or_else(PoisonError::into_inner) = driver.services.take();
+    *MOVED.lock().unwrap_or_else(PoisonError::into_inner) = driver.moved_to();
     let closed = session.close();
     if driver.interrupted {
         log::set_sink(None);
@@ -352,6 +369,23 @@ fn surface(
     Ok(code)
 }
 
+fn service_sender() -> Option<impl Fn(Command) -> bool + Clone + Send + 'static> {
+    let host = host();
+    let host = host.as_ref()?;
+    let (tx, waker, scope) = (host.tx.clone(), host.waker.clone(), Arc::downgrade(&host.services));
+    Some(move |command| {
+        let sent = scope.upgrade().is_some() && tx.send(Command::Scoped(scope.clone(), Box::new(command))).is_ok();
+        waker.wake();
+        sent
+    })
+}
+
+fn retire_services() {
+    if let Some(host) = host().as_mut() {
+        host.services = Arc::new(());
+    }
+}
+
 /// How long a question to the person waits before it counts as declined.
 const CONFIRM_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
 
@@ -359,16 +393,7 @@ const CONFIRM_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300)
 /// cards there instead of host dialogs, and sbx's pending network approvals
 /// show there with their options. `None` without a native surface.
 pub fn bridge_hooks() -> Option<crate::network::Hooks> {
-    let (tx, waker) = {
-        let host = host();
-        let host = host.as_ref()?;
-        (host.tx.clone(), host.waker.clone())
-    };
-    let send = move |command: Command| {
-        let sent = tx.send(command).is_ok();
-        waker.wake();
-        sent
-    };
+    let send = service_sender()?;
     let (answers_tx, answers) = mpsc::channel();
     if !send(Command::Approvals(answers_tx)) {
         return None;
@@ -390,16 +415,10 @@ pub fn bridge_hooks() -> Option<crate::network::Hooks> {
 pub fn confirm_hook() -> Option<crate::network::Confirm> {
     use crate::network::Answer;
 
-    let (tx, waker) = {
-        let host = host();
-        let host = host.as_ref()?;
-        (host.tx.clone(), host.waker.clone())
-    };
+    let send = service_sender()?;
     Some(Box::new(move |question: &str| {
         let (reply, answer) = mpsc::channel();
-        let sent = tx.send(Command::Confirm { ask: question.into(), reply }).is_ok();
-        waker.wake();
-        if !sent {
+        if !send(Command::Confirm { ask: question.into(), reply }) {
             return Answer::Unavailable("the native session has ended".to_string());
         }
         match answer.recv_timeout(CONFIRM_TIMEOUT) {
@@ -417,16 +436,7 @@ pub fn confirm_hook() -> Option<crate::network::Confirm> {
 /// cards there, the download shows in the status, and a restart ends the
 /// chat. `None` without a native surface.
 pub fn update_ui() -> Option<crate::update::Ui> {
-    let (tx, waker) = {
-        let host = host();
-        let host = host.as_ref()?;
-        (host.tx.clone(), host.waker.clone())
-    };
-    let send = move |command: Command| {
-        let sent = tx.send(command).is_ok();
-        waker.wake();
-        sent
-    };
+    let send = service_sender()?;
     let (ask, status) = (send.clone(), send.clone());
     Some(crate::update::Ui {
         ask: Box::new(move |question, yes, no| {
@@ -448,7 +458,7 @@ pub fn update_ui() -> Option<crate::update::Ui> {
 
 /// Whether a native surface shows the session (setup has not handed it over yet).
 pub fn active() -> bool {
-    host().is_some()
+    host().as_ref().is_some_and(|h| h.thread.is_some())
 }
 
 /// Asks `question` on the native surface: `Some(answer)` when it is active,
@@ -473,27 +483,35 @@ pub fn update(update: Update) -> bool {
 /// A way to show updates that keeps working once the chat has started, for
 /// work that ends after setup hands over. `None` without a native surface.
 pub fn updates() -> Option<impl Fn(Update) -> bool + Send + 'static> {
-    let (tx, waker) = {
-        let host = host();
-        let host = host.as_ref()?;
-        (host.tx.clone(), host.waker.clone())
-    };
-    Some(move |update: Update| {
-        let sent = tx.send(Command::Update(update)).is_ok();
-        waker.wake();
-        sent
-    })
+    let send = service_sender()?;
+    Some(move |update| send(Command::Update(update)))
 }
 
 /// Starts the chat on the native surface and waits for it to end; `None`
 /// when there is no native surface. Answers the exit code.
 pub fn chat(spec: ChatSpec) -> Option<Result<i32>> {
-    let host = host().take()?;
-    host.send(Command::Chat(Box::new(spec)));
-    let result = host.thread.join().map_err(|_| anyhow!("the native session failed")).and_then(|r| r);
+    // Retain the output channel so another sandbox can bind its own bridge
+    // and usage subscriptions without taking ownership of the surface.
+    let thread = {
+        let mut guard = host();
+        let host = guard.as_mut()?;
+        host.send(Command::Chat(Box::new(spec)));
+        host.thread.take()?
+    };
+    let result = thread.join().map_err(|_| anyhow!("the native session failed")).and_then(|r| r);
+    host().take();
     log::set_sink(None);
+    // The session's services end here: their summary shows in the terminal.
+    drop(ENDED.lock().unwrap_or_else(PoisonError::into_inner).take());
+    if let Ok(code) = &result {
+        log::step(format!("Session ended (exit code {code})"));
+    }
     Some(result)
 }
+
+/// The services of the provider the chat ended with, for [`chat`] to end
+/// once the surface is gone.
+static ENDED: Mutex<Option<crate::session::Services>> = Mutex::new(None);
 
 /// Finish setup without a chat. A successfully displayed failure replaces
 /// terminal replay. If the surface disappeared, keep the stderr fallback.
@@ -501,7 +519,7 @@ pub fn shutdown(error: Option<&str>) -> bool {
     let Some(host) = host().take() else { return false };
     log::set_sink(None);
     let sent = host.send(error.map_or(Command::Close, |text| Command::Failed(text.into())));
-    let shown = matches!(host.thread.join(), Ok(Ok(1)));
+    let shown = matches!(host.thread.map(|t| t.join()), Some(Ok(Ok(1))));
     if error.is_some() && sent && shown {
         return true;
     }
@@ -773,12 +791,12 @@ mod tests {
                 ),
                 after(
                     "sand.models.slider",
-                    event(json!({"ev":"change","sf":"s1","id":"layer.models.body.reasoning.slider","value":0})),
+                    event(json!({"ev":"change","sf":"s1","id":"layer.models.frame.body.reasoning.slider","value":0})),
                 ),
                 after(
                     r#""level":"low""#,
                     event(
-                        json!({"ev":"select","sf":"s1","id":"layer.models.body.list","item":"layer.models.body.list.m1"}),
+                        json!({"ev":"select","sf":"s1","id":"layer.models.frame.body.list","item":"layer.models.frame.body.list.m1"}),
                     ),
                 ),
                 after("Haiku 5.5", "hi\r"),

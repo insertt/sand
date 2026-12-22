@@ -1,51 +1,96 @@
-//! Host-side quota providers. Only window durations, percentages and reset times reach the UI.
-use std::path::Path;
+//! Subscription quotas, asked through the sandboxes.
+//!
+//! sbx keeps each login on the host and its proxy adds it to the agent's
+//! requests; the sandbox itself holds a placeholder. So the quotas are asked
+//! from inside a sandbox of the provider's agent, with that
+//! placeholder: they are those of the login the agents use, which need not be
+//! the one the person's own Claude Code or Codex has on the host, and sand
+//! never touches a token.
+//!
+//! A sandbox's files are its agent's to change, so an answer can be made up:
+//! it is bounded, and only percentages, times and a count are taken from it.
+
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use ureq::Agent;
-use ureq::tls::{RootCerts, TlsConfig};
+
+use crate::args;
+use crate::sbx::Sbx;
 
 mod claude;
 mod codex;
 pub use claude::acp_window;
 
-/// A subscription to poll and cache. Protocols 1 and 2 only sent a Claude directory.
+/// A login to ask with: a provider's, as sbx has it for every sandbox or for
+/// one of them. (Protocols 1 to 3 sent a login directory of the host too,
+/// which is ignored.)
 #[derive(Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
 pub struct Source {
     #[serde(default)]
-    provider: Provider,
-    config_dir: String,
+    pub provider: Provider,
+    /// The sandbox sbx has a login of its own for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum Provider {
+pub enum Provider {
     #[default]
     Claude,
     Codex,
 }
 
-impl Source {
-    pub fn new(harness: &str, dir: &Path) -> Option<Self> {
-        let provider = match harness {
-            "claude" => Provider::Claude,
-            "codex" => Provider::Codex,
-            _ => return None,
-        };
-        Some(Self { provider, config_dir: dir.to_string_lossy().into_owned() })
+impl Provider {
+    pub const ALL: [Self; 2] = [Self::Claude, Self::Codex];
+
+    /// The sbx agent whose sandboxes hold this provider's login.
+    pub fn agent(self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::Codex => "codex",
+        }
     }
 
-    pub fn fetch(&self) -> Fetched {
-        let dir = Path::new(&self.config_dir);
-        match self.provider {
-            Provider::Claude => claude::fetch(dir),
-            Provider::Codex => codex::fetch(dir),
+    /// The sbx service the login is a secret of.
+    pub fn service(self) -> &'static str {
+        match self {
+            Self::Claude => "anthropic",
+            Self::Codex => "openai",
         }
     }
 }
+
+impl Source {
+    /// The login sandboxes of `agent` share, when it is one with quotas.
+    pub fn of(agent: &str) -> Option<Self> {
+        let provider = Provider::ALL.into_iter().find(|p| p.agent() == agent)?;
+        Some(Self { provider, sandbox: None })
+    }
+
+    /// Asks for the quotas from inside `sandbox`. `sbx exec` starts a stopped
+    /// one, so whether it may is the caller's to decide.
+    pub fn fetch(&self, sbx: &Sbx, sandbox: &str, managed: bool) -> Fetched {
+        let (script, parse): (&str, fn(&Value) -> Quota) = match self.provider {
+            Provider::Claude => (claude::SCRIPT, claude::parse),
+            Provider::Codex => (codex::SCRIPT, codex::parse),
+        };
+        let login = if managed { "sbx" } else { "local" };
+        let args = args!["exec", sandbox, "sh", "-c", script, "sand", login];
+        match sbx.capture_bounded(args, MAX_ANSWER, TIMEOUT) {
+            Ok(out) => fetched(&String::from_utf8_lossy(&out), parse),
+            Err(err) => Fetched::Failed(err.context(format!("asking from '{sandbox}'"))),
+        }
+    }
+}
+
+/// What the script prints in place of an answer without a subscription login.
+const NO_LOGIN: &str = "no-login";
+/// The scripts give curl 10 seconds; the rest is sbx's and Claude Code's.
+const TIMEOUT: Duration = Duration::from_secs(25);
+const MAX_ANSWER: usize = 1 << 20;
 
 pub type Windows = Vec<Window>;
 
@@ -64,67 +109,62 @@ impl Window {
     }
 }
 
+/// Resets of the limits the provider keeps for the person to use when they like.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Banked {
+    pub count: u64,
+    /// When the first of them is lost (unix seconds), when the provider says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<u64>,
+}
+
+/// What a provider reports of a subscription.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Quota {
+    pub windows: Windows,
+    pub banked: Option<Banked>,
+}
+
 /// What asking for the limits came to.
 #[derive(Debug)]
 pub enum Fetched {
-    Limits(Windows),
-    /// There is no login to ask with.
+    Quota(Quota),
+    /// There is no subscription login to ask with.
     NoLogin,
-    /// The login has expired or was rejected, for this reason.
-    Expired(anyhow::Error),
+    /// The login has expired or was rejected.
+    Expired,
     /// Asked too often: not again before this long (when the endpoint says).
     RateLimited(Option<Duration>),
     Failed(anyhow::Error),
 }
 
-const TIMEOUT: Duration = Duration::from_secs(8);
-fn fetched(answer: Result<Answer>) -> Fetched {
-    match answer {
-        Ok(Answer::Limits(limits)) => Fetched::Limits(limits),
-        Ok(Answer::Retry(retry)) => Fetched::RateLimited(retry),
-        Ok(Answer::Unauthorized) => Fetched::Expired(anyhow::anyhow!("the login was turned down")),
-        Err(err) => Fetched::Failed(err),
+/// Reads what a script printed: the answer, then a line with its status and
+/// `Retry-After`.
+fn fetched(out: &str, parse: fn(&Value) -> Quota) -> Fetched {
+    let out = out.trim_end();
+    if out == NO_LOGIN {
+        return Fetched::NoLogin;
+    }
+    let (body, status) = out.rsplit_once('\n').unwrap_or(("", out));
+    let mut status = status.split_whitespace();
+    match status.next() {
+        Some("200") => read(body, parse).map_or_else(Fetched::Failed, Fetched::Quota),
+        Some("401") => Fetched::Expired,
+        Some("429") => Fetched::RateLimited(status.next().and_then(retry_after)),
+        Some("000") => Fetched::Failed(anyhow!("the usage endpoint could not be reached")),
+        Some(code) if code.len() == 3 && code.bytes().all(|b| b.is_ascii_digit()) => {
+            Fetched::Failed(anyhow!("the usage endpoint answered {code}"))
+        }
+        _ => Fetched::Failed(anyhow!("the usage endpoint gave no answer (is curl in the sandbox?)")),
     }
 }
 
-/// What the usage endpoint answered.
-enum Answer {
-    Limits(Windows),
-    /// Asked too often: wait this long (when it says).
-    Retry(Option<Duration>),
-    /// The token was turned down (revoked, or expired early).
-    Unauthorized,
-}
-
-fn agent() -> Agent {
-    Agent::config_builder()
-        .timeout_global(Some(TIMEOUT))
-        .http_status_as_error(false)
-        .max_redirects(0)
-        .tls_config(TlsConfig::builder().root_certs(RootCerts::PlatformVerifier).build())
-        .build()
-        .into()
-}
-
-fn read_usage(response: &mut ureq::http::Response<ureq::Body>, parse: fn(&Value) -> Windows) -> Result<Answer> {
-    let status = response.status();
-    if status.as_u16() == 429 {
-        let retry = response.headers().get("retry-after").and_then(|v| v.to_str().ok()).and_then(retry_after);
-        return Ok(Answer::Retry(retry));
-    }
-    if status.as_u16() == 401 {
-        return Ok(Answer::Unauthorized);
-    }
-    if !status.is_success() {
-        bail!("the usage endpoint answered {status}");
-    }
-    let text = response.body_mut().read_to_string().context("reading the subscription usage")?;
-    let body: Value = serde_json::from_str(&text).context("reading the subscription usage")?;
-    let windows = parse(&body);
-    if windows.is_empty() {
+fn read(body: &str, parse: fn(&Value) -> Quota) -> Result<Quota> {
+    let quota = parse(&serde_json::from_str(body).context("reading the subscription usage")?);
+    if quota.windows.is_empty() {
         bail!("the usage endpoint reported no limits");
     }
-    Ok(Answer::Limits(windows))
+    Ok(quota)
 }
 
 /// A `Retry-After` given in seconds (the date form is not worth reading here).
@@ -135,6 +175,7 @@ fn retry_after(value: &str) -> Option<Duration> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
     fn windows_from_older_daemons_have_no_reset_time() {
         let window: Window = serde_json::from_str(r#"{"seconds":18000,"used":42}"#).unwrap();
@@ -142,8 +183,98 @@ mod tests {
     }
 
     #[test]
+    fn older_clients_name_a_host_directory_that_is_ignored() {
+        let source: Source = serde_json::from_str(r#"{"provider":"codex","config_dir":"/home/me/.codex"}"#).unwrap();
+        assert_eq!(Some(source), Source::of("codex"));
+        let source: Source = serde_json::from_str(r#"{"config_dir":"/home/me/.claude"}"#).unwrap();
+        assert_eq!(Some(source), Source::of("claude"));
+        assert_eq!(Source::of("opencode"), None);
+    }
+
+    #[test]
+    fn the_status_line_tells_what_an_answer_is() {
+        let fetch = |out: &str| fetched(out, codex::parse);
+        let body = r#"{"rate_limit":{"primary_window":{"used_percent":5,"limit_window_seconds":18000}}}"#;
+        assert!(matches!(fetch(&format!("{body}\n200 \n")), Fetched::Quota(q) if q.windows[0].used == 5.0));
+        assert!(matches!(fetch("no-login\n"), Fetched::NoLogin));
+        assert!(matches!(fetch("{}\n401 "), Fetched::Expired));
+        assert!(matches!(fetch("{}\n429 120"), Fetched::RateLimited(Some(wait)) if wait.as_secs() == 120));
+        // An older curl prints its format as it is.
+        assert!(matches!(fetch("{}\n429 %header{retry-after}"), Fetched::RateLimited(None)));
+        for out in ["{}\n200 ", "not json\n200 ", "\n000 ", "{}\n500 ", "", "sh: curl: not found"] {
+            assert!(matches!(fetch(out), Fetched::Failed(_)), "{out:?}: missing windows are not zero usage");
+        }
+    }
+
+    #[test]
     fn retry_after_is_read_in_seconds() {
         assert_eq!(retry_after(" 120 "), Some(Duration::from_secs(120)));
         assert_eq!(retry_after("Wed, 21 Oct 2026 07:28:00 GMT"), None);
+    }
+
+    /// Runs a provider's script with a stand-in for curl that prints its arguments.
+    #[cfg(unix)]
+    fn script(script: &str, home: &std::path::Path, mode: Option<&str>) -> String {
+        run_script(script, home, mode, "local")
+    }
+
+    #[cfg(unix)]
+    fn run_script(script: &str, home: &std::path::Path, mode: Option<&str>, login: &str) -> String {
+        use std::os::unix::fs::PermissionsExt;
+        let bin = home.join(".local/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        for (name, text) in [("curl", "printf '%s|' \"$@\"; echo"), ("claude", "echo '2.1.348 (Claude Code)'")] {
+            std::fs::write(bin.join(name), format!("#!/bin/sh\n{text}\n")).unwrap();
+            std::fs::set_permissions(bin.join(name), PermissionsExt::from_mode(0o755)).unwrap();
+        }
+        let mut command = std::process::Command::new("sh");
+        command
+            .args(["-c", script, "sand", login])
+            .env("HOME", home)
+            .env_remove("CLAUDE_CONFIG_DIR")
+            .env_remove("CODEX_HOME");
+        match mode {
+            Some(mode) => command.env("SBX_CRED_OPENAI_MODE", mode),
+            None => command.env_remove("SBX_CRED_OPENAI_MODE"),
+        };
+        String::from_utf8(command.output().unwrap().stdout).unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn claude_is_asked_as_claude_code_with_the_sandboxs_placeholder() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert_eq!(script(claude::SCRIPT, tmp.path(), None).trim(), NO_LOGIN);
+        std::fs::create_dir(tmp.path().join(".claude")).unwrap();
+        // The login's own token, not one of an MCP server beside it.
+        std::fs::write(
+            tmp.path().join(".claude/.credentials.json"),
+            "{\"claudeAiOauth\": {\n \"scopes\": [\"a\"],\n \"accessToken\": \"placeholder\"},\n \
+             \"mcpOAuth\": {\"x\": {\"accessToken\": \"other\"}}}",
+        )
+        .unwrap();
+        let asked = script(claude::SCRIPT, tmp.path(), None);
+        assert!(asked.contains("|Authorization: Bearer placeholder|"), "{asked}");
+        let managed = run_script(claude::SCRIPT, tmp.path(), None, "sbx");
+        assert!(managed.contains("|Authorization: Bearer sk-ant-oat01-proxy-managed|"), "{managed}");
+        assert!(asked.contains("|claude-cli/2.1.348 (external, cli)|"), "{asked}");
+        assert!(asked.contains("/api/oauth/usage?cedar_ember=1&skip_spend=1|"), "{asked}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn codex_is_asked_with_a_chatgpt_login_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let asked = script(codex::SCRIPT, tmp.path(), Some("oauth"));
+        assert!(asked.contains("|Authorization: Bearer proxy-managed|"), "{asked}");
+        assert_eq!(script(codex::SCRIPT, tmp.path(), Some("apikey")).trim(), NO_LOGIN);
+        assert_eq!(script(codex::SCRIPT, tmp.path(), Some("none")).trim(), NO_LOGIN);
+        // Signed in inside the sandbox.
+        std::fs::create_dir(tmp.path().join(".codex")).unwrap();
+        std::fs::write(tmp.path().join(".codex/auth.json"), r#"{"tokens": {"access_token": "inside"}}"#).unwrap();
+        let asked = script(codex::SCRIPT, tmp.path(), Some("none"));
+        assert!(asked.contains("|Authorization: Bearer inside|"), "{asked}");
+        let managed = run_script(codex::SCRIPT, tmp.path(), None, "sbx");
+        assert!(managed.contains("|Authorization: Bearer proxy-managed|"), "{managed}");
     }
 }

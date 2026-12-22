@@ -42,6 +42,7 @@ struct Handlers {
     status: Option<Handler<Value>>,
     limits: Option<Handler<Limits>>,
     activity: Option<Handler<crate::activity::Activity>>,
+    accounts: Option<Handler<Vec<crate::accounts::Account>>>,
     primary: Vec<Handler<bool>>,
 }
 
@@ -60,6 +61,8 @@ struct Shared {
     usage: Mutex<Option<crate::usage::Source>>,
     /// The activity was asked for and has not come: asked again on reconnecting.
     activity: AtomicBool,
+    /// The accounts were asked for: the daemon keeps sending them, so the next one is asked too.
+    accounts: AtomicBool,
     seen: Mutex<VecDeque<String>>,
     warned: AtomicBool,
 }
@@ -111,6 +114,7 @@ impl Link {
             questions: Mutex::new(HashMap::new()),
             usage: Mutex::new(None),
             activity: AtomicBool::new(false),
+            accounts: AtomicBool::new(false),
             seen: Mutex::new(VecDeque::new()),
             warned: AtomicBool::new(false),
         });
@@ -124,11 +128,15 @@ impl Link {
     }
 
     /// Runs `f` with whether this session is primary, now and whenever that changes.
+    /// Calls `f` as this session becomes the primary or stops being it, and
+    /// at once if it is. Read and registered under the handlers' lock, so a
+    /// change that comes meanwhile is not missed (it may be told twice).
     pub fn on_primary(&self, f: impl Fn(bool) + Send + 'static) {
+        let mut handlers = lock(&self.shared.handlers);
         if self.shared.primary.load(Ordering::SeqCst) {
             f(true);
         }
-        lock(&self.shared.handlers).primary.push(Box::new(f));
+        handlers.primary.push(Box::new(f));
     }
 
     /// What the agent of this session does, as its mod reports it.
@@ -136,7 +144,7 @@ impl Link {
         lock(&self.shared.handlers).status = Some(Box::new(f));
     }
 
-    /// Asks for the subscription limits for this provider and login directory.
+    /// Asks for the subscription limits of the login this session's agent uses.
     pub fn watch_limits(&self, source: crate::usage::Source, f: impl Fn(Limits) + Send + 'static) {
         lock(&self.shared.handlers).limits = Some(Box::new(f));
         self.shared.send(&ToDaemon::Usage { source: source.clone() });
@@ -148,6 +156,11 @@ impl Link {
     /// The agents' activity, whenever [`Handle::ask_activity`] gets it.
     pub fn on_activity(&self, f: impl Fn(crate::activity::Activity) + Send + 'static) {
         lock(&self.shared.handlers).activity = Some(Box::new(f));
+    }
+
+    /// Every account, once [`Handle::ask_accounts`] asked and whenever they change.
+    pub fn on_accounts(&self, f: impl Fn(Vec<crate::accounts::Account>) + Send + 'static) {
+        lock(&self.shared.handlers).accounts = Some(Box::new(f));
     }
 }
 
@@ -189,6 +202,12 @@ impl Handle {
     pub fn ask_activity(&self) {
         self.shared.activity.store(true, Ordering::SeqCst);
         self.shared.send(&ToDaemon::Activity);
+    }
+
+    /// Asks for every account and its limits, read afresh when they are due.
+    pub fn ask_accounts(&self) {
+        self.shared.accounts.store(true, Ordering::SeqCst);
+        self.shared.send(&ToDaemon::Accounts { refresh: true });
     }
 
     /// Whether this session is its sandbox's primary.
@@ -273,6 +292,9 @@ fn serve(shared: &Arc<Shared>, conn: super::Connection) {
     if shared.activity.load(Ordering::SeqCst) {
         shared.send(&ToDaemon::Activity);
     }
+    if shared.accounts.load(Ordering::SeqCst) {
+        shared.send(&ToDaemon::Accounts { refresh: false });
+    }
     let questions: Vec<(String, String, String, String)> = lock(&shared.questions)
         .iter()
         .map(|(id, (q, yes, no, _))| (id.clone(), q.clone(), yes.clone(), no.clone()))
@@ -335,6 +357,11 @@ fn dispatch(shared: &Arc<Shared>, message: ToClient) {
         ToClient::Limits { limits } => {
             if let Some(f) = &lock(&shared.handlers).limits {
                 f(limits);
+            }
+        }
+        ToClient::Accounts { accounts } => {
+            if let Some(f) = &lock(&shared.handlers).accounts {
+                f(accounts);
             }
         }
         ToClient::Activity { activity } => {

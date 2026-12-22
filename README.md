@@ -289,27 +289,36 @@ $ sand claude --from codex:0199a3f2  # that one (the start of its id is enough)
 $ sand codex --from 1ec6ca16         # and the other way round
 ```
 
-sand reads Claude Code's and Codex's transcripts from the history it keeps for
-every sandbox, and from `~/.claude/projects` and `~/.codex/sessions` on the
-host, for sessions run outside sand. A session belongs to the directory it ran
-in, or one below it. The transcript is turned into Markdown (what you and the
-agent said, and the tools the agent called with their input and output
-shortened; its reasoning is left out) and written to
-`~/.sand/transcripts/` in the new sandbox, which the agent can read but not
-change. The agent then opens with a first prompt that has it read the
-transcript and carry on: it continues the last request if that was unfinished,
-or else sums up where things stand and waits.
+sand shows a conversation once, under its original title and short ID.
+The model, provider icon and activity time in the session picker change
+when the new agent responds. You can still use an earlier provider session
+ID with `--from` or `/resume`. sand also recognizes older handoffs when the
+generated message identifies a session in the same directory.
 
-The new session is a fresh conversation that starts from the transcript,
-not the old one resumed: the agent has the record of what was said and done,
-and the files as they are now. `--from` works in the terminal UI and on Tern's
-native surface. It does not go with `--acp`, `--no-attach`, `--shell` or agent
-arguments. A harness sand has no profile for takes the prompt only natively,
-unless you tell sand how its command line takes one with `prompt_args` (for
-example `prompt_args = ["--prompt"]`, or `[]` for a positional prompt).
-On Tern's native surface, `--from` with the harness's own session in the
-sandbox that holds it resumes that session instead, falling back to the
-transcript when the agent cannot resume it.
+In Tern's native interface, choose a model from the composer's model menu
+to switch between Claude Code and Codex in place. If the other sandbox
+hasn't been set up yet, choose **Load Claude Code models…** or **Load Codex
+models…** in that menu first. During a response, the switch waits until the
+turn ends and takes effect before the next queued message. Your draft,
+attachments and conversation stay in the pane. Each agent works in the
+same project with its own sandbox, tools, extra mounts and network approvals.
+
+sand reads the transcripts it keeps for each sandbox and those in
+`~/.claude/projects` and `~/.codex/sessions` on the host. A directory's
+sessions include those in its subdirectories. The native interface replays
+the conversation and resumes the agent's own session when possible.
+To carry history between agents, sand gives the new agent a background
+reference to a read-only Markdown file in `~/.sand/transcripts/`. The agent
+waits for your next message and may read the file as part of answering it.
+The file includes messages and shortened tool inputs and outputs, and omits
+private reasoning. Each provider keeps its own original transcripts, so its
+own session list can still show individual sessions.
+
+`--from` works in the terminal UI and on Tern's native surface. It does
+not go with `--acp`, `--no-attach`, `--shell` or agent arguments. For a
+custom terminal harness, set `prompt_args` to tell sand how to pass the
+history reference as a prompt (for example `["--prompt"]` or `[]` for a
+positional prompt).
 
 ## What sand sets up
 
@@ -729,27 +738,50 @@ ACP server in the sandbox and becomes its client:
   how they ended, edits as diffs with a +/− count), and ends with its time,
   tokens and cost;
 - a call that needs permission asks in its card: Enter allows, Esc denies;
+- when Claude Code, Codex or another ACP adapter reports subagents, a Task
+  card shows each agent’s assignment, model when available, tool count and
+  elapsed time. Click a row, a completion line or a card in Tern’s tray to
+  read the transcript. Choose Back or press Esc to return. If the tray has
+  focus, the first Esc leaves the tray. Messages go to the main conversation.
+  The composer shows one permission request at a time and names the agent
+  asking. Stop agent appears when the adapter supports cancellation;
 - above the composer: the plan, and a working line with what the agent is
   doing and for how long;
 - the composer stays at the bottom of the pane, under a context bar (the share
   used and the window size, on a hairline that fills), and shows what the
   status line shows: the model and its reasoning
   effort, the permission mode and the session's cost, all in one font with
-  the editor; on a line under them the sandbox with its git branch, whether
-  the agent's API is reachable and the MCP servers, and on a second line the
-  subscription's limits and, at its right end, a bell with sand's
-  notifications (one waiting on you pulses until you open the bell). The MCP
-  servers show green when all are connected, a warning or failed mark
-  when one needs attention or failed, and each server's state in a dropdown. The
-  model, effort and mode chips are pickers of the choices the agent offers
+  the editor; on a line under them the sandbox with its git branch, and on a
+  second line the subscription's limits and, at its right end, a bell with
+  sand's notifications (one waiting on you pulses until you open the bell).
+  Click the sandbox's icon for its menu: whether the agent's API is reachable,
+  the state of each MCP server and the mounts. The servers are those you named
+  with `--mcp` and those the agent is connected to itself, such as the
+  sandbox's gateway, sand's own and any from its settings or plugins. Claude
+  Code reports its servers at the start of each turn, so they show after your
+  first message. Codex reports only servers that failed to start and OpenCode
+  reports none, so there you see sand's own server without a state. The icon
+  turns to the warning color when a server failed or one from `--mcp` needs
+  authorization.
+  The model, effort and mode chips are pickers of the choices the agent offers
   (Shift+Tab also steps through the modes, and a mode other than the default
-  shows in the warning color); until it says, they show what your harness settings pick.
+  shows in the warning color); until it says, they show your default model or
+  what your harness settings pick.
   Branch, API and MCP are checked again while the session runs.
+
+The model picker has a tab for your favourites and one for each model
+provider (click them, or use ←/→). Typing searches every tab. The star on a
+model (Ctrl+F for the highlighted one) adds it to your favourites or removes
+it. **Set as default** (Ctrl+S) makes the model and reasoning effort in use
+the default for new sessions, and their harness the one a plain `sand`
+starts (`default_harness`). Sessions you resume keep their own model, and
+the harness's terminal UI (`--no-native`) keeps its own settings. Both are
+saved in `models.json` beside `config.toml`.
 
 Typing `/` completes commands under the caret (↑↓ choose, Tab completes,
 Enter runs, Esc hides): the agent's own (`/init`, `/review`, …), sent to it
 as a prompt, and sand's, which ACP offers as methods rather than commands:
-`/sessions` (or `/resume` without an id) lists the agent's sessions for this
+`/sessions` (or `/resume` without an id) lists the sessions for this
 project in a picker, and resumes the one you choose, replaying its
 conversation when the agent can; `/resume <id>` resumes one directly; `/new`
 (or `/clear`) starts a new session; `/fork` goes on in a copy of the current
@@ -758,13 +790,15 @@ sandbox, like `sand mount`, with no further question since you typed it; and
 `/help` lists them all. Resuming and forking need an agent that supports ACP's
 session listing, loading and forking.
 
-The session picker also lists the Claude Code and Codex sessions of the other
-harness in this project, marked with its name. Each row leads with the logo of
-the model the session last used, which the Model column names. On another
-harness's session, Enter (Continue in …) continues it here from its transcript,
-as `--from` does, and Tab (Switch to …) ends this session and starts sand again
-in the same pane with that harness, in the sandbox that holds the session,
-resuming it there.
+The picker combines Claude Code and Codex conversations for the project.
+The logo and Model column show the last model that responded. **Resume**
+(Enter) opens the conversation with that model: one from the other harness
+opens in that harness's sandbox, in the same pane. **Switch to Claude Code**
+or **Switch to Codex** (Tab) continues it in the current one instead.
+sand remembers each session's model and reasoning effort and goes back to
+them when you open it again, whatever the harness's settings pick for new
+sessions. To change agents while keeping the current conversation open, use
+the composer's [model menu](#continuing-a-session-in-another-harness).
 
 Click the gear in the composer or type `/settings` to change sand’s defaults
 for future runs. Choose the default harness, start in a shell, toggle the
@@ -785,7 +819,8 @@ queue pauses until you continue or discard it. A queued message's **Send
 now** button, or Ctrl+Enter on the draft, sends it at once instead: ACP has
 no way into a running turn, so the turn is stopped and the message goes as
 soon as the agent confirms, with the rest of the queue after it. A new session's welcome offers
-to continue the last conversation, and a few prompts to start with. While the
+to continue the last conversation, shown with its model's logo, or to browse all sessions; with
+Tern's floating chat style, the composer waits in the middle of the pane until then. While the
 pane is hidden, what happens (a finished turn, a permission request, the agent
 exiting) is noted above the composer for when you come back. Each turn ends
 with its time, tokens and cost.
@@ -825,32 +860,42 @@ second press. Ctrl+D twice quits too. This needs no setup in Tern and works for
 every kind of sandbox, but not with agent arguments, which open the terminal
 UI.
 
-Click the cost or gauge in the composer bar to see **Quotas**. For Claude Code
-Pro and Max and Codex with a ChatGPT login, the bars show how much of each
-quota you've used. Each row shows the percentage left and, when reported,
-how long until the quota resets (for example, `resets in 3h13m`). The sandbox menu
-shows `Subscription` when quotas are available.
+Click the cost or gauge in the composer bar to see **Quotas**: a row for every
+account your sandboxes can use, the one in use first. There is nothing to
+register: sand lists the logins and API keys `sbx` has (`sbx secret ls`), and
+Vertex AI when a harness is set up for it.
 
-[sandd](#host-daemon) checks quotas on first use and every five minutes
-while a session is open. **Refresh** rereads activity and requests a quota
-check. The timer beside the button shows when activity was last read. Quotas
-have their own timer because the provider check may be delayed. Finishing
-a turn or opening the panel also requests an earlier check. Sessions using
-the same provider and login directory share one pending refresh and wait
-at least two minutes between checks. If the
+- **Claude Pro and Max, and ChatGPT for Codex**: how much of each quota is
+  left, when it resets (`resets in 3h13m`), and the resets you have banked
+  (`1 reset banked`; point at it to see when it expires). sand only shows banked
+  resets, it never uses one. A login `sbx` keeps for one sandbox has its own row.
+- **Vertex AI** has no such quotas: its row shows the project and what the last
+  30 days would cost at list prices.
+- **API keys and other services** are listed as connected.
+
+[sandd](#host-daemon) asks for the quotas from inside a running sandbox of that
+agent. For OAuth subscriptions listed by `sbx secret ls`, sandd sends the
+provider's placeholder so the sandbox proxy supplies the configured login.
+A sandbox-specific login takes precedence over the shared one, and sandd never
+reads host CLI credentials. Claude's quotas are asked for as Claude Code does,
+under its name, because Anthropic shows banked resets to no other client.
+
+When no sandbox with a login runs, opening Quotas or clicking **Refresh**
+starts a stopped one just to ask, without starting its agent, and leaves it for
+`sbx` to stop. This can take a minute; the last reading and its age stay
+visible meanwhile. Background checks never start a sandbox.
+
+sandd checks the session's own login on first use and every five minutes, and
+the others when the panel opens. **Refresh** rereads activity and requests a
+quota check. The timer beside the button shows when activity was last read.
+Quotas have their own timer because the provider check may be delayed.
+Finishing a turn also requests an earlier check. Sessions using the same login
+share one pending refresh and wait at least two minutes between checks. If the
 provider rate limits requests, sandd backs off and respects longer
 `Retry-After` delays given in seconds, even across daemon restarts.
-A grey `~` marks figures that may be out of date.
-
-- For Codex, sand reads `$CODEX_HOME/auth.json` (normally `~/.codex/auth.json`)
-  and asks ChatGPT for usage. Codex handles login renewal. API keys and
-  credentials kept only in the system keyring don't supply quotas here.
-- For Claude Code, sand asks Anthropic using `~/.claude/.credentials.json`
-  or the macOS Keychain. Sand renews expired file logins and writes the new
-  tokens back to the file. Claude Code handles Keychain renewal.
-
-Requests run on the host. Sand never logs tokens or passes them to the
-sandbox. Set `usage_limits = false` to disable these requests.
+A grey `~` marks figures that may be out of date. The sandbox menu shows
+`Subscription` when quotas are available. Set `usage_limits = false` to
+disable these requests.
 
 The usage panel also shows what the agents in
 every sandbox did over the past year: a grid of days, the last 30 days and the
@@ -1063,7 +1108,7 @@ default_harness = "codex"
 nightly = true                       # use nightly harness images (see Templates)
 nightly_updates = "auto"             # download newer nightly images without asking ("ask" is the default, "off")
 tern_native = false                  # keep the agent's terminal UI in Tern
-usage_limits = false                 # disable host subscription quota requests (see Tern)
+usage_limits = false                 # disable subscription quota requests (see Tern)
 attach = "shell"                     # open a shell in the sandbox instead of the agent ("harness" is the default)
 sandbox_home = "/home/agent"         # the agent user's home in sandboxes (the default)
 
@@ -1148,6 +1193,7 @@ buttons are inert, so the example command never runs.
 | 5 | Host command approval |
 | 6 | Usage limit with a paused queue |
 | 7 | Long model error that wraps |
+| 8 | Subagents at work, done and failed |
 
 Use `cargo run -- demo --startup` for startup questions. Press 1 for a mount
 conflict, 2 for an unmanaged sandbox, 3 for keeping history, 4 for sign-in,

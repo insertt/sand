@@ -12,9 +12,11 @@ use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+mod switching;
 use super::clipboard::Clip;
 use anyhow::Result;
 use serde_json::Value;
+pub use switching::{Candidate, Reopened};
 use tern_sdk::{Event, Input, Key, Session, Surface, SurfaceOptions, Waker};
 
 use super::client::{self, Call, Client, Incoming};
@@ -25,13 +27,16 @@ use super::git;
 use super::model::{
     Approval, Choice, Entry, Image, ModelMenu, Prompt, Question, SessionEntry, SessionPicker, Setting, Transcript, Turn,
 };
+use super::models::{Model, Preferences, Row, Tab};
 use super::prompts;
+use super::servers;
 use super::settings::{Action, Dialog};
 use super::view::{Completion, EDITOR, Info, Msg, STYLE, completions, view};
 use super::{ChatSpec, Command, ConfirmAnswer, Mounts, Update};
 use crate::log::Line;
 use crate::network::{Answered, Asked, Outcome};
 use crate::sbx::Sbx;
+use crate::transcript::{self, Session as History, Settings};
 
 /// Said in the transcript when host actions start being approved without asking.
 const AUTO_ON: &str = "Host actions are approved without asking until you turn it off with the icon beside the mode, \
@@ -85,6 +90,16 @@ pub struct Driver {
     session: Option<String>,
     asked_mode: Option<String>,
     asked_model: Option<String>,
+    /// The model and effort the session being opened last ran with, until the
+    /// agent has them again; `restoring` once it is open and they are set.
+    restore: Option<Settings>,
+    restoring: bool,
+    /// The session's model and effort last written down, and its key.
+    remembered: Option<(String, Settings)>,
+    /// A session of another harness is being opened there, behind this one.
+    reopening: bool,
+    /// The chat left the harness sand was started with.
+    moved: bool,
     /// What the agent said it can do with sessions and prompts (`initialize`).
     can_load: bool,
     can_image: bool,
@@ -110,11 +125,13 @@ pub struct Driver {
     can_fork: bool,
     /// The session to go back to if resuming (or forking) another fails.
     previous: Option<String>,
-    /// What `--from` asked for: a session of this agent to resume, and a
-    /// prompt that carries one over from its transcript, sent with the
-    /// first new session (also when resuming fails).
-    start_resume: Option<(String, Option<String>)>,
-    start_prompt: Option<String>,
+    /// Provider history behind the current conversation, including an
+    /// uncommitted switch (no response from the new provider yet).
+    source: Option<History>,
+    provider_title: Option<String>,
+    /// Once the user sends something, a previous source alone is stale.
+    sent_here: bool,
+    can_configure: bool,
     /// Where the other harnesses' sessions are found, and those found.
     others: Option<super::Others>,
     discovered: Vec<crate::transcript::Session>,
@@ -127,7 +144,12 @@ pub struct Driver {
     /// Tern reads and shows the workspace's checkout itself: the probes stop
     /// reading it, as Tern's `checkout` event asks.
     tern_checkout: Arc<AtomicBool>,
-    /// Tells sandd a turn ended, for the limits to be asked for again.
+    /// Bound to the current agent, released on switch or exit.
+    pub(super) services: Option<crate::session::Services>,
+    other_sandbox: Option<String>,
+    /// Reuse a model preview if the user picks one of its models.
+    preview_agent: Option<(Box<Candidate>, super::model::ConfigOption)>,
+    mount_mode: crate::mounts::Mode,
     usage_poke: Option<Box<dyn Fn() + Send>>,
     /// Asks sandd for the agents' activity, for the usage panel.
     activity_ask: Option<Box<dyn Fn() + Send>>,
@@ -147,10 +169,21 @@ pub struct Driver {
 
 /// Opens the surface, with sand's stylesheet for the composer.
 pub fn open(session: &mut Session<Msg>, info: &Info) -> Result<Surface> {
-    let title = format!("{} · {}", info.product, info.sandbox);
-    let sf = session.open(SurfaceOptions::inline().title(title).role("sand.session").chat(true))?;
+    let sf = session.open(SurfaceOptions::inline().title(title(info)).role("sand.session").chat(true))?;
     session.stylesheet(sf, "sand", Some(STYLE))?;
     Ok(sf)
+}
+
+/// What the tab is called: the harness and its sandbox.
+fn title(info: &Info) -> String {
+    format!("{} · {}", info.product, info.sandbox)
+}
+
+/// Names the pane `title` (OSC 2). A surface's own title is fixed when it opens;
+/// this one goes before it, and an empty one gives it back.
+fn retitle(session: &mut Session<Msg>, title: &str) -> Result<()> {
+    let title: String = title.chars().filter(|c| !c.is_control()).collect();
+    Ok(session.write_raw(format!("\x1b]2;{title}\x1b\\").as_bytes())?)
 }
 
 impl Driver {
@@ -171,6 +204,11 @@ impl Driver {
             session: None,
             asked_mode: None,
             asked_model: None,
+            restore: None,
+            restoring: false,
+            remembered: None,
+            reopening: false,
+            moved: false,
             can_load: false,
             can_image: false,
             can_embed: false,
@@ -185,8 +223,10 @@ impl Driver {
             can_resume: false,
             can_fork: false,
             previous: None,
-            start_resume: None,
-            start_prompt: None,
+            source: None,
+            provider_title: None,
+            sent_here: false,
+            can_configure: false,
             others: None,
             discovered: Vec::new(),
             reply: None,
@@ -194,6 +234,10 @@ impl Driver {
             waker,
             stop_probes: Arc::new(AtomicBool::new(false)),
             tern_checkout: Arc::new(AtomicBool::new(false)),
+            services: None,
+            other_sandbox: None,
+            preview_agent: None,
+            mount_mode: crate::mounts::Mode::Rw,
             usage_poke: None,
             activity_ask: None,
             confirm_replies: Vec::new(),
@@ -214,11 +258,13 @@ impl Driver {
         // Without a waker (a terminal that cannot be interrupted) the channels are polled.
         let poll = self.waker.is_none().then_some(Duration::from_millis(50));
         let result = self.event_loop(session, sf, rx, poll);
+        if self.moved {
+            let _ = retitle(session, "");
+        }
         self.stop_probes.store(true, Ordering::Relaxed);
-        if let Some(agent) = self.agent.take() {
-            let Agent { client, mut child, .. } = agent;
-            // The agent ends once its input closes.
-            drop(client);
+        if let Some(mut agent) = self.agent.take() {
+            let mut child = agent.child.take();
+            drop(agent);
             if let Some(child) = child.as_mut() {
                 finish(child);
             }
@@ -235,6 +281,7 @@ impl Driver {
         poll: Option<Duration>,
     ) -> Result<()> {
         let mut next_countdown = None;
+        let mut titled = title(&self.info);
         while !self.quit {
             let mut changed = false;
             loop {
@@ -256,9 +303,11 @@ impl Driver {
                 return Ok(());
             }
             changed |= self.drain_agent();
+            // The harness can change, and with it `info`; a client that attaches, the features.
+            self.info.tern_tray = session.caps().has_feature("tray");
             changed |= self.upload_thumbnails(session);
             changed |= self.images.poll(
-                &mut self.t.entries,
+                &mut self.t,
                 session,
                 self.sandbox_files.as_ref().map(|(sbx, sandbox, ..)| (sbx, sandbox.as_str())),
                 self.waker.as_ref(),
@@ -269,6 +318,12 @@ impl Driver {
             next_countdown = super::view::next_countdown_change(&self.t, now);
             if changed {
                 session.render(sf, view(&self.t, &self.composer, &self.info))?;
+            }
+            // The chat moved to another harness: so does the tab's name.
+            let now_titled = title(&self.info);
+            if now_titled != titled {
+                retitle(session, &now_titled)?;
+                titled = now_titled;
             }
             if self.quit {
                 break;
@@ -397,6 +452,11 @@ impl Driver {
     fn apply_command(&mut self, command: Command) {
         let now = Instant::now();
         match command {
+            Command::Scoped(scope, command) => {
+                if scope.upgrade().is_some() {
+                    self.apply_command(*command);
+                }
+            }
             Command::Log(line) if self.t.turn == Turn::Setup => self.t.setup.log(line, now),
             // Once the chat runs, only what needs attention is shown.
             Command::Log(Line::Warn(text)) => self.t.entries.push(Entry::Notice(text)),
@@ -408,6 +468,9 @@ impl Driver {
             }
             Command::Update(update) => self.update(update),
             Command::Chat(spec) => self.start(*spec, now),
+            Command::Models(result) => self.catalog(result),
+            Command::Switched(result) => self.switched(result),
+            Command::Reopened(result) => self.reopened(result),
             Command::Failed(message) => {
                 let output = self.t.setup.fail(now);
                 let detail = output
@@ -419,9 +482,27 @@ impl Driver {
             }
             Command::Close => self.closed = true,
             Command::Quit => self.quit(),
-            Command::Discovered(sessions) => {
+            Command::Discovered(rows, sessions) => {
                 self.discovered = sessions;
-                self.merge_discovered();
+                if let Some(mut picker) = self.t.picker.take() {
+                    picker.sessions = rows;
+                    picker.loading = false;
+                    self.merge_discovered(&mut picker);
+                    self.t.picker = Some(picker);
+                }
+            }
+            Command::ResumeId(id, sessions) => {
+                self.discovered = sessions;
+                self.resume_id(id);
+            }
+            Command::Recent(current, rows, sessions) => {
+                if current == self.session && self.t.entries.is_empty() && self.t.picker.is_none() {
+                    self.discovered = sessions;
+                    let mut picker = SessionPicker { sessions: rows, current, ..Default::default() };
+                    self.merge_discovered(&mut picker);
+                    self.t.last_session =
+                        picker.sessions.into_iter().find(|row| Some(&row.id) != picker.current.as_ref());
+                }
             }
             Command::Confirm { ask, reply } => {
                 let first = ask.question.lines().next().unwrap_or_default().to_string();
@@ -445,8 +526,9 @@ impl Driver {
     fn update(&mut self, update: Update) {
         match update {
             Update::Api(api) => self.info.api = Some(api),
-            // The host's figures are the ones with percentages: they replace the agent's.
+            // sandd's figures are the ones with percentages: they replace the agent's.
             Update::Limits(limits) => self.t.limits = (!limits.windows.is_empty()).then_some(limits),
+            Update::Accounts(accounts) => self.t.accounts = accounts,
             Update::Activity(activity) => {
                 self.t.activity = Some(activity);
                 self.t.activity_updated_at = Some(crate::state::now());
@@ -484,73 +566,49 @@ impl Driver {
     fn start(&mut self, spec: ChatSpec, now: Instant) {
         self.t.setup.finish(now);
         self.t.turn = Turn::Starting;
-        // Host access as the person left it in this sandbox's last session,
-        // which sand reads from its record once set up, after this surface opened.
-        self.t.auto_approve = crate::network::auto_approve();
-        self.t.auto_in_pane = crate::network::auto_in_pane();
-        let ChatSpec {
-            sbx,
-            launch,
-            log,
-            paths,
-            cwd,
-            profile,
-            sandbox,
-            mcp,
-            servers,
-            workspace,
-            mounts,
-            usage_poke,
-            activity_ask,
-            first_prompt,
-            resume,
-            others,
-        } = spec;
-        self.start_prompt = first_prompt;
-        self.start_resume = resume;
+        match Agent::spawn(&spec, self.waker.clone()) {
+            Ok(agent) => {
+                self.activate(spec);
+                self.agent = Some(agent);
+                let sent = self.client().map(Client::initialize);
+                self.check(sent);
+            }
+            Err(err) => self.t.exited(format!("{} could not be started: {err:#}", self.info.product), None, now),
+        }
+    }
+
+    fn activate(&mut self, spec: ChatSpec) {
+        let ChatSpec { sbx, cwd, profile, sandbox, mcp, workspace, mounts, activate, from, others, mode, .. } = spec;
+        self.mount_mode = mode;
+        if workspace.is_some() {
+            self.t.other_harness = match profile.name.as_str() {
+                "codex" => Some("claude".into()),
+                "claude" => Some("codex".into()),
+                _ => None,
+            };
+        }
+        self.source = from;
         self.others = others;
         self.workspace = workspace.clone();
         self.mounts = mounts();
-        let mod_tools = profile.shipped_mod().is_some();
         self.sandbox_files = Some((sbx.clone(), sandbox.clone(), cwd.clone(), mounts));
         self.list_files();
         self.probe(sbx.clone(), profile, sandbox, mcp, workspace);
-        self.usage_poke = usage_poke;
-        self.activity_ask = activity_ask;
+        let mut services = activate();
+        self.usage_poke = services.usage_poke.take();
+        self.activity_ask = services.activity_ask.take();
+        self.services = Some(services);
+        self.t.auto_approve = crate::network::auto_approve();
+        self.t.auto_in_pane = crate::network::auto_in_pane();
         // The usage panel, opened while setting up, gets what it waits for.
         if self.t.usage
             && let Some(ask) = &self.activity_ask
         {
             ask();
         }
-        let spawned = (|| -> Result<Child> {
-            if let Some(parent) = log.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            sbx.spawn_piped(launch, File::create(&log)?)
-        })();
-        let mut child = match spawned {
-            Ok(child) => child,
-            Err(err) => {
-                self.t.exited(format!("{} could not be started: {err:#}", self.info.product), None, now);
-                return;
-            }
-        };
-        let (tx, rx) = std::sync::mpsc::channel();
-        let waker = self.waker.clone();
-        let stdout = child.stdout.take().expect("piped");
-        client::read(BufReader::new(stdout), paths.clone(), tx, move || {
-            if let Some(waker) = &waker {
-                waker.wake();
-            }
-        });
-        let mut client = Client::new(Box::new(child.stdin.take().expect("piped")), paths);
-        client.servers = servers;
-        client.mod_tools = mod_tools;
-        self.attach(client, rx, Some(child), Some(log), cwd);
     }
 
-    /// Talks to an agent from now on, starting with `initialize`.
+    #[cfg(test)]
     pub fn attach(
         &mut self,
         client: Client,
@@ -577,9 +635,12 @@ impl Driver {
     ) {
         let (tx, waker, stop) = (self.commands.clone(), self.waker.clone(), Arc::clone(&self.stop_probes));
         let tern_checkout = Arc::clone(&self.tern_checkout);
+        // Initial setup already started the checks. A newly activated
+        // provider needs its first status immediately.
+        let mut check_now = self.switching();
         thread::spawn(move || {
             let send = |update: Update| {
-                let sent = tx.send(Command::Update(update)).is_ok();
+                let sent = !stop.load(Ordering::Relaxed) && tx.send(Command::Update(update)).is_ok();
                 if let Some(waker) = &waker {
                     waker.wake();
                 }
@@ -599,7 +660,8 @@ impl Driver {
                 {
                     return;
                 }
-                if probed.elapsed() >= PROBE_EVERY {
+                if check_now || probed.elapsed() >= PROBE_EVERY {
+                    check_now = false;
                     probed = Instant::now();
                     if !send(Update::Mcp(crate::mcp::status(&sbx, &mcp))) {
                         return;
@@ -654,16 +716,34 @@ impl Driver {
     pub fn incoming(&mut self, message: Incoming) {
         let now = Instant::now();
         match message {
-            Incoming::Update(update) => self.t.apply(&update, now),
+            Incoming::Update(id, update) => {
+                self.route(id.as_deref(), &update, now);
+                let ours = id.as_ref().is_none_or(|id| self.session.as_ref().is_none_or(|s| s == id));
+                if ours
+                    && update["sessionUpdate"] == "session_info_update"
+                    && let Some(title) = update["title"].as_str().filter(|s| !s.trim().is_empty())
+                {
+                    self.provider_title = Some(title.to_owned());
+                }
+            }
+            Incoming::Servers(id, reported) => {
+                if id == self.session {
+                    self.info.agent_mcp = servers::parse(&reported);
+                    self.info.mcp_awaited = false;
+                }
+            }
             Incoming::Permission { id, params } => {
-                // A request for another session than ours cannot be answered by the person.
-                if self.session.as_deref().is_some_and(|s| params["sessionId"].as_str().is_some_and(|p| p != s)) {
+                // A request for a session neither ours nor a subagent's cannot be answered by the person.
+                let asks = params["sessionId"].as_str();
+                if !self.t.knows(asks, self.session.as_deref()) {
                     let sent = self.client().map(|c| c.permit(id, None));
                     self.check(sent);
                 } else {
                     self.t.ask(id, &params, now);
                     let title = params["toolCall"]["title"].as_str().unwrap_or("a tool").to_string();
-                    self.t.note(format!("{} asks to run {title}", self.info.product), "warning");
+                    let agent = asks.and_then(|s| self.t.agent(s));
+                    let who = agent.map_or_else(|| self.info.product.clone(), |a| a.name.clone());
+                    self.t.note(format!("{who} asks to run {title}"), "warning");
                 }
             }
             Incoming::Unsupported { id, method } => {
@@ -685,54 +765,103 @@ impl Driver {
         }
     }
 
+    /// Applies an update of `session`, this chat's or a subagent's.
+    pub(super) fn route(&mut self, session: Option<&str>, update: &Value, now: Instant) {
+        self.t.route(session, self.session.as_deref(), update, now);
+        if session.is_none_or(|s| self.session.as_deref().is_none_or(|own| own == s))
+            && let Some(name) = servers::startup_failure(update)
+        {
+            servers::fail(&mut self.info.agent_mcp, name);
+        }
+        if update["sessionUpdate"] == "subagent_update" {
+            let ended = self.t.withdraw_ended();
+            self.cancel_asks(ended);
+        }
+    }
+
+    /// Answers permission `requests` nobody waits for any more as cancelled.
+    fn cancel_asks(&mut self, requests: Vec<Value>) {
+        for request in requests {
+            let sent = self.client().map(|c| c.permit(request, None));
+            self.check(sent);
+        }
+    }
+
+    /// The conversation's own requests; its subagents' stand until those end.
+    fn cancel_own_asks(&mut self) {
+        let own = self.t.withdraw(|_, ask| ask.agent.is_none());
+        self.cancel_asks(own);
+    }
+
+    fn capabilities(&mut self, result: &Value) {
+        let caps = &result["agentCapabilities"];
+        let about = &result["agentInfo"];
+        if let Some(version) = about["version"].as_str() {
+            let name = about["title"].as_str().or(about["name"].as_str()).unwrap_or(&self.info.product);
+            self.info.agent = Some((name.to_string(), version.to_string()));
+        }
+        self.can_load = caps["loadSession"].as_bool().unwrap_or(false);
+        self.can_image = caps["promptCapabilities"]["image"].as_bool().unwrap_or(false);
+        self.can_embed = caps["promptCapabilities"]["embeddedContext"].as_bool().unwrap_or(false);
+        self.can_resume = !caps["sessionCapabilities"]["resume"].is_null();
+        self.can_fork = !caps["sessionCapabilities"]["fork"].is_null();
+        self.can_configure = !caps["sessionCapabilities"]["options"].is_null();
+        if let Some(client) = self.client() {
+            client.learn(result);
+            self.info.mcp_awaited = client.reports_servers;
+        }
+    }
+
     pub(super) fn response(&mut self, call: Call, result: Result<Value, String>, now: Instant) {
         match (call, result) {
+            (Call::Options, _) => {}
             (Call::Initialize, Ok(result)) => {
-                let caps = &result["agentCapabilities"];
-                let about = &result["agentInfo"];
-                if let Some(version) = about["version"].as_str() {
-                    let name = about["title"].as_str().or(about["name"].as_str()).unwrap_or(&self.info.product);
-                    self.info.agent = Some((name.to_string(), version.to_string()));
-                }
-                self.can_load = caps["loadSession"].as_bool().unwrap_or(false);
-                self.can_image = caps["promptCapabilities"]["image"].as_bool().unwrap_or(false);
-                self.can_embed = caps["promptCapabilities"]["embeddedContext"].as_bool().unwrap_or(false);
-                self.can_resume = !caps["sessionCapabilities"]["resume"].is_null();
-                self.can_fork = !caps["sessionCapabilities"]["fork"].is_null();
-                let system_prompt = !caps["sessionCapabilities"]["systemPrompt"].is_null();
-                if let Some(client) = self.client() {
-                    client.system_prompt = system_prompt;
-                }
-                match self.start_resume.take().filter(|_| self.can_load || self.can_resume) {
-                    Some((id, title)) => self.resume(SessionEntry { id, title, ..SessionEntry::default() }),
-                    None => self.start_new_session(),
+                self.capabilities(&result);
+                if let Some(found) = self.source.take() {
+                    self.open_history(found);
+                } else {
+                    self.start_new_session();
                 }
             }
             (Call::NewSession, Ok(result)) => {
                 self.session = result["sessionId"].as_str().map(str::to_string);
+                self.link_source();
+                // A conversation carried over keeps what it ran with.
+                if self.source.is_none() {
+                    self.load_preferences();
+                    self.restore = self.t.preferences.settings(&self.info.harness);
+                }
                 self.ready(&result);
             }
             (Call::LoadSession | Call::ResumeSession, Ok(result)) => {
-                self.start_prompt = None;
                 let title = self.t.resuming.take().unwrap_or_default();
-                self.t.entries.push(Entry::Resumed(title));
+                if self.source.as_ref().is_none_or(|s| s.earlier.is_empty()) {
+                    self.t.entries.push(Entry::Resumed(title));
+                }
                 self.ready(&result);
             }
             (Call::LoadSession | Call::ResumeSession, Err(err)) => {
                 self.t.resuming = None;
+                self.restore = None;
                 self.session = self.previous.take();
-                self.t.error(format!("The session could not be resumed: {err}"), None);
-                // Resuming was how the chat started (`--from`): it starts anew, from the transcript.
-                if self.session.is_none() {
-                    self.t.turn = Turn::Starting;
-                    self.start_new_session();
+                if let Some(found) = self.source.take() {
+                    self.carry(found);
+                    // Carried, the conversation goes on in a new session; either way the person hears why.
+                    let how = if self.source.is_some() { "; it goes on from its transcript" } else { "" };
+                    let product = &self.info.product;
+                    self.t.entries.push(Entry::Notice(format!("{product} could not resume the session ({err}){how}")));
                 } else {
+                    self.t.error(format!("The session could not be resumed: {err}"), None);
                     self.t.turn = Turn::Idle;
                 }
             }
             (Call::ForkSession, Ok(result)) => {
+                self.source = None;
+                self.provider_title = None;
                 let original = self.previous.take().unwrap_or_default();
                 self.session = result["sessionId"].as_str().map(str::to_string);
+                // The copy goes on with what the original runs with.
+                self.restore = Some(self.settings());
                 self.t.entries.push(Entry::Notice(format!(
                     "Forked: this conversation goes on in a new session; /resume {original} returns to the original"
                 )));
@@ -743,36 +872,35 @@ impl Driver {
                 self.t.error(format!("The session could not be forked: {err}"), None);
                 self.t.turn = Turn::Idle;
             }
-            (Call::ListSessions, result) => {
-                let Some(picker) = self.t.picker.as_mut() else {
-                    // The quiet lookup for the welcome card: the newest session but this one.
-                    let current = self.session.clone();
-                    self.t.last_session = result.ok().and_then(|r| {
-                        r["sessions"]
-                            .as_array()?
-                            .iter()
-                            .filter_map(SessionEntry::parse)
-                            .find(|s| Some(&s.id) != current.as_ref())
-                    });
-                    return;
-                };
-                picker.loading = false;
-                picker.listed_at = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
+            (Call::ListSessions | Call::RecentSessions, result) => {
+                let rows = result
+                    .as_ref()
                     .ok()
-                    .and_then(|d| i64::try_from(d.as_secs()).ok());
-                match result {
-                    Ok(result) => {
-                        picker.sessions = result["sessions"]
-                            .as_array()
-                            .map(|all| all.iter().filter_map(SessionEntry::parse).collect())
-                            .unwrap_or_default();
-                        self.merge_discovered();
+                    .and_then(|r| r["sessions"].as_array())
+                    .map(|all| all.iter().filter_map(SessionEntry::parse).collect::<Vec<_>>())
+                    .unwrap_or_default();
+                if call == Call::RecentSessions {
+                    let current = self.session.clone();
+                    if let Some(others) = self.others.clone() {
+                        self.background(move || Command::Recent(current, rows, others.finder.sessions()));
+                    } else {
+                        self.t.last_session = rows.into_iter().find(|s| Some(&s.id) != current.as_ref());
                     }
-                    Err(err) => {
-                        let product = &self.info.product;
-                        picker.error = Some(format!("{product} does not list its sessions over ACP ({err})"));
-                    }
+                    return;
+                }
+                let Some(picker) = self.t.picker.as_mut() else { return };
+                picker.listed_at = Some(crate::state::now() as i64);
+                // The transcripts still list sessions; the picker says why the agent's own are missing.
+                if let Err(err) = result {
+                    picker.error = Some(format!("{} does not list its sessions over ACP ({err})", self.info.product));
+                }
+                if self.others.is_some() {
+                    // Show the combined list once, never a transient list of
+                    // provider sessions with their implementation titles.
+                    self.discover(rows);
+                } else {
+                    picker.sessions = rows;
+                    picker.loading = false;
                 }
             }
             (Call::Initialize | Call::NewSession, Err(err)) => {
@@ -788,6 +916,8 @@ impl Driver {
             (Call::Prompt, Ok(result)) => {
                 let stop = result["stopReason"].as_str();
                 self.t.turn_ended(stop, &result["usage"], now);
+                // The agent can change them during a turn (`/model` as a prompt).
+                self.remember();
                 // ACP can report a model failure as a successful response with a stop reason.
                 let failure = match stop {
                     Some("max_tokens") => Some("Token limit reached"),
@@ -800,6 +930,13 @@ impl Driver {
                 }
                 if let Some(poke) = &self.usage_poke {
                     poke();
+                }
+                if self.t.next_model.is_some() {
+                    if !matches!(stop, Some("end_turn") | None) {
+                        self.pause_queue();
+                    }
+                    self.begin_switch();
+                    return;
                 }
                 if let Some(prompt) = self.forced.take() {
                     // The stop was for this message: it goes now, and the queue runs on after it.
@@ -829,13 +966,25 @@ impl Driver {
                     self.t.queue.insert(0, prompt);
                 }
                 self.pause_queue();
+                if self.t.next_model.is_some() {
+                    self.begin_switch();
+                }
             }
             (Call::SetMode, Ok(_)) => self.t.mode = self.asked_mode.take().or(self.t.mode.take()),
-            (Call::SetModel, Ok(_)) => self.t.model = self.asked_model.take().or(self.t.model.take()),
-            (Call::SetConfig, Ok(result)) => self.t.set_options(&result["configOptions"]),
+            (Call::SetModel, Ok(_)) => {
+                self.t.model = self.asked_model.take().or(self.t.model.take());
+                self.setting_changed();
+            }
+            (Call::SetConfig, Ok(result)) => {
+                self.t.set_options(&result["configOptions"]);
+                self.setting_changed();
+            }
             (Call::SetModel | Call::SetConfig, Err(err)) => {
                 self.asked_model = None;
                 self.composer.refuse(format!("The setting could not be changed: {err}"), "error");
+                if self.restoring {
+                    self.restore_settings();
+                }
             }
             (Call::SetMode, Err(err)) => {
                 self.asked_mode = None;
@@ -858,10 +1007,7 @@ impl Driver {
                     self.t.queue.insert(0, earlier);
                 }
                 if let Some(session) = self.session.clone() {
-                    if let Some(permission) = self.t.permission.take() {
-                        let sent = self.client().map(|c| c.permit(permission.request, None));
-                        self.check(sent);
-                    }
+                    self.cancel_own_asks();
                     let sent = self.client().map(|c| c.cancel(&session));
                     self.check(sent);
                 }
@@ -877,6 +1023,7 @@ impl Driver {
         if (self.composer.is_empty() && self.composer.images.is_empty()) || self.t.turn == Turn::Exited {
             return;
         }
+        self.t.view_agent(None);
         if !self.composer.images.is_empty() && !self.can_image && self.session.is_some() {
             let product = &self.info.product;
             self.composer.refuse(format!("{product} does not take images over ACP; remove them to send"), "error");
@@ -900,8 +1047,8 @@ impl Driver {
         self.t.queue_paused = !self.t.queue.is_empty();
     }
 
-    /// A session is ready (new or resumed): takes its modes, models and
-    /// settings, and sends a prompt that waited for it.
+    /// A session is open (new or resumed): takes its modes, models and
+    /// settings, and first goes back to the model and effort it last ran with.
     fn ready(&mut self, result: &Value) {
         let modes = &result["modes"];
         if let Some(available) = modes["availableModes"].as_array() {
@@ -912,11 +1059,81 @@ impl Driver {
         }
         self.t.set_models(&result["models"]);
         self.t.set_options(&result["configOptions"]);
+        let attached = self.client().map(|c| c.attached()).unwrap_or_default();
+        servers::attach(&mut self.info.agent_mcp, attached);
+        self.restore_settings();
+    }
+
+    /// Sets what is left of `restore`, one setting at a time (the efforts on
+    /// offer depend on the model), then lets the session begin. An agent can
+    /// open a session with the model and effort its settings file has.
+    fn restore_settings(&mut self) {
+        self.restoring = false;
+        while let Some(wanted) = &mut self.restore {
+            let (setting, value) = if let Some(model) = wanted.model.take() {
+                (Setting::Model, model)
+            } else if let Some(effort) = wanted.effort.take() {
+                (Setting::Effort, effort)
+            } else {
+                self.restore = None;
+                break;
+            };
+            let (choices, current) = self.t.choices(setting);
+            match choice_for(&self.t, setting, &value) {
+                Some(id) if current != Some(&id) => {
+                    if self.set(setting, &id) {
+                        self.restoring = true;
+                        self.t.turn = Turn::Starting;
+                        return;
+                    }
+                }
+                None if setting == Setting::Model && !choices.is_empty() => {
+                    let now = self.t.model_name().unwrap_or("the default model").to_string();
+                    self.t
+                        .entries
+                        .push(Entry::Notice(format!("{value} is no longer offered; this session uses {now}")));
+                }
+                _ => {}
+            }
+        }
+        self.begin();
+    }
+
+    /// A model or effort is set: the next one to restore, or one to remember.
+    fn setting_changed(&mut self) {
+        if self.restoring { self.restore_settings() } else { self.remember() }
+    }
+
+    /// The model and effort in use, as the agent's own values.
+    fn settings(&self) -> Settings {
+        let current = |setting| self.t.choices(setting).1.filter(|v| !v.is_empty()).map(str::to_string);
+        Settings { model: current(Setting::Model), effort: current(Setting::Effort) }
+    }
+
+    /// Writes down the model and effort of this session, for when it is opened again.
+    fn remember(&mut self) {
+        // While one opens, what shows is not its own yet.
+        if self.t.turn == Turn::Starting {
+            return;
+        }
+        let (Some(session), Some(others)) = (&self.session, &self.others) else { return };
+        let now = (format!("{}:{session}", self.info.harness), self.settings());
+        if now.1 == Settings::default() || self.remembered.as_ref() == Some(&now) {
+            return;
+        }
+        if let Err(e) = others.finder.remember(&self.info.sandbox, &now.0, &now.1) {
+            self.t.note(format!("Could not remember the session's model: {e:#}"), "warning");
+        }
+        self.remembered = Some(now);
+    }
+
+    /// The session begins: sends a prompt that waited for it.
+    fn begin(&mut self) {
         self.t.turn = Turn::Idle;
         // A new session's welcome offers to continue the one before.
-        if self.t.entries.is_empty() && self.t.last_session.is_none() {
+        if self.t.entries.is_empty() && self.t.last_session.is_none() && self.source.is_none() {
             let cwd = self.cwd();
-            let sent = self.client().map(|c| c.list_sessions(&cwd));
+            let sent = self.client().map(|c| c.request(Call::RecentSessions, serde_json::json!({"cwd":cwd})));
             self.check(sent);
         }
         self.flush_queue();
@@ -969,6 +1186,10 @@ impl Driver {
 
     /// Runs one of sand's commands.
     fn builtin(&mut self, command: Builtin) {
+        let changes_session = matches!(command, Builtin::Sessions | Builtin::Resume(_) | Builtin::New | Builtin::Fork);
+        if changes_session && self.refuse_while_switching() {
+            return;
+        }
         match command {
             Builtin::Sessions | Builtin::Resume(None) => {
                 let current = self.session.clone();
@@ -976,16 +1197,23 @@ impl Driver {
                 let cwd = self.cwd();
                 let sent = self.client().map(|c| c.list_sessions(&cwd));
                 self.check(sent);
-                self.discover();
             }
-            Builtin::Resume(Some(id)) => self.resume(SessionEntry { id, ..SessionEntry::default() }),
+            Builtin::Resume(Some(id)) => match self.others.clone() {
+                // Reading every transcript takes a while: off the surface's thread.
+                Some(others) => self.background(move || Command::ResumeId(id, others.finder.sessions())),
+                None => self.resume_id(id),
+            },
             Builtin::New => {
                 self.t.reset_conversation();
+                self.t.last_session = None;
                 self.session = None;
+                self.source = None;
+                self.restore = None;
+                if let Some(c) = self.client() {
+                    c.history = None;
+                }
                 self.t.turn = Turn::Starting;
-                let cwd = self.cwd();
-                let sent = self.client().map(|c| c.new_session(&cwd));
-                self.check(sent);
+                self.start_new_session();
             }
             Builtin::Fork => self.fork(),
             Builtin::Mount(None) => {
@@ -1013,44 +1241,108 @@ impl Driver {
         }
     }
 
-    /// Leaves this session for `session`, which the agent loads (replaying
-    /// its conversation) or resumes.
-    fn resume(&mut self, session: SessionEntry) {
-        // Another harness's session: this agent continues it from its transcript.
-        if session.harness.is_some() {
-            return self.carry(&session);
+    /// Whether another provider's agent is about to take over the chat.
+    fn switching(&self) -> bool {
+        self.t.next_model.is_some() || self.reopening
+    }
+
+    /// While a switch is under way nothing may change the session: it takes
+    /// the conversation as it was when it began. Says so when one is.
+    fn refuse_while_switching(&mut self) -> bool {
+        if !self.switching() {
+            return false;
         }
+        self.composer.refuse("Wait for the switch to finish first", "error");
+        true
+    }
+
+    /// `/resume <id>`: a conversation the transcripts know, else the agent's own session.
+    fn resume_id(&mut self, id: String) {
+        if self.refuse_while_switching() {
+            return;
+        }
+        if let Ok(found) = transcript::pick(&self.discovered, &id, None) {
+            self.open_history(found.clone());
+        } else {
+            self.resume(SessionEntry { id, ..SessionEntry::default() });
+        }
+    }
+
+    /// Opens a session picked in the session picker where it was last used:
+    /// here, or in its own harness, which brings back its model.
+    fn reopen(&mut self, session: SessionEntry) {
+        if session.harness.is_some() { self.reopen_there(&session) } else { self.resume(session) }
+    }
+
+    /// Leaves this session for `session`, which the agent loads (replaying
+    /// its conversation) or resumes; another harness's goes on here from its
+    /// transcript.
+    fn resume(&mut self, session: SessionEntry) {
+        if self.refuse_while_switching() {
+            return;
+        }
+        if let Some(found) = self.found(&session) {
+            return self.open_history(found);
+        }
+        self.source = None;
+        if let Some(c) = self.client() {
+            c.history = None;
+        }
+        self.open_local(session);
+    }
+
+    fn open_local(&mut self, session: SessionEntry) {
         self.t.picker = None;
         if !self.can_load && !self.can_resume {
             let product = &self.info.product;
             self.composer.refuse(format!("{product} cannot resume sessions over ACP"), "error");
             return;
         }
-        self.previous = self.session.replace(session.id.clone());
-        self.t.reset_conversation();
-        self.t.resuming = Some(session.label());
-        self.t.turn = Turn::Starting;
-        let (cwd, load) = (session.cwd.unwrap_or_else(|| self.cwd()), self.can_load);
+        let (cwd, load) = (session.cwd.clone().unwrap_or_else(|| self.cwd()), self.can_load);
+        self.opening(&session);
         let sent = self.client().map(|c| c.open_session(&session.id, &cwd, load));
         self.check(sent);
     }
 
-    /// Starts a new session, sending the prompt `--from` left for it first.
+    /// Shows that `session` is being opened, in place of the conversation.
+    fn opening(&mut self, session: &SessionEntry) {
+        self.sent_here = false;
+        self.restoring = false;
+        let opened =
+            self.source.as_ref().filter(|s| s.id == session.id).map(|s| last_settings(self.others.as_ref(), s));
+        self.restore = opened.or_else(|| {
+            let key = format!("{}:{}", self.info.harness, session.id);
+            self.others.as_ref()?.finder.settings(&self.info.sandbox, &key)
+        });
+        self.provider_title = session.title.clone();
+        self.previous = self.session.replace(session.id.clone());
+        self.t.reset_conversation();
+        self.t.resuming = Some(session.label());
+        self.t.turn = Turn::Starting;
+    }
+
     fn start_new_session(&mut self) {
-        if let Some(text) = self.start_prompt.take() {
-            self.t.queue.insert(0, Prompt { text, ..Prompt::default() });
-        }
+        self.provider_title = None;
+        self.sent_here = false;
         let cwd = self.cwd();
-        let sent = self.client().map(|c| c.new_session(&cwd));
+        let model = self
+            .t
+            .option(Setting::Model)
+            .filter(|_| self.can_configure && self.source.is_some())
+            .map(|o| (o.id.clone(), o.current.clone()));
+        let sent = self.client().map(|c| match model {
+            Some((config, id)) => c.new_with_model(&cwd, &config, &id),
+            None => c.new_session(&cwd),
+        });
         self.check(sent);
     }
 
     /// Looks for the other harnesses' sessions, off the surface's thread.
-    fn discover(&self) {
+    fn discover(&self, rows: Vec<SessionEntry>) {
         let Some(others) = self.others.clone() else { return };
         let (tx, waker) = (self.commands.clone(), self.waker.clone());
         thread::spawn(move || {
-            if tx.send(Command::Discovered(others.finder.sessions())).is_ok()
+            if tx.send(Command::Discovered(rows, others.finder.sessions())).is_ok()
                 && let Some(waker) = &waker
             {
                 waker.wake();
@@ -1061,87 +1353,170 @@ impl Driver {
     /// Adds what the transcripts say to the picker, once the agent has listed
     /// its own sessions: the model each last used, and the sessions of the
     /// other harnesses in this workspace.
-    fn merge_discovered(&mut self) {
+    fn merge_discovered(&self, picker: &mut SessionPicker) {
         let harness = self.info.harness.clone();
         let mut places = vec![self.cwd()];
         places.extend(self.workspace.as_ref().map(|w| crate::paths::container_path(&w.to_string_lossy())));
         places.retain(|p| !p.is_empty());
-        let Some(picker) = self.t.picker.as_mut().filter(|p| !p.loading) else { return };
-        for entry in picker.sessions.iter_mut().filter(|s| s.harness.is_none() && s.model.is_none()) {
-            entry.model = self
-                .discovered
-                .iter()
-                .find(|d| d.kind.harness() == harness && d.id == entry.id)
-                .and_then(|d| d.model.clone());
-        }
         for found in &self.discovered {
-            let kind = found.kind.harness();
-            let listed = picker.sessions.iter().any(|s| s.id == found.id && s.harness.as_deref() == Some(kind));
-            if kind == harness || listed || !places.iter().any(|p| found.in_workspace(p)) {
+            if !places.iter().any(|p| found.in_workspace(p)) {
                 continue;
             }
+            let kind = found.last_used().kind.harness();
+            let root = found.root();
+            // Two continuations of one session share its root: each is named by its own last part.
+            let shared = self.discovered.iter().filter(|d| d.root().key() == root.key()).count() > 1;
+            let id = if shared { &found.id } else { &root.id };
+            let local = |id: &str| found.parts().any(|p| p.kind.harness() == harness && p.id == id);
+            let mut title = found.title.clone();
+            picker.sessions.retain(|row| {
+                if row.harness.is_none() && local(&row.id) {
+                    if row.id == root.id && row.title.is_some() {
+                        title = row.title.clone();
+                    }
+                    return false;
+                }
+                row.id != *id
+            });
+            let continues_source = self
+                .source
+                .as_ref()
+                .is_some_and(|s| if shared { s.key() == found.key() } else { s.root().key() == root.key() });
+            if self.session.as_deref().is_some_and(local) || continues_source {
+                picker.current = Some(id.clone());
+                picker.sessions.retain(|s| Some(&s.id) != self.session.as_ref());
+            }
             picker.sessions.push(SessionEntry {
-                id: found.id.clone(),
-                title: found.title.clone(),
+                id: id.clone(),
+                title,
                 cwd: found.cwd.clone(),
-                updated: Some(crate::transcript::iso(found.updated)),
-                model: found.model.clone(),
-                harness: Some(kind.to_string()),
+                updated: Some(transcript::iso(found.last_used().updated)),
+                model: found.last_used().model.clone(),
+                harness: (kind != harness).then(|| kind.to_owned()),
             });
         }
         picker.sort_newest_first();
     }
 
-    /// The transcript behind another harness's session in the picker.
-    fn found(&self, session: &SessionEntry) -> Option<crate::transcript::Session> {
-        let harness = session.harness.as_deref()?;
-        self.discovered.iter().find(|d| d.kind.harness() == harness && d.id == session.id).cloned()
+    fn found(&self, session: &SessionEntry) -> Option<History> {
+        self.discovered.iter().find(|d| d.parts().any(|p| p.id == session.id)).cloned().map(|mut found| {
+            if session.title.is_some() {
+                found.title = session.title.clone();
+            }
+            found
+        })
     }
 
-    /// Continues another harness's session in this agent: a new session that
-    /// starts by reading its transcript, as `--from` does.
-    fn carry(&mut self, session: &SessionEntry) {
-        let staged = match (self.found(session), &self.others) {
-            (Some(found), Some(others)) => crate::transcript::stage(&found, &others.runtime, &others.sandbox_home)
-                .map(|prompt| (found.label(), prompt))
-                .map_err(|err| format!("{err:#}")),
-            _ => Err("sand no longer finds that session's transcript".to_string()),
+    fn open_history(&mut self, found: History) {
+        if !is_local(&found, &self.info) || !(self.can_load || self.can_resume) {
+            return self.carry(found);
+        }
+        let (history, items) = match stage_before(&found, self.others.as_ref(), self.can_load) {
+            Ok(staged) => staged,
+            Err(e) => return self.history_error(format!("{e:#}")),
         };
-        match staged {
-            Ok((label, prompt)) => {
-                self.t.picker = None;
-                self.t.reset_conversation();
-                self.t.entries.push(Entry::Notice(format!("Continuing {label} here, from its transcript")));
-                self.session = None;
-                self.t.turn = Turn::Starting;
-                self.start_prompt = Some(prompt);
-                self.start_new_session();
-            }
-            Err(err) => {
-                if let Some(picker) = self.t.picker.as_mut() {
-                    picker.error = Some(err);
-                }
-            }
+        if let Some(c) = self.client() {
+            c.history = history;
+        }
+        let entry = entry_of(&found);
+        self.source = Some(found);
+        self.open_local(entry);
+        self.t.replay(items);
+    }
+
+    /// The history could not be opened. From the picker, it says so and the
+    /// chat stays as it was; with no session to stay in (a `--from` start, or
+    /// a resume that failed), the chat goes on in a new one, without it.
+    fn history_error(&mut self, message: String) {
+        if let Some(p) = &mut self.t.picker {
+            p.error = Some(message);
+            return;
+        }
+        self.t.error(message, None);
+        if self.session.is_some() || self.agent.is_none() {
+            self.t.turn = Turn::Idle;
+            return;
+        }
+        self.source = None;
+        self.restore = None;
+        if let Some(c) = self.client() {
+            c.history = None;
+        }
+        self.t.turn = Turn::Starting;
+        self.start_new_session();
+    }
+
+    fn carry(&mut self, found: History) {
+        let Some(others) = &self.others else {
+            return self.history_error("sand cannot carry that conversation into this chat".to_string());
+        };
+        if self.agent.as_ref().is_some_and(|a| !a.client.system_prompt) {
+            return self.history_error(format!(
+                "{} cannot receive background context. Update its ACP adapter.",
+                self.info.product
+            ));
+        }
+        let (note, items) = match transcript::stage_items(&found, &others.runtime, &others.sandbox_home) {
+            Ok(pair) => pair,
+            Err(e) => return self.history_error(format!("{e:#}")),
+        };
+        if let Some(c) = self.client() {
+            c.history = Some(note);
+        }
+        // From this harness (another sandbox, or the host), it keeps its model.
+        let used = found.last_used();
+        self.restore = (used.kind.harness() == self.info.harness).then(|| last_settings(self.others.as_ref(), used));
+        self.source = Some(found);
+        self.t.picker = None;
+        self.t.reset_conversation();
+        self.t.replay(items);
+        self.session = None;
+        self.t.turn = Turn::Starting;
+        self.start_new_session();
+    }
+
+    fn link_source(&mut self) {
+        if let (Some(parent), Some(id), Some(others)) = (&self.source, &self.session, &self.others)
+            && let Err(e) = others.finder.link(&self.info.sandbox, &format!("{}:{id}", self.info.harness), parent)
+        {
+            self.t.error(format!("Could not save conversation: {e:#}"), None);
         }
     }
 
-    /// Continues another harness's session in that harness: the chat ends and
-    /// sand starts again with it, in its sandbox, resuming the session.
-    fn switch(&mut self, session: &SessionEntry) {
+    /// Opens another harness's session in that harness, behind this chat,
+    /// which stays as it is until that one is ready to take its place.
+    fn reopen_there(&mut self, session: &SessionEntry) {
+        if self.refuse_while_switching() {
+            return;
+        }
+        if self.t.turn != Turn::Idle {
+            self.composer.refuse("Wait for the turn to finish first", "error");
+            return;
+        }
         let Some(found) = self.found(session) else {
             if let Some(picker) = self.t.picker.as_mut() {
                 picker.error = Some("sand no longer finds that session's transcript".to_string());
             }
             return;
         };
-        super::request_switch(super::Switch {
-            harness: found.kind.harness().to_string(),
-            sandbox: found.sandbox.clone(),
-            session: found.id.clone(),
-            workspace: self.workspace.clone(),
-        });
         self.t.picker = None;
-        self.quit();
+        self.t.resuming = Some(session.label());
+        self.t.turn = Turn::Starting;
+        self.reopening = true;
+        self.begin_reopen(found);
+    }
+
+    /// Where the chat goes on, once it left the harness sand was started with.
+    pub fn moved_to(&self) -> Option<super::Place> {
+        let here = || Some(format!("{}:{}", self.info.harness, self.session.as_deref()?));
+        // Until something is said here, the conversation is still the one it came from.
+        let session = if self.sent_here { here() } else { self.source.as_ref().map(History::key) };
+        self.moved.then(|| super::Place {
+            harness: self.info.harness.clone(),
+            sandbox: self.info.sandbox.clone(),
+            session,
+            workspace: self.workspace.clone(),
+        })
     }
 
     /// Goes on in a copy of this session, its conversation kept on screen.
@@ -1191,7 +1566,9 @@ impl Driver {
                 link.text = files::contents(root, &self.mounts, link);
             }
         }
+        self.remember();
         self.t.notes.clear();
+        self.sent_here = true;
         self.t.prompt(&prompt, Instant::now());
         let sent = self.client().map(|c| c.prompt(&session, &prompt));
         self.check(sent);
@@ -1201,6 +1578,8 @@ impl Driver {
         if (self.composer.is_empty() && self.composer.images.is_empty()) || self.t.turn == Turn::Exited {
             return;
         }
+        // It goes to the conversation, not to the subagent on screen.
+        self.t.view_agent(None);
         if !self.composer.images.is_empty() && !self.can_image && self.session.is_some() {
             let product = &self.info.product;
             self.composer.refuse(format!("{product} does not take images over ACP; remove them to send"), "error");
@@ -1371,11 +1750,11 @@ impl Driver {
             picker.step(1);
         } else if key.is("enter") {
             if let Some(session) = picker.chosen().cloned() {
-                self.resume(session);
+                self.reopen(session);
             }
         } else if key.is("tab") {
             if let Some(session) = picker.chosen().filter(|s| s.harness.is_some()).cloned() {
-                self.switch(&session);
+                self.resume(session);
             }
         } else if key.is("backspace") {
             picker.query.pop();
@@ -1403,38 +1782,131 @@ impl Driver {
     /// The model picker's menu opened, highlighting the current model, or closed.
     fn open_model_menu(&mut self, open: bool) {
         if !open {
+            if self.t.next_model.is_none() {
+                self.preview_agent = None;
+            }
             self.t.model_menu = None;
             return;
         }
         if self.t.model_menu.is_some() {
             return;
         }
-        let (choices, current) = self.t.choices(Setting::Model);
-        let active = choices.iter().position(|c| Some(c.id.as_str()) == current).unwrap_or(0);
-        self.t.model_menu = Some(ModelMenu { query: String::new(), active });
+        if self.t.other_models.is_empty() && self.t.other_harness.is_some() {
+            self.preview_models(false);
+        }
+        self.load_preferences();
+        self.show_model_tab(self.t.first_model_tab(&self.info.harness));
+    }
+
+    /// Shows `tab` in the model picker, highlighting the current model there.
+    fn show_model_tab(&mut self, tab: Tab) {
+        self.t.model_menu = Some(ModelMenu { query: String::new(), active: 0, tab });
+        let (_, current) = self.t.choices(Setting::Model);
+        let rows = self.t.model_matches(&self.info.harness);
+        let active = rows.iter().position(|r| !r.other && Some(r.choice.id.as_str()) == current).unwrap_or(0);
+        if let Some(menu) = &mut self.t.model_menu {
+            menu.active = active;
+        }
+    }
+
+    /// The tab `by` places after the one shown, wrapping around.
+    fn step_model_tab(&mut self, by: isize) {
+        let Some(menu) = &self.t.model_menu else { return };
+        let providers = self.t.model_providers(&self.info.harness);
+        let mut tabs: Vec<_> =
+            std::iter::once(Tab::Favourites).chain(providers.into_iter().map(Tab::Provider)).collect();
+        let at = tabs.iter().position(|tab| *tab == menu.tab).unwrap_or(0) as isize;
+        let next = (at + by).rem_euclid(tabs.len() as isize) as usize;
+        self.show_model_tab(tabs.swap_remove(next));
+    }
+
+    /// Other sessions may have changed them since.
+    fn load_preferences(&mut self) {
+        let Some(dirs) = &self.info.dirs else { return };
+        match Preferences::load(dirs) {
+            Ok(preferences) => self.t.preferences = preferences,
+            Err(e) => self.composer.refuse(format!("Could not read your model preferences: {e:#}"), "error"),
+        }
+    }
+
+    /// Changes the preferences and saves them; false when that failed.
+    fn prefer(&mut self, change: impl FnOnce(&mut Preferences)) -> bool {
+        let Some(dirs) = &self.info.dirs else {
+            change(&mut self.t.preferences);
+            return true;
+        };
+        match Preferences::update(dirs, change) {
+            Ok(preferences) => {
+                self.t.preferences = preferences;
+                true
+            }
+            Err(e) => {
+                self.composer.refuse(format!("Could not save your model preferences: {e:#}"), "error");
+                false
+            }
+        }
+    }
+
+    fn toggle_favourite(&mut self, model: Model) {
+        let on = !self.t.preferences.is_favourite(&model.harness, &model.id);
+        self.prefer(|p| p.set_favourite(model, on));
+    }
+
+    /// Makes the model and effort in use the default for new sessions, and
+    /// their harness the one a plain `sand` starts; or clears the default.
+    fn set_default_model(&mut self, on: bool) {
+        let default = if on { self.t.as_default(&self.info.harness) } else { None };
+        if on && default.is_none() {
+            return;
+        }
+        if !self.prefer(|p| p.default = default) || !on {
+            return;
+        }
+        if let Some(dirs) = &self.info.dirs
+            && let Err(e) = super::settings::set_default_harness(&dirs.config_file, &self.info.harness)
+        {
+            let product = &self.info.product;
+            let error = format!("The default model is saved, but not {product} as the default harness: {e:#}");
+            self.composer.refuse(error, "error");
+        }
     }
 
     /// The keys while the model menu is open: typing searches, the arrows
     /// move the highlight, Enter picks it and Escape closes.
     fn model_menu_key(&mut self, key: &Key) {
-        let matches = self.t.model_matches();
+        let matches = self.t.model_matches(&self.info.harness);
         let count = matches.len();
+        let active = self.t.model_menu.as_ref().map_or(0, |menu| menu.active).min(count.saturating_sub(1));
         if key.is("enter") || key.is("tab") {
-            let active = self.t.model_menu.as_ref().map_or(0, |menu| menu.active);
-            let picked = matches.get(active.min(count.saturating_sub(1))).map(|m| m.id.clone());
-            self.t.model_menu = None;
-            if let Some(value) = picked {
-                self.pick(Setting::Model, &value);
+            if let Some(row) = matches.get(active) {
+                if row.other {
+                    self.pick_other(&row.choice.id);
+                } else {
+                    self.open_model_menu(false);
+                    self.pick(Setting::Model, &row.choice.id);
+                }
             }
             return;
         }
+        if key.is("left") || key.is("right") {
+            return self.step_model_tab(if key.is("left") { -1 } else { 1 });
+        }
+        if key.is("ctrl+f") {
+            if let Some(model) = matches.get(active).and_then(Row::model) {
+                self.toggle_favourite(model);
+            }
+            return;
+        }
+        if key.is("ctrl+s") || key.is("cmd+s") {
+            return self.set_default_model(true);
+        }
         let Some(menu) = self.t.model_menu.as_mut() else { return };
         if key.is("escape") || key.is("ctrl+c") {
-            self.t.model_menu = None;
+            self.open_model_menu(false);
         } else if key.is("up") && count > 0 {
-            menu.active = (menu.active + count - 1) % count;
+            menu.active = (active + count - 1) % count;
         } else if key.is("down") && count > 0 {
-            menu.active = (menu.active + 1) % count;
+            menu.active = (active + 1) % count;
         } else if key.is("backspace") {
             menu.query.pop();
             menu.active = 0;
@@ -1468,10 +1940,7 @@ impl Driver {
     /// Stops the turn; a permission still waiting is answered as cancelled.
     fn cancel(&mut self) {
         let Some(session) = self.session.clone() else { return };
-        if let Some(permission) = self.t.permission.take() {
-            let sent = self.client().map(|c| c.permit(permission.request, None));
-            self.check(sent);
-        }
+        self.cancel_own_asks();
         let sent = self.client().map(|c| c.cancel(&session));
         self.check(sent);
         self.pause_queue();
@@ -1526,8 +1995,17 @@ impl Driver {
         {
             self.t.access = false;
         }
-        if !matches!(msg, Msg::ModelMenu(_) | Msg::Pick(Setting::Effort, _) | Msg::Edit { .. }) {
-            self.t.model_menu = None;
+        if !matches!(
+            msg,
+            Msg::ModelMenu(_)
+                | Msg::ModelTab(_)
+                | Msg::Favourite(_)
+                | Msg::DefaultModel(_)
+                | Msg::OtherModel(_)
+                | Msg::Pick(Setting::Effort, _)
+                | Msg::Edit { .. }
+        ) {
+            self.open_model_menu(false);
         }
         // So does the efforts' panel; a pick in it closes it too.
         if self.t.effort_menu && !matches!(msg, Msg::EffortMenu(_) | Msg::Edit { .. } | Msg::Focus) {
@@ -1541,6 +2019,11 @@ impl Driver {
             }
             Msg::Submit => self.submit(),
             Msg::Stop => self.cancel(),
+            Msg::ViewAgent(name) => self.t.view_agent(name.as_deref()),
+            Msg::StopAgent(id) => {
+                let sent = self.client().map(|c| c.cancel(&id));
+                self.check(sent);
+            }
             Msg::Answer(approval) => self.answer(approval),
             Msg::AnswerOption(index) => {
                 if let Some((id, option)) = self.t.answer_option(index) {
@@ -1554,10 +2037,11 @@ impl Driver {
             Msg::Choose(choice) => self.choose(Some(choice)),
             Msg::Pick(setting, value) => self.pick(setting, &value),
             Msg::ModelMenu(open) => self.open_model_menu(open),
+            Msg::OtherModel(id) => self.pick_other(&id),
             Msg::Complete(index) => self.accept(index, true),
             Msg::Session(item) => {
                 if let Some((_, session)) = self.picked(&item) {
-                    self.resume(session);
+                    self.reopen(session);
                 }
             }
             Msg::HoverSession(item) => {
@@ -1569,12 +2053,12 @@ impl Driver {
             }
             Msg::ResumeChosen => {
                 if let Some(session) = self.t.picker.as_ref().and_then(SessionPicker::chosen).cloned() {
-                    self.resume(session);
+                    self.reopen(session);
                 }
             }
             Msg::SwitchChosen => {
                 if let Some(session) = self.t.picker.as_ref().and_then(SessionPicker::chosen).cloned() {
-                    self.switch(&session);
+                    self.resume(session);
                 }
             }
             Msg::ClosePicker => self.t.picker = None,
@@ -1689,6 +2173,9 @@ impl Driver {
             Msg::CloseChanges => self.t.changes = None,
             Msg::AccessMenu(open) => self.t.access = open,
             Msg::EffortMenu(open) => self.t.effort_menu = open,
+            Msg::ModelTab(tab) => self.show_model_tab(tab),
+            Msg::Favourite(model) => self.toggle_favourite(model),
+            Msg::DefaultModel(on) => self.set_default_model(on),
             Msg::ShowUsage => {
                 self.t.usage = true;
                 // Opening the panel and clicking Refresh both request fresh data.
@@ -1700,7 +2187,7 @@ impl Driver {
                 }
             }
             Msg::Settings(Action::Open) => {
-                self.t.model_menu = None;
+                self.open_model_menu(false);
                 match crate::paths::Dirs::discover().and_then(|dirs| Dialog::open(dirs.config_file)) {
                     Ok(dialog) => self.t.settings = Some(dialog),
                     Err(err) => self.composer.refuse(format!("Could not open settings: {err}"), "error"),
@@ -1708,10 +2195,7 @@ impl Driver {
             }
             Msg::Settings(_) => {}
             Msg::CloseUsage => self.t.usage = false,
-            Msg::Suggest(prompt) => {
-                self.composer.set(&prompt);
-                self.submit();
-            }
+            Msg::Sessions => self.builtin(Builtin::Sessions),
             Msg::Focus => {}
         }
     }
@@ -1828,7 +2312,9 @@ impl Driver {
             }
         }
         if key.is("escape") {
-            if working {
+            if self.t.viewing.is_some() {
+                self.t.view_agent(None);
+            } else if working {
                 self.cancel();
             }
         } else if is_interrupt(key) {
@@ -1860,7 +2346,19 @@ impl Driver {
 
     /// Switches `setting` to `value`, one of the agent's choices.
     fn pick(&mut self, setting: Setting, value: &str) {
-        let Some(session) = self.session.clone() else { return };
+        if self.session.is_none() || self.t.turn == Turn::Starting {
+            return;
+        }
+        if setting == Setting::Model {
+            self.preview_agent = None;
+            self.t.next_model = None;
+        }
+        self.set(setting, value);
+    }
+
+    /// Asks the agent for `value`; false when it already has it.
+    fn set(&mut self, setting: Setting, value: &str) -> bool {
+        let Some(session) = self.session.clone() else { return false };
         let sent = match self.t.option(setting) {
             Some(option) if option.current != value => {
                 let id = option.id.clone();
@@ -1874,9 +2372,10 @@ impl Driver {
                 self.asked_mode = Some(value.to_string());
                 self.client().map(|c| c.set_mode(&session, value))
             }
-            _ => return,
+            _ => return false,
         };
         self.check(sent);
+        true
     }
 
     /// Shift+Tab: the next mode, as the mode chip would pick it.
@@ -1888,6 +2387,44 @@ impl Driver {
             self.pick(Setting::Mode, &mode);
         }
     }
+}
+
+/// What a session last ran with: written down, or else as its transcript says.
+fn last_settings(others: Option<&super::Others>, session: &History) -> Settings {
+    let stored = || others?.finder.settings(session.sandbox.as_deref()?, &session.key());
+    stored().unwrap_or_else(|| session.settings())
+}
+
+/// The agent's own value for `value` of `setting`, if it still offers it.
+fn choice_for(t: &Transcript, setting: Setting, value: &str) -> Option<String> {
+    let choices = t.choices(setting).0;
+    let choice = match setting {
+        Setting::Model => super::model::model_choice(choices, value),
+        _ => choices.iter().find(|c| c.id == value),
+    };
+    choice.map(|c| c.id.clone())
+}
+
+/// Whether the agent of `info` holds `found` itself, and so can resume it.
+fn is_local(found: &History, info: &Info) -> bool {
+    found.kind.harness() == info.harness && found.sandbox.as_deref() == Some(&info.sandbox) && found.origin.is_none()
+}
+
+/// What the agent opening `found` does not replay, staged for it to read: the
+/// older providers' parts, or all of it when it can only resume.
+fn stage_before(
+    found: &History,
+    others: Option<&super::Others>,
+    can_load: bool,
+) -> Result<(Option<String>, Vec<transcript::Item>)> {
+    let before = if can_load { found.prefix() } else { Some(found.clone()) };
+    let (Some(others), Some(before)) = (others, before) else { return Ok((None, Vec::new())) };
+    let (note, items) = transcript::stage_items(&before, &others.runtime, &others.sandbox_home)?;
+    Ok((Some(note), items))
+}
+
+fn entry_of(found: &History) -> SessionEntry {
+    SessionEntry { id: found.id.clone(), title: found.title.clone(), cwd: found.cwd.clone(), ..SessionEntry::default() }
 }
 
 /// Waits a moment for the agent to exit, then stops it.
@@ -1913,6 +2450,7 @@ fn log_tail(path: Option<&Path>) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::servers::ServerState;
     use super::*;
     use crate::native::model::{Permission, PermissionOption};
 
@@ -1925,6 +2463,56 @@ mod tests {
 
     fn ctrl(name: &str) -> Key {
         Key { ctrl: true, ..Key::named(name) }
+    }
+
+    /// The models the picker lists, by id.
+    fn listed(d: &Driver) -> Vec<String> {
+        d.t.model_matches(&d.info.harness).into_iter().map(|r| r.choice.id).collect()
+    }
+
+    #[test]
+    fn favourites_and_the_default_model_carry_over_to_new_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        let dirs = crate::paths::Dirs {
+            data: dir.path().into(),
+            home: dir.path().into(),
+            config_file: dir.path().join("config.toml"),
+        };
+        fs::create_dir_all(dirs.locks_dir()).unwrap();
+        fs::write(&dirs.config_file, "default_harness = \"codex\"\n").unwrap();
+        let (mut d, _) = with_history(dir.path());
+        d.info.dirs = Some(dirs.clone());
+        d.t.set_options(&configured("opus", "high")["configOptions"]);
+        d.msg(Msg::ModelMenu(true));
+        d.key(&ctrl("f"));
+        d.key(&ctrl("s"));
+        assert!(d.t.model_menu.is_some() && d.composer.alert().is_none(), "the picker stays open");
+        // A plain `sand` starts the default model's harness.
+        assert_eq!(fs::read_to_string(&dirs.config_file).unwrap(), "default_harness = \"claude\"\n");
+        d.key(&Key::named("left"));
+        assert_eq!(d.t.model_menu.as_ref().unwrap().tab, Tab::Favourites);
+        assert_eq!(listed(&d), ["opus"]);
+
+        // Another run: the agent starts on its own default, then goes to the person's.
+        let new = |d: &mut Driver| {
+            let mut result = configured("sonnet", "medium");
+            result["sessionId"] = "N".into();
+            d.response(Call::NewSession, Ok(result), Instant::now());
+        };
+        let (mut d, sent) = with_history(dir.path());
+        d.info.dirs = Some(dirs);
+        new(&mut d);
+        d.response(Call::SetConfig, Ok(configured("opus", "medium")), Instant::now());
+        d.response(Call::SetConfig, Ok(configured("opus", "high")), Instant::now());
+        assert_eq!((in_use(&d), d.t.turn), ((Some("opus"), Some("high")), Turn::Idle));
+        assert_eq!(sent.methods().iter().filter(|m| *m == "session/set_config_option").count(), 2);
+        d.msg(Msg::ModelMenu(true));
+        assert_eq!(d.t.model_menu.as_ref().unwrap().tab, Tab::Favourites, "it opens on the favourites");
+        // Cleared, the agent's own default stands.
+        d.msg(Msg::DefaultModel(false));
+        d.msg(Msg::ModelMenu(false));
+        new(&mut d);
+        assert_eq!((in_use(&d), d.t.turn), ((Some("sonnet"), Some("medium")), Turn::Idle));
     }
 
     #[test]
@@ -1941,16 +2529,16 @@ mod tests {
             d.key(&Key { text: Some(ch.into()), ..Key::named(ch.to_lowercase()) });
         }
         assert_eq!(d.t.model_menu.as_ref().map(|m| m.query.as_str()), Some("Ha"));
-        assert_eq!(d.t.model_matches().iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["haiku"]);
+        assert_eq!(listed(&d), ["haiku"]);
         assert!(d.composer.is_empty());
         d.key(&Key::named("backspace"));
         d.key(&Key::named("backspace"));
-        assert_eq!(d.t.model_matches().len(), 3);
+        assert_eq!(listed(&d).len(), 3);
         // Words match anywhere, in any order.
         for ch in ["5", " ", "s", "o"] {
             d.key(&Key { text: Some(ch.into()), ..Key::named(if ch == " " { "space" } else { ch }) });
         }
-        assert_eq!(d.t.model_matches().iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["sonnet"]);
+        assert_eq!(listed(&d), ["sonnet"]);
         d.key(&Key::named("escape"));
         assert!(d.t.model_menu.is_none());
         // Enter picks and closes; the keys are the composer's again.
@@ -2461,7 +3049,7 @@ mod tests {
         d.msg(Msg::ShowUsage);
         assert_eq!(asked.load(Ordering::SeqCst), 1);
         assert_eq!(d.t.activity_updated_at, None);
-        let activity = crate::activity::Activity { today: 7, days: vec![] };
+        let activity = crate::activity::Activity { today: 7, ..Default::default() };
         d.update(Update::Activity(activity.clone()));
         let updated = d.t.activity_updated_at.unwrap();
         d.msg(Msg::ShowUsage); // Refresh while the panel is open.
@@ -2640,9 +3228,13 @@ mod tests {
             cwd: Some("/w".into()),
             title: Some("fix the login".into()),
             model: Some("astra".into()),
+            effort: Some("high".into()),
             updated: 1_797_851_710,
             path: file,
             sandbox: Some("codex-w".into()),
+            earlier: Vec::new(),
+            origin: None,
+            answered: true,
         }
     }
 
@@ -2660,7 +3252,9 @@ mod tests {
         let listed = serde_json::json!({"sessions": [
             {"sessionId": "C1", "title": "Mine", "cwd": "/w", "updatedAt": "2026-12-01T00:00:00Z"}
         ]});
+        let rows = listed["sessions"].as_array().unwrap().iter().filter_map(SessionEntry::parse).collect();
         d.response(Call::ListSessions, Ok(listed), Instant::now());
+        assert!(d.t.picker.as_ref().unwrap().sessions.is_empty());
         let mut mine = codex_session(dir);
         mine.kind = crate::transcript::Kind::Claude;
         mine.id = "C1".into();
@@ -2668,7 +3262,7 @@ mod tests {
         let mut elsewhere = codex_session(dir);
         elsewhere.id = "other-dir".into();
         elsewhere.cwd = Some("/elsewhere".into());
-        d.command(Command::Discovered(vec![codex_session(dir), mine, elsewhere]));
+        d.command(Command::Discovered(rows, vec![codex_session(dir), mine, elsewhere]));
         d
     }
 
@@ -2683,15 +3277,54 @@ mod tests {
     }
 
     #[test]
+    fn a_provider_switch_keeps_one_current_row_and_only_a_reply_changes_its_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut d = with_others(dir.path());
+        let original = codex_session(dir.path());
+        let mut child = original.clone();
+        child.kind = crate::transcript::Kind::Claude;
+        child.id = "new-claude".into();
+        child.model = Some("opus".into());
+        child.updated += 100;
+        child.earlier = vec![original.clone()];
+        d.session = Some(child.id.clone());
+        d.source = Some(original.clone());
+
+        // The adapter may list a new session before it has written any history.
+        for (saved, answered) in [(false, false), (true, false), (true, true)] {
+            child.answered = answered;
+            d.discovered = vec![if saved { child.clone() } else { original.clone() }];
+            let mut picker = SessionPicker {
+                current: d.session.clone(),
+                sessions: vec![SessionEntry {
+                    id: child.id.clone(),
+                    title: Some("Other title".into()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            d.merge_discovered(&mut picker);
+            assert_eq!(picker.sessions.len(), 1);
+            let row = &picker.sessions[0];
+            assert_eq!(row.id, original.id);
+            assert_eq!(row.title, original.title);
+            assert_eq!(picker.current.as_ref(), Some(&row.id));
+            let used = if answered { &child } else { &original };
+            assert_eq!(row.model, used.model);
+            assert_eq!(row.harness.as_deref(), (!answered).then_some("codex"));
+            assert_eq!(row.updated, Some(transcript::iso(used.updated)));
+        }
+    }
+
+    #[test]
     fn another_harnesss_session_continues_here_from_its_transcript() {
         let dir = tempfile::tempdir().unwrap();
         let mut d = with_others(dir.path());
-        d.key(&Key::named("enter"));
-        assert!(d.t.picker.is_none());
+        d.key(&Key::named("tab"));
+        assert!(!d.quit && d.t.picker.is_none());
         assert_eq!((d.session.as_deref(), d.t.turn), (None, Turn::Starting));
-        assert!(matches!(d.t.entries.last(), Some(Entry::Notice(t)) if t.contains("Codex session 0199-cod")));
-        let prompt = &d.t.queue[0].text;
-        assert!(prompt.contains("/home/agent/.sand/transcripts/codex-0199-codex.md"), "{prompt}");
+        assert!(matches!(d.t.entries.as_slice(), [Entry::User(t,_)] if t == "fix the login"));
+        assert!(d.t.queue.is_empty());
         assert!(
             fs::read_to_string(dir.path().join("runtime/transcripts/codex-0199-codex.md"))
                 .unwrap()
@@ -2700,50 +3333,241 @@ mod tests {
     }
 
     #[test]
-    fn tab_switches_to_the_sessions_own_harness() {
+    fn enter_resumes_a_session_in_its_own_harness() {
         let dir = tempfile::tempdir().unwrap();
         let mut d = with_others(dir.path());
-        d.key(&Key::named("tab"));
-        assert!(d.quit && d.t.picker.is_none());
-        let switch = super::super::switch_requested().unwrap();
-        assert_eq!(
-            switch,
-            super::super::Switch {
-                harness: "codex".into(),
-                sandbox: Some("codex-w".into()),
-                session: "0199-codex".into(),
-                workspace: Some(PathBuf::from("/w")),
-            }
-        );
-        // This harness's own session has nothing to switch to.
+        d.key(&Key::named("enter"));
+        assert!(!d.quit && d.t.picker.is_none(), "the chat stays open");
+        assert!(d.reopening && d.t.turn == Turn::Starting);
+        assert_eq!(d.t.resuming.as_deref(), Some("fix the login"));
+        assert_eq!((d.info.harness.as_str(), d.session.as_deref()), ("claude", Some("S")), "until it is ready");
+        // This harness's own session has nothing to switch, and resumes here.
         let mut d = with_others(dir.path());
+        d.can_load = true;
+        d.info.sandbox = "codex-w".into();
         d.key(&Key::named("down"));
         d.key(&Key::named("tab"));
-        assert!(!d.quit && super::super::switch_requested().is_none());
+        assert!(d.t.picker.is_some() && d.session.as_deref() == Some("S"));
+        d.key(&Key::named("enter"));
+        assert!(!d.reopening && d.t.turn == Turn::Starting);
+        assert_eq!(d.session.as_deref(), Some("C1"));
     }
 
     #[test]
     fn from_resumes_its_own_harnesss_session_or_falls_back_to_the_transcript() {
         let caps = |load: bool| serde_json::json!({"agentCapabilities": {"loadSession": load}});
+        let dir = tempfile::tempdir().unwrap();
         let start = || {
-            let mut d = idle();
+            let mut d = with_others(dir.path());
+            d.info.harness = "codex".into();
+            d.info.sandbox = "codex-w".into();
+            d.session = None;
             d.t.turn = Turn::Starting;
-            d.start_resume = Some(("S7".into(), Some("Fix the login".into())));
-            d.start_prompt = Some("read the transcript".into());
+            d.source = Some(codex_session(dir.path()));
             d
         };
         let mut d = start();
         d.response(Call::Initialize, Ok(caps(true)), Instant::now());
-        assert_eq!((d.session.as_deref(), d.t.resuming.as_deref()), (Some("S7"), Some("Fix the login")));
+        assert_eq!((d.session.as_deref(), d.t.resuming.as_deref()), (Some("0199-codex"), Some("fix the login")));
         assert!(d.t.queue.is_empty(), "resuming sends no prompt");
         // It could not be resumed: a new session, from the transcript.
         d.response(Call::LoadSession, Err("gone".into()), Instant::now());
         assert_eq!((d.session.as_deref(), d.t.turn), (None, Turn::Starting));
-        assert_eq!(d.t.queue[0].text, "read the transcript");
+        assert!(d.t.queue.is_empty() && matches!(d.t.entries.as_slice(), [Entry::User(..), Entry::Notice(..)]));
+        assert!(matches!(&d.t.entries[1], Entry::Notice(n) if n.contains("gone") && n.contains("transcript")));
 
         let mut d = start();
         d.response(Call::Initialize, Ok(caps(false)), Instant::now());
-        assert!(d.t.resuming.is_none() && d.t.queue[0].text == "read the transcript", "an agent that cannot load");
+        assert!(d.t.resuming.is_none() && d.t.queue.is_empty(), "an agent that cannot load");
+    }
+
+    /// What a test agent was sent.
+    #[derive(Clone, Default)]
+    struct Sent(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl io::Write for Sent {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Sent {
+        fn methods(&self) -> Vec<String> {
+            let text = String::from_utf8(self.0.lock().unwrap().clone()).unwrap();
+            text.lines()
+                .filter_map(|l| serde_json::from_str::<Value>(l).ok()?["method"].as_str().map(str::to_string))
+                .collect()
+        }
+    }
+
+    #[test]
+    fn a_from_start_that_cannot_carry_the_history_still_starts_a_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut d = with_others(dir.path());
+        d.t.picker = None;
+        d.info.harness = "codex".into();
+        d.info.sandbox = "codex-w".into();
+        d.session = None;
+        d.source = Some(codex_session(dir.path()));
+        let sent = Sent::default();
+        let (_tx, rx) = std::sync::mpsc::channel();
+        d.attach(Client::new(Box::new(sent.clone()), None), rx, None, None, "/w".into());
+        // It can neither load sessions nor take background context.
+        d.response(Call::Initialize, Ok(serde_json::json!({"agentCapabilities": {}})), Instant::now());
+        assert!(d.t.failure.as_ref().is_some_and(|f| f.message.contains("background context")));
+        assert_eq!((d.session.as_deref(), d.t.turn), (None, Turn::Starting));
+        assert!(d.source.is_none() && d.client().unwrap().history.is_none(), "without the history");
+        assert_eq!(sent.methods().last().map(String::as_str), Some("session/new"));
+    }
+
+    #[test]
+    fn the_agents_mcp_servers_are_as_it_last_reported_them() {
+        let mut d = idle();
+        d.session = None;
+        let (_tx, rx) = std::sync::mpsc::channel();
+        let mut client = Client::new(Box::new(Sent::default()), None);
+        client.servers = serde_json::json!([{"name": "sand-acp"}]);
+        d.attach(client, rx, None, None, "/w".into());
+        let init = serde_json::json!({"agentInfo": {"name": "@agentclientprotocol/claude-agent-acp", "version": "1"}});
+        d.response(Call::Initialize, Ok(init), Instant::now());
+        d.response(Call::NewSession, Ok(serde_json::json!({"sessionId": "S"})), Instant::now());
+        let states = |d: &Driver| -> Vec<(String, ServerState)> {
+            d.info.agent_mcp.iter().map(|s| (s.name.clone(), s.state)).collect()
+        };
+        assert!(d.info.mcp_awaited, "Claude Code tells with the first message");
+        assert_eq!(states(&d), [("sand-acp".to_string(), ServerState::Unreported)]);
+        let report = |status: &str| serde_json::json!([{"name": "gateway", "status": status}]);
+        d.incoming(Incoming::Servers(Some("S".into()), report("pending")));
+        assert!(!d.info.mcp_awaited);
+        assert_eq!(states(&d), [("gateway".to_string(), ServerState::Connecting)]);
+        d.incoming(Incoming::Servers(Some("another".into()), report("failed")));
+        assert_eq!(states(&d), [("gateway".to_string(), ServerState::Connecting)], "not this session's");
+        // Codex tells of a failure as a tool call of the session's own.
+        let failure = serde_json::json!({"sessionUpdate": "tool_call", "toolCallId": "m", "title": "mcp__gateway__startup", "status": "failed"});
+        d.incoming(Incoming::Update(Some("S".into()), failure));
+        assert_eq!(states(&d), [("gateway".to_string(), ServerState::Failed)]);
+    }
+
+    /// An agent that opens every session on Sonnet at medium, as its settings
+    /// file says; high effort comes with Opus only.
+    fn configured(model: &str, effort: &str) -> Value {
+        let efforts: &[&str] = if model == "opus" { &["medium", "high"] } else { &["medium"] };
+        let efforts: Vec<Value> = efforts.iter().map(|e| serde_json::json!({"value": e, "name": e})).collect();
+        serde_json::json!({"configOptions": [
+            {"id": "model", "category": "model", "currentValue": model, "options": [
+                {"value": "opus", "name": "Opus 5.6"}, {"value": "sonnet", "name": "Sonnet 5.6"}]},
+            {"id": "effort", "category": "thought_level", "currentValue": effort, "options": efforts}]})
+    }
+
+    /// A chat in the sandbox `one`, whose history is in `dir`.
+    fn with_history(dir: &Path) -> (Driver, Sent) {
+        let config = crate::config::Config::default();
+        let dirs = crate::paths::Dirs { data: dir.into(), home: dir.into(), config_file: dir.join("config.toml") };
+        fs::create_dir_all(dirs.history_dir("one")).unwrap();
+        let mut d = idle();
+        d.info.harness = "claude".into();
+        d.info.sandbox = "one".into();
+        d.others = Some(super::super::Others {
+            finder: transcript::Finder::new(&dirs, &config),
+            runtime: dirs.runtime_dir("one"),
+            sandbox_home: "/home/agent".into(),
+        });
+        let sent = Sent::default();
+        let (_tx, rx) = std::sync::mpsc::channel();
+        d.attach(Client::new(Box::new(sent.clone()), None), rx, None, None, "/w".into());
+        d.can_load = true;
+        d.session = Some("S".into());
+        d.t.turn = Turn::Idle;
+        (d, sent)
+    }
+
+    fn in_use(d: &Driver) -> (Option<&str>, Option<&str>) {
+        (d.t.choices(Setting::Model).1, d.t.choices(Setting::Effort).1)
+    }
+
+    #[test]
+    fn a_resumed_session_goes_back_to_its_model_and_effort_before_anything_is_sent() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut d, _) = with_history(dir.path());
+        d.t.set_options(&configured("sonnet", "medium")["configOptions"]);
+        d.msg(Msg::Pick(Setting::Model, "opus".into()));
+        d.response(Call::SetConfig, Ok(configured("opus", "medium")), Instant::now());
+        d.msg(Msg::Pick(Setting::Effort, "high".into()));
+        d.response(Call::SetConfig, Ok(configured("opus", "high")), Instant::now());
+
+        // Another run of sand: the agent opens it with its own defaults.
+        let (mut d, sent) = with_history(dir.path());
+        d.resume(SessionEntry { id: "S".into(), ..SessionEntry::default() });
+        d.send(Prompt::text("go on"));
+        d.response(Call::LoadSession, Ok(configured("sonnet", "medium")), Instant::now());
+        assert_eq!(d.t.turn, Turn::Starting, "the message waits");
+        d.response(Call::SetConfig, Ok(configured("opus", "medium")), Instant::now());
+        assert_eq!(d.t.turn, Turn::Starting, "the effort is offered with the model");
+        d.response(Call::SetConfig, Ok(configured("opus", "high")), Instant::now());
+        assert_eq!((in_use(&d), d.t.turn), ((Some("opus"), Some("high")), Turn::Working));
+        assert_eq!(
+            sent.methods(),
+            ["initialize", "session/load", "session/set_config_option", "session/set_config_option", "session/prompt"]
+        );
+
+        // Nothing carries over to a new session.
+        d.response(Call::Prompt, Ok(serde_json::json!({"stopReason": "end_turn"})), Instant::now());
+        d.builtin(Builtin::New);
+        let mut new = configured("sonnet", "medium");
+        new["sessionId"] = "N".into();
+        d.response(Call::NewSession, Ok(new), Instant::now());
+        assert_eq!((in_use(&d), d.t.turn), ((Some("sonnet"), Some("medium")), Turn::Idle));
+    }
+
+    #[test]
+    fn a_session_sand_has_no_settings_for_takes_them_from_its_transcript() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = |model: &str| {
+            let (mut d, _) = with_history(dir.path());
+            let mut found = codex_session(dir.path());
+            found.kind = crate::transcript::Kind::Claude;
+            found.sandbox = Some("one".into());
+            found.model = Some(model.into());
+            d.open_history(found);
+            d.response(Call::LoadSession, Ok(configured("sonnet", "medium")), Instant::now());
+            d
+        };
+        let mut d = open("claude-opus-5-6");
+        assert!(d.restoring);
+        // Refused, the session still begins.
+        d.response(Call::SetConfig, Err("no".into()), Instant::now());
+        assert!(d.t.turn == Turn::Idle && d.composer.alert().is_some());
+
+        let d = open("claude-fable-5");
+        assert_eq!((in_use(&d), d.t.turn), ((Some("sonnet"), Some("medium")), Turn::Idle));
+        assert!(d.t.entries.iter().any(|e| matches!(e, Entry::Notice(n) if n.contains("no longer offered"))));
+    }
+
+    #[test]
+    fn nothing_changes_the_session_while_a_model_switch_is_under_way() {
+        let mut d = working();
+        d.t.next_model = Some(Choice { id: "gpt".into(), name: "GPT".into(), description: None });
+        d.builtin(Builtin::New);
+        assert_eq!(d.session.as_deref(), Some("S"), "/new waits");
+        assert!(d.composer.alert().is_some_and(|a| a.text.contains("switch")));
+        d.resume(SessionEntry { id: "other".into(), ..SessionEntry::default() });
+        assert!(d.session.as_deref() == Some("S") && d.t.resuming.is_none(), "a picked session waits");
+        d.builtin(Builtin::Help);
+        assert!(matches!(d.t.entries.last(), Some(Entry::Notice(_))), "other commands still run");
+    }
+
+    #[test]
+    fn a_failed_session_list_says_why_beside_the_transcripts_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut d = with_others(dir.path());
+        d.builtin(Builtin::Sessions);
+        d.response(Call::ListSessions, Err("method not found".into()), Instant::now());
+        let picker = d.t.picker.as_ref().unwrap();
+        assert!(picker.error.as_deref().is_some_and(|e| e.contains("method not found")));
     }
 
     #[test]
@@ -2802,6 +3626,7 @@ mod tests {
             tool: "rm".into(),
             options: vec![option("a"), option("b")],
             selected: 0,
+            agent: None,
         });
         d.key(&up);
         assert_eq!((d.composer.draft.as_str(), d.t.permission.as_ref().map(|p| p.selected)), ("", Some(1)));

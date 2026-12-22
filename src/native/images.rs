@@ -12,7 +12,7 @@ use serde_json::Value;
 use tern_sdk::{Session, Waker, wire::MAX_BLOB};
 
 use super::clipboard::{png_size, sniff};
-use super::model::{Entry, ToolContent};
+use super::model::{Entry, ToolContent, Transcript};
 use super::view::Msg;
 use crate::sbx::Sbx;
 
@@ -129,8 +129,10 @@ fn load(source: Source, sandbox: Option<(Sbx, String)>) -> Loaded {
     Ok((bytes, mime))
 }
 
-fn images(entries: &mut [Entry]) -> impl Iterator<Item = &mut Inline> {
-    entries.iter_mut().flat_map(|entry| {
+/// The images of the conversation and of its subagents'.
+fn images(t: &mut Transcript) -> impl Iterator<Item = &mut Inline> {
+    let agents = t.agents.iter_mut().flat_map(|agent| agent.talk.entries.iter_mut());
+    t.entries.iter_mut().chain(agents).flat_map(|entry| {
         let mut one = None;
         let mut markdown = &mut [][..];
         let mut content = &mut [][..];
@@ -158,7 +160,7 @@ pub struct Loader(Option<Receiver<Loaded>>);
 impl Loader {
     pub fn poll(
         &mut self,
-        entries: &mut [Entry],
+        t: &mut Transcript,
         session: &mut Session<Msg>,
         sandbox: Option<(&Sbx, &str)>,
         waker: Option<&Waker>,
@@ -171,7 +173,7 @@ impl Loader {
                 Err(TryRecvError::Disconnected) => Err("Image loader stopped"),
             };
             self.0 = None;
-            if let Some(image) = images(entries).find(|i| matches!(i.state, State::Loading)) {
+            if let Some(image) = images(t).find(|i| matches!(i.state, State::Loading)) {
                 image.state = match result.and_then(|(bytes, mime)| {
                     let dims = png_size(&bytes);
                     let blob = session.blob(bytes, Some(mime)).map_err(|_| "Could not display image")?;
@@ -183,7 +185,7 @@ impl Loader {
                 changed = true;
             }
         }
-        for image in images(entries) {
+        for image in images(t) {
             if !matches!(image.state, State::Pending(_)) {
                 continue;
             }

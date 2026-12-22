@@ -1056,6 +1056,39 @@ fn agent_args(profile: &Profile, user: &[String]) -> Vec<String> {
 }
 
 pub fn run(args: RunArgs, dirs: &Dirs, config: &Config) -> Result<i32> {
+    run_inner(args, dirs, config, None)
+}
+
+/// Use normal setup and locking for a composer switch. The caller still owns
+/// the old agent until the candidate confirms the requested model.
+pub fn prepare_native(
+    harness: &str,
+    workspace: &Path,
+    name: Option<String>,
+    mode: Mode,
+    existing_only: bool,
+) -> Result<(native::Info, native::ChatSpec)> {
+    let dirs = Dirs::discover()?;
+    let config = Config::load(&dirs)?;
+    let args = RunArgs {
+        targets: vec![harness.to_string(), format!("{}:{mode}", workspace.display())],
+        name,
+        acp: true,
+        resume: existing_only,
+        on_conflict: Some(ConflictChoice::Merge),
+        ..Default::default()
+    };
+    let mut prepared = None;
+    run_inner(args, &dirs, &config, Some(&mut prepared))?;
+    prepared.context("sandbox setup was cancelled")
+}
+
+fn run_inner(
+    args: RunArgs,
+    dirs: &Dirs,
+    config: &Config,
+    target: Option<&mut Option<(native::Info, native::ChatSpec)>>,
+) -> Result<i32> {
     let cwd = env::current_dir().context("determining the current directory")?;
     let (harness, specs) = split_targets(&args.targets, config, &cwd, &dirs.home);
 
@@ -1069,7 +1102,7 @@ pub fn run(args: RunArgs, dirs: &Dirs, config: &Config) -> Result<i32> {
     let shell = opens_shell(&args, config, &req.profile.name);
     let native = native_eligible(&args, &req.profile, config, shell);
     let carried = carried_session(&args, &req, dirs, config, native)?;
-    // Tern's own chat would start without the carried session's prompt.
+    // Tern's own chat cannot restore Sand's cross-provider history.
     let handoff = if shell || carried.is_some() { None } else { tern_handoff(&args, &req, dirs, config, &cwd, native) };
     let profile = &req.profile;
 
@@ -1086,7 +1119,8 @@ pub fn run(args: RunArgs, dirs: &Dirs, config: &Config) -> Result<i32> {
     let setup = lock::setup(dirs, &req.name)?;
 
     // Tern's chat, opened by a session that has just set this sandbox up.
-    if args.acp
+    if target.is_none()
+        && args.acp
         && lock::handed_over(dirs, &req.name)
         && let Some(state) = state::load(dirs, &req.name)?
     {
@@ -1095,7 +1129,7 @@ pub fn run(args: RunArgs, dirs: &Dirs, config: &Config) -> Result<i32> {
 
     let (sbx, listed) = Sbx::connect_listing(!args.acp)?;
     // From here on, a Tern pane shows setup natively; sbx no longer gets the terminal then.
-    let sbx = if native && native::start(native_info(&req, dirs)) { sbx.quiet() } else { sbx };
+    let sbx = if target.is_some() || (native && native::start(native_info(&req, dirs))) { sbx.quiet() } else { sbx };
     if args.native && !native::active() {
         log::warn("--native: this terminal does not speak the Tern Surface Protocol; opening the terminal UI");
     }
@@ -1126,6 +1160,9 @@ pub fn run(args: RunArgs, dirs: &Dirs, config: &Config) -> Result<i32> {
         None => sbx.exists(&req.name)?,
     };
     let mut current = state::load(dirs, &req.name)?;
+    if target.is_some() && args.resume && !exists {
+        bail!("sandbox '{}' no longer exists. Retry to set it up", req.name);
+    }
     if !exists && current.is_some() {
         log::info("sand has a record of this sandbox but sbx does not; it was removed outside sand (history is kept)");
         state::forget(dirs, &req.name, true)?;
@@ -1133,6 +1170,12 @@ pub fn run(args: RunArgs, dirs: &Dirs, config: &Config) -> Result<i32> {
     }
     log::info(if exists { format!("found '{}'", req.name) } else { format!("no sandbox named '{}'", req.name) });
 
+    if target.is_some() && exists {
+        let saved = current.as_ref().context("the target sandbox is not managed by sand")?;
+        if saved.harness != profile.name || saved.mounts.primary != req.mounts.primary {
+            bail!("sandbox '{}' has a different harness or workspace", req.name);
+        }
+    }
     if req.kind == Kind::Dedicated && exists {
         bail!("a sandbox named '{}' already exists; --dedicated-scratch always creates a new one", req.name);
     }
@@ -1179,6 +1222,7 @@ pub fn run(args: RunArgs, dirs: &Dirs, config: &Config) -> Result<i32> {
     // A newer nightly image is looked for while the session runs (see `update`);
     // this is the restart onto one the person chose there.
     if let (true, Some(state)) = (exists, current.as_ref())
+        && target.is_none()
         && nightly_switch(&req, dirs, state)
         && alone_for_switch(dirs, &req.name)
     {
@@ -1355,19 +1399,21 @@ pub fn run(args: RunArgs, dirs: &Dirs, config: &Config) -> Result<i32> {
     runtime::write_info(&runtime_dir, &state.name, profile)?;
     // The checks run while the configuration is copied; a native surface does
     // not wait for them at all, its status fills in when they are done.
-    let checks = Checks::start(&sbx, &state, profile, args.acp, &runtime_dir);
+    let checks = target.is_none().then(|| Checks::start(&sbx, &state, profile, args.acp, &runtime_dir));
     let workspace = state.mounts.primary.as_ref().map(|m| m.path.as_path());
     sync_config(&sbx, dirs, config, &synced, &state.name, workspace)?;
 
-    if native::active() {
-        native::update(native::Update::Mounts(state.mounts.describe()));
-        if let Some(send) = native::updates() {
-            checks.deliver(send);
+    if let Some(checks) = checks {
+        if native::active() {
+            native::update(native::Update::Mounts(state.mounts.describe()));
+            if let Some(send) = native::updates() {
+                checks.deliver(send);
+            }
+        } else {
+            log::step("Checking agent API and MCP servers");
+            let (api, mcp_status) = checks.wait();
+            runtime::banner(&state.name, profile, &state.mounts, api, &mcp_status);
         }
-    } else {
-        log::step("Checking agent API and MCP servers");
-        let (api, mcp_status) = checks.wait();
-        runtime::banner(&state.name, profile, &state.mounts, api, &mcp_status);
     }
     if args.no_attach {
         log::ok(format!("sandbox '{}' is ready; `sand {} --resume` attaches to it", state.name, profile.name));
@@ -1400,24 +1446,47 @@ pub fn run(args: RunArgs, dirs: &Dirs, config: &Config) -> Result<i32> {
     // Others may set the sandbox up again from here on: it is ready.
     drop(setup);
     let workdir = worktree.as_ref().map(|wt| wt.path.as_path());
-    let first_prompt = match &carried {
-        Some(session) => Some(transcript::stage(session, &dirs.runtime_dir(&state.name), config.sandbox_home())?),
-        None => None,
-    };
-    // A session of this harness that this sandbox holds is resumed natively; the prompt is the fallback.
-    let resume = carried
-        .as_ref()
-        .filter(|s| native::active() && s.kind.harness() == profile.agent && s.sandbox.as_deref() == Some(&*state.name))
-        .map(|s| (s.id.clone(), s.title.clone()));
+    if let Some(target) = target {
+        let mut info = native_info(&req, dirs);
+        info.mounts = state.mounts.describe();
+        let spec = native_spec(&sbx, dirs, config, profile, &state, workdir, keep_alive, session, &description, None);
+        *target = Some((info, spec));
+        return Ok(0);
+    }
+    let mut session = Some(session);
     let code = if shell {
         attach_shell(&sbx, profile, &state, workdir, keep_alive).map(|s| s.code().unwrap_or(1))
     } else if native::active() {
-        let carried = Carried { first_prompt, resume };
-        attach_native(&sbx, dirs, config, profile, &state, workdir, keep_alive, &description, carried)
+        let spec = native_spec(
+            &sbx,
+            dirs,
+            config,
+            profile,
+            &state,
+            workdir,
+            keep_alive,
+            session.take().unwrap(),
+            &description,
+            carried,
+        );
+        IN_SESSION.store(true, Ordering::SeqCst);
+        let result = native::chat(spec).unwrap_or_else(|| Err(anyhow::anyhow!("the native session is gone")));
+        IN_SESSION.store(false, Ordering::SeqCst);
+        result
     } else {
-        let prompt = first_prompt.as_deref();
-        attach(&sbx, dirs, Some(config), &args, profile, &state, workdir, Some(keep_alive), &description, prompt)
-            .map(|s| s.code().unwrap_or(1))
+        attach(
+            &sbx,
+            dirs,
+            Some(config),
+            &args,
+            profile,
+            &state,
+            workdir,
+            Some(keep_alive),
+            &description,
+            carried.as_ref(),
+        )
+        .map(|s| s.code().unwrap_or(1))
     };
     if let Some(wt) = worktree {
         close_worktree(wt, &profile.name);
@@ -1425,12 +1494,26 @@ pub fn run(args: RunArgs, dirs: &Dirs, config: &Config) -> Result<i32> {
     let code = code?;
     // Before the disposal, which looks for other sessions.
     drop(session);
-    if disposal.is_some() {
-        drop(disposal);
-    } else {
-        log::info(format!("sandbox '{}' is kept; `sand {} --resume` attaches to it again", state.name, profile.name));
+    let disposed = disposal.is_some();
+    drop(disposal);
+    // A native chat can end in another harness's sandbox than it started in.
+    match native::moved_to().filter(|place| place.sandbox != state.name) {
+        Some(place) => log::info(kept(&place.sandbox, &place.harness, !is_default(dirs, &place, workspace))),
+        None if !disposed => log::info(kept(&state.name, &profile.name, false)),
+        None => {}
     }
     Ok(code)
+}
+
+/// Whether `sand <harness>` in `workspace` finds the sandbox of `place` without its name.
+fn is_default(dirs: &Dirs, place: &native::Place, workspace: Option<&Path>) -> bool {
+    workspace.is_some_and(|w| state::default_name(dirs, &place.harness, w).is_ok_and(|name| name == place.sandbox))
+}
+
+/// How to get back to a sandbox that outlives its session.
+fn kept(sandbox: &str, harness: &str, by_name: bool) -> String {
+    let name = if by_name { format!(" --name {sandbox}") } else { String::new() };
+    format!("sandbox '{sandbox}' is kept; `sand {harness} --resume{name}` attaches to it again")
 }
 
 /// The agent API and MCP checks, under way in the background. The API probe
@@ -1501,18 +1584,24 @@ fn opens_shell(args: &RunArgs, config: &Config, harness: &str) -> bool {
     config.attach(harness) == Attach::Shell
 }
 
-/// Select the host login without reading credentials in the session.
-fn usage_source(profile: &Profile, dirs: &Dirs, config: &Config) -> Option<crate::usage::Source> {
+/// Whose quotas the session's agent spends, when it signs in with a subscription.
+fn usage_source(profile: &Profile, config: &Config) -> Option<crate::usage::Source> {
     if profile.vertex.is_some() || !config.usage_limits.unwrap_or(true) {
         return None;
     }
-    crate::usage::Source::new(&profile.name, &sync::host_config_dir(profile, &dirs.home)?)
+    crate::usage::Source::of(&profile.agent)
 }
 
 /// What the native surface shows about the session before the sandbox is set up.
 fn native_info(req: &Request, dirs: &Dirs) -> native::Info {
     let profile = &req.profile;
-    let (model, effort) = sync::host_model(profile, &dirs.home);
+    let (mut model, mut effort) = sync::host_model(profile, &dirs.home);
+    // The default the person set in the model picker comes before the host's settings.
+    let preferences = native::models::Preferences::load(dirs).unwrap_or_default();
+    if let Some(default) = preferences.default.filter(|d| d.model.harness == profile.name) {
+        model = Some(default.model.name);
+        effort = default.effort.map(|(_, name)| name).or(effort);
+    }
     let api_host = profile.api_check_url.as_deref().map(|url| {
         let rest = url.split("//").nth(1).unwrap_or(url);
         rest.split('/').next().unwrap_or(rest).to_string()
@@ -1525,6 +1614,8 @@ fn native_info(req: &Request, dirs: &Dirs) -> native::Info {
         workspace_dir: req.mounts.primary.as_ref().map(|m| m.path.clone()),
         mounts: req.mounts.describe(),
         mcp: req.mcp.iter().map(|name| mcp::McpStatus { name: name.clone(), state: mcp::McpState::Unknown }).collect(),
+        agent_mcp: Vec::new(),
+        mcp_awaited: false,
         api: None,
         api_host,
         vertex: profile.vertex.is_some(),
@@ -1534,10 +1625,12 @@ fn native_info(req: &Request, dirs: &Dirs) -> native::Info {
         image: None,
         tern_review: None,
         tern_chips: false,
+        tern_tray: false,
         checkout_shown: false,
         agent: None,
         verbose: crate::log::verbose(),
         prompts: Some(dirs.history_dir(&req.name).join(native::prompts::FILE)),
+        dirs: Some(dirs.clone()),
     }
 }
 
@@ -1594,39 +1687,45 @@ fn link(dirs: &Dirs, state: &SandboxState, description: &str, bridge: bool, stat
     )
 }
 
-/// How a native chat starts when `--from` carries a session over.
-struct Carried {
-    first_prompt: Option<String>,
-    resume: Option<(String, Option<String>)>,
+pub struct Services {
+    pub usage_poke: Option<Box<dyn Fn() + Send>>,
+    pub activity_ask: Option<Box<dyn Fn() + Send>>,
+    /// Ends the session's services (the updater, the bridge, its Allow all),
+    /// logging what it allowed: quick, and in order with what starts next.
+    pub(crate) finish: Option<Box<dyn FnOnce() + Send>>,
+    /// Lets go of the sandbox (the session lock, the keep-alive): after
+    /// `finish`, and it can take a second while sbx stops.
+    pub(crate) release: Option<Box<dyn FnOnce() + Send>>,
 }
 
-/// Starts sand again with the harness of a session the person chose to
-/// continue in it, in its sandbox, resuming it there; answers its exit code.
-pub fn switch(to: native::Switch, dirs: &Dirs) -> Result<i32> {
-    let mut args: Vec<String> = vec![to.harness.clone()];
-    if let Some(name) = &to.sandbox {
-        args.extend(["--name".to_string(), name.clone()]);
-        // Attach to it as it is, without the "different setup" question.
-        if state::load(dirs, name)?.is_some() {
-            args.push("--resume".to_string());
+impl Services {
+    /// Ends the services now and lets go of the sandbox in the background:
+    /// for a chat that goes on with another provider.
+    pub fn retire(mut self) {
+        if let Some(finish) = self.finish.take() {
+            finish();
+        }
+        if let Some(release) = self.release.take() {
+            std::thread::spawn(release);
         }
     }
-    args.extend(["--native".to_string(), "--from".to_string(), format!("{}:{}", to.harness, to.session)]);
-    log::step(format!("Switching to {}", crate::tern::product_name(&to.harness)));
-    // Ctrl+C is the new sand's to handle.
-    IN_SESSION.store(true, Ordering::SeqCst);
-    let mut cmd = std::process::Command::new(env::current_exe()?);
-    cmd.args(&args);
-    if let Some(dir) = &to.workspace {
-        cmd.current_dir(dir);
-    }
-    Ok(cmd.status()?.code().unwrap_or(1))
 }
 
-/// Runs the chat on the native surface that showed setup: sand starts the
-/// agent's ACP server and is its client. `keep_alive` is let go once it ends.
+impl Drop for Services {
+    fn drop(&mut self) {
+        if let Some(finish) = self.finish.take() {
+            finish();
+        }
+        if let Some(release) = self.release.take() {
+            release();
+        }
+    }
+}
+
+/// Keep setup, adapter startup and activation separate. A model preview
+/// never registers a second approval handler or changes the current policy.
 #[allow(clippy::too_many_arguments)]
-fn attach_native(
+fn native_spec(
     sbx: &Sbx,
     dirs: &Dirs,
     config: &Config,
@@ -1634,33 +1733,15 @@ fn attach_native(
     state: &SandboxState,
     workdir: Option<&Path>,
     keep_alive: KeepAlive,
+    session: lock::SessionLock,
     description: &str,
-    carried: Carried,
-) -> Result<i32> {
-    log::step(format!("Starting {}", crate::tern::product_name(&profile.name)));
-    // Mounts and hosts the agent asks for, and sbx's network approvals, show in the pane;
-    // without it sand asks about the approvals on the host, unless network prompts are off.
-    let hooks = native::bridge_hooks();
-    let (prompts, bridged) = (profile.network_prompts, profile.bridged(true));
-    let answers = hooks.is_some() || bridged || prompts;
-    let link = link(dirs, state, description, answers, Vec::new());
-    let source = usage_source(profile, dirs, config);
-    if let (Some(source), Some(send)) = (source.clone(), native::updates()) {
-        link.watch_limits(source, move |limits| {
-            send(native::Update::Limits(native::Limits {
-                windows: limits.windows,
-                fetched_at: limits.fetched_at,
-                stale: limits.stale.is_some(),
-            }));
-        });
-    }
-    if let Some(send) = native::updates() {
-        link.on_activity(move |activity| {
-            send(native::Update::Activity(activity));
-        });
-    }
+    from: Option<transcript::Session>,
+) -> native::ChatSpec {
+    let source = usage_source(profile, config);
+    let limits = config.usage_limits.unwrap_or(true);
+    let watch = updater_watch(sbx, dirs, config, profile, state);
     let workspace = workdir.map(Path::to_path_buf).or_else(|| state.mounts.primary.as_ref().map(|m| m.path.clone()));
-    let spec = native::ChatSpec {
+    native::ChatSpec {
         sbx: sbx.clone(),
         launch: acp_launch(profile, state, workdir),
         log: dirs.runtime_dir(&state.name).join("acp-agent.log"),
@@ -1678,6 +1759,7 @@ fn attach_native(
             serde_json::json!([])
         },
         workspace,
+        mode: state.mounts.primary.as_ref().map_or(Mode::Rw, |m| m.mode),
         mounts: {
             let (dirs, name) = (dirs.clone(), state.name.clone());
             Arc::new(move || {
@@ -1685,48 +1767,82 @@ fn attach_native(
                 state.map(|s| s.mounts.all().map(|m| m.path.clone()).collect()).unwrap_or_default()
             })
         },
-        usage_poke: source.is_some().then(|| {
-            let handle = link.handle();
-            Box::new(move || handle.poke_limits()) as Box<dyn Fn() + Send>
-        }),
-        activity_ask: Some({
-            let handle = link.handle();
-            Box::new(move || handle.ask_activity())
-        }),
-        first_prompt: carried.first_prompt,
-        resume: carried.resume,
+        from,
         others: Some(native::Others {
             finder: transcript::Finder::new(dirs, config),
             runtime: dirs.runtime_dir(&state.name),
             sandbox_home: config.sandbox_home().to_string(),
         }),
-    };
-    // While this session is the sandbox's primary, it looks for newer images.
-    let updater = {
-        let watch = updater_watch(sbx, dirs, config, profile, state);
-        Primary::start(&link, move || {
-            watch.clone().zip(native::update_ui()).and_then(|(watch, ui)| update::start(watch, ui))
-        })
-    };
-    // The requests of this session's agent, which the daemon hands it, asked about in this pane.
-    let bridge = answers
-        .then(|| Bridge::start_with(sbx.clone(), dirs.clone(), state.name.clone(), link.handle(), hooks, prompts));
-    // Host actions as the person left them in this sandbox's last session: the toggle beside the mode shows it.
-    network::remember_auto_approve(dirs, &state.name);
-    IN_SESSION.store(true, Ordering::SeqCst);
-    let code = native::chat(spec).unwrap_or_else(|| Err(anyhow::anyhow!("the native session is gone")));
-    IN_SESSION.store(false, Ordering::SeqCst);
-    // This session's Allow all ends with it.
-    panes::AutoToggle::end();
-    network::end_auto_approve();
-    drop(updater.finish());
-    let summary = bridge.map(Bridge::finish).unwrap_or_default();
-    drop(link);
-    drop(keep_alive);
-    let code = code?;
-    log_summary(&summary);
-    log::step(format!("Session ended (exit code {code})"));
-    Ok(code)
+        activate: {
+            let (sbx, dirs, state, profile, description) =
+                (sbx.clone(), dirs.clone(), state.clone(), profile.clone(), description.to_owned());
+            Box::new(move || {
+                let (sbx, dirs, state, profile, description) = (&sbx, &dirs, &state, &profile, description.as_str());
+                log::step(format!("Starting {}", crate::tern::product_name(&profile.name)));
+                // Mounts and hosts the agent asks for, and sbx's network approvals, show in the pane;
+                // without it sand asks about the approvals on the host, unless network prompts are off.
+                network::remember_auto_approve(dirs, &state.name);
+                let hooks = native::bridge_hooks();
+                let (prompts, bridged) = (profile.network_prompts, profile.bridged(true));
+                let answers = hooks.is_some() || bridged || prompts;
+                let link = link(dirs, state, description, answers, Vec::new());
+
+                if let (Some(source), Some(send)) = (source.clone(), native::updates()) {
+                    link.watch_limits(source, move |limits| {
+                        send(native::Update::Limits(limits.into()));
+                    });
+                }
+                if let Some(send) = native::updates() {
+                    link.on_activity(move |activity| {
+                        send(native::Update::Activity(activity));
+                    });
+                }
+                if let Some(send) = native::updates() {
+                    link.on_accounts(move |accounts| {
+                        send(native::Update::Accounts(accounts));
+                    });
+                }
+                // While this session is the sandbox's primary, it looks for newer images.
+                // Its UI is made when it first looks, and again until the surface takes it.
+                let updater = Primary::start(&link, move || {
+                    watch.clone().and_then(|watch| update::start_with(watch, Box::new(native::update_ui)))
+                });
+                // The requests of this session's agent, which the daemon hands it, asked about in this pane.
+                let bridge = answers.then(|| {
+                    Bridge::start_with(sbx.clone(), dirs.clone(), state.name.clone(), link.handle(), hooks, prompts)
+                });
+
+                Services {
+                    usage_poke: source.is_some().then(|| {
+                        let handle = link.handle();
+                        Box::new(move || handle.poke_limits()) as Box<dyn Fn() + Send>
+                    }),
+                    activity_ask: Some({
+                        let handle = link.handle();
+                        Box::new(move || {
+                            handle.ask_activity();
+                            if limits {
+                                handle.ask_accounts();
+                            }
+                        })
+                    }),
+                    finish: Some(Box::new(move || {
+                        drop(updater.finish());
+                        let summary = bridge.map(Bridge::finish).unwrap_or_default();
+                        // This session's Allow all ends with it.
+                        panes::AutoToggle::end();
+                        network::end_auto_approve();
+                        drop(link);
+                        log_summary(&summary);
+                    })),
+                    release: Some(Box::new(move || {
+                        drop(session);
+                        drop(keep_alive);
+                    })),
+                }
+            })
+        },
+    }
 }
 
 /// Where a session starts: `workdir` (its worktree) when given, else the primary workspace.
@@ -1820,6 +1936,51 @@ fn attach_shell(
     Ok(status)
 }
 
+fn continuation_args(
+    dirs: &Dirs,
+    config: &Config,
+    profile: &Profile,
+    state: &SandboxState,
+    session: &transcript::Session,
+) -> Result<Vec<String>> {
+    let runtime = dirs.runtime_dir(&state.name);
+    let context = transcript::stage(session, &runtime, config.sandbox_home())?;
+    let finder = transcript::Finder::new(dirs, config);
+    // Session-specific flags keep context out of the user's first message and
+    // out of shared settings, including when two panes share this sandbox.
+    let token = tempfile::Builder::new().rand_bytes(32).prefix("").tempfile_in(&runtime)?;
+    let token = token.path().file_name().unwrap().to_string_lossy().to_string();
+    match profile.agent.as_str() {
+        "claude" => {
+            use sha2::{Digest, Sha256};
+            let hex: String = Sha256::digest(token).iter().map(|b| format!("{b:02x}")).collect();
+            let id = format!("{}-{}-4{}-8{}-{}", &hex[..8], &hex[8..12], &hex[13..16], &hex[17..20], &hex[20..32]);
+            finder.link(&state.name, &format!("claude:{id}"), session)?;
+            Ok(vec!["--session-id".into(), id, "--append-system-prompt".into(), context])
+        }
+        "codex" => {
+            let key = format!("terminal-{token}");
+            finder.link(&state.name, &key, session)?;
+            let settings = fs::read_to_string(runtime.join("sync/home/.codex/config.toml"))
+                .ok()
+                .and_then(|s| s.parse::<toml::Table>().ok());
+            let original = settings
+                .as_ref()
+                .and_then(|s| s.get("developer_instructions"))
+                .and_then(toml::Value::as_str)
+                .unwrap_or_default();
+            let text = format!("{original}\n{context}\nSand conversation reference: {key}");
+            Ok(vec!["-c".into(), format!("developer_instructions={}", serde_json::to_string(&text)?)])
+        }
+        _ => {
+            let mut words =
+                profile.prompt_args.clone().context("this harness needs prompt_args to continue a conversation")?;
+            words.push(context);
+            Ok(words)
+        }
+    }
+}
+
 /// Starts the agent (its terminal UI, or its ACP server in ACP mode) in
 /// `workdir` or the primary workspace and waits for it. `keep_alive` is let
 /// go once the agent ends.
@@ -1834,7 +1995,7 @@ fn attach(
     workdir: Option<&Path>,
     keep_alive: Option<KeepAlive>,
     description: &str,
-    first_prompt: Option<&str>,
+    carried: Option<&transcript::Session>,
 ) -> Result<ExitStatus> {
     let launch = if args.acp {
         if profile.acp_command.is_empty() {
@@ -1873,20 +2034,9 @@ fn attach(
                 cmd.extend(args!["-e", "SAND_ASK_ON_HOST=1"]);
             }
         }
-        // A carried session's prompt goes where the agent takes a first prompt.
-        let words = match first_prompt {
-            Some(prompt) => {
-                let Some(before) = &profile.prompt_args else {
-                    bail!(
-                        "{} takes no first prompt on its command line, which continuing a session needs; \
-                         run it natively in Tern, or set harness.{}.prompt_args in config.toml",
-                        profile.name,
-                        profile.name
-                    );
-                };
-                let mut words = before.clone();
-                words.push(prompt.to_string());
-                words
+        let words = match carried {
+            Some(session) => {
+                continuation_args(dirs, config.context("missing sandbox configuration")?, profile, state, session)?
             }
             None => args.agent_args.clone(),
         };
@@ -2177,6 +2327,26 @@ pub fn worktrees(action: WorktreeCommand, dirs: &Dirs, config: &Config) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_farewell_names_the_sandbox_the_chat_ended_in() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dirs = Dirs { data: tmp.path().into(), home: tmp.path().into(), config_file: tmp.path().join("c.toml") };
+        let place = |sandbox: &str| native::Place {
+            harness: "codex".into(),
+            sandbox: sandbox.into(),
+            session: None,
+            workspace: None,
+        };
+        let here = Some(Path::new("/dev/app"));
+        assert!(is_default(&dirs, &place("codex-app"), here));
+        assert!(!is_default(&dirs, &place("feature-x"), here) && !is_default(&dirs, &place("codex-app"), None));
+        assert_eq!(
+            kept("codex-app", "codex", false),
+            "sandbox 'codex-app' is kept; `sand codex --resume` attaches to it again"
+        );
+        assert!(kept("feature-x", "codex", true).contains("`sand codex --resume --name feature-x`"));
+    }
 
     #[test]
     fn first_word_is_a_harness_unless_it_is_a_path() {
