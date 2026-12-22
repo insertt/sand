@@ -831,6 +831,8 @@ pub enum Msg {
     /// Host access picked in the permissions' panel: ask first (`None`), or
     /// approve without asking, commands in a Tern pane or not.
     HostAccess(Option<bool>),
+    /// Open a login shell in this chat's sandbox in a new Tern split.
+    SandboxShell,
     /// The status's "new image ready": offer the restart on it again.
     OfferImage,
     /// The bell opened: its notifications that waited on the person are read.
@@ -3728,6 +3730,12 @@ fn sandbox_menu(t: &Transcript, info: &Info) -> Node<Msg> {
     for (i, mount) in info.mounts.iter().enumerate() {
         menu = menu.item(ui::MenuItem::new(format!("mount.{i}"), mount.clone()).icon("folder"));
     }
+    if state.is_none() {
+        menu = menu
+            .item(ui::MenuEntry::header("Actions"))
+            .item(ui::MenuItem::new("sandbox.shell", "Open shell").icon("terminal").detail("Split right"))
+            .on_action("sandbox.shell", Msg::SandboxShell);
+    }
     menu.into()
 }
 
@@ -5249,7 +5257,7 @@ mod tests {
         assert_eq!(sandbox["tone"], "warning", "github waits for its sign-in");
         let labels: Vec<&str> =
             sandbox["items"].as_array().unwrap().iter().filter_map(|i| i["label"].as_str()).collect();
-        assert_eq!(labels, ["claude-app", "API", "github", "sand", "/src/app (rw)  [primary workspace]"]);
+        assert_eq!(labels, ["claude-app", "API", "github", "sand", "/src/app (rw)  [primary workspace]", "Open shell"]);
         assert_eq!(sandbox["items"][2]["detail"], "reachable · api.anthropic.com");
         assert_eq!(sandbox["items"][4]["detail"], "needs authorization: sbx mcp auth github");
         assert_eq!(sandbox["items"][5]["detail"], "connected");

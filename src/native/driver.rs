@@ -742,6 +742,26 @@ impl Driver {
         });
     }
 
+    fn sandbox_shell(&mut self) {
+        let (Some((sbx, sandbox, cwd, _)), Some(pane), Some(tern)) =
+            (&self.sandbox_files, crate::panes::own_pane(), crate::panes::host_tern())
+        else {
+            self.t.error("Open a sandbox session in a Tern pane first", None);
+            return;
+        };
+        let (sbx, sandbox, cwd) = (sbx.clone(), sandbox.clone(), cwd.clone());
+        let (tx, waker) = (self.commands.clone(), self.waker.clone());
+        thread::spawn(move || {
+            if let Err(err) = crate::panes::sandbox_shell(&tern, &pane, &sbx, &sandbox, &cwd) {
+                let message = format!("Could not open a shell in {sandbox}: {err}");
+                let _ = tx.send(Command::Log(Line::Error(message)));
+                if let Some(waker) = waker {
+                    waker.wake();
+                }
+            }
+        });
+    }
+
     /// Reads what fills the session's context, off the surface's thread.
     fn read_context(&mut self) {
         let (Some(launch), Some((sbx, ..))) = (&self.context_launch, &self.sandbox_files) else {
@@ -2172,6 +2192,7 @@ impl Driver {
             Msg::DismissAlert => self.composer.dismiss_alert(),
             Msg::DismissFailure if self.t.turn == Turn::Exited => self.quit(),
             Msg::DismissFailure => self.t.failure = None,
+            Msg::SandboxShell => self.sandbox_shell(),
             Msg::OfferImage => crate::update::offer_again(),
             Msg::SeenNotices(seen) => {
                 for key in seen {
