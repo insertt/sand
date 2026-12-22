@@ -95,6 +95,11 @@ pub struct SessionEntry {
     pub updated: Option<String>,
     /// The model it last used, from its transcript.
     pub model: Option<String>,
+    pub branch: Option<String>,
+    pub sandbox: Option<String>,
+    /// Latest provider key accepted by `sand open`. This may differ from
+    /// the first session id, which stays visible across provider changes.
+    pub reopen: Option<String>,
     /// Another harness's (`codex` in Claude Code), whose session this agent cannot resume.
     pub harness: Option<String>,
 }
@@ -120,6 +125,8 @@ impl SessionEntry {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SessionPicker {
     pub sessions: Vec<SessionEntry>,
+    /// Conversations from other projects always open in a separate pane.
+    pub all: bool,
     /// The search typed into it.
     pub query: String,
     /// The highlighted session, by index into [`SessionPicker::matches`].
@@ -153,6 +160,9 @@ impl SessionPicker {
                                 Some(&session.id),
                                 session.harness.as_deref(),
                                 session.model.as_deref(),
+                                session.branch.as_deref(),
+                                session.sandbox.as_deref(),
+                                session.reopen.as_deref(),
                             ]
                             .into_iter()
                             .flatten()

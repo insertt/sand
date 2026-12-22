@@ -1108,7 +1108,7 @@ fn reopen_target(found: &transcript::Session, dirs: &Dirs) -> Result<RunArgs> {
     reopen_args(found, &saved)
 }
 
-fn reopen_args(found: &transcript::Session, saved: &SandboxState) -> Result<RunArgs> {
+pub(crate) fn reopen_args(found: &transcript::Session, saved: &SandboxState) -> Result<RunArgs> {
     if found.origin.is_some() {
         bail!("this conversation used a terminal or legacy handoff. Use --from to continue from its history");
     }
@@ -2443,6 +2443,7 @@ mod tests {
         let mut found = transcript::Session {
             kind: transcript::Kind::Codex,
             id: "0199abcd".into(),
+            branch: None,
             cwd: Some("/project one".into()),
             sandbox: Some("project-one".into()),
             model: None,

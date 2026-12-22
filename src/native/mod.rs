@@ -97,10 +97,12 @@ pub enum Command {
     /// listed for an `@` mention, and the host directories it mounts.
     Above(String, Vec<String>, Vec<PathBuf>),
     /// The sessions of every harness, found for the session picker.
-    Discovered(Vec<model::SessionEntry>, Vec<crate::transcript::Session>),
+    Discovered(Vec<model::SessionEntry>, Vec<crate::transcript::Session>, std::collections::HashSet<String>),
     Recent(Option<String>, Vec<model::SessionEntry>, Vec<crate::transcript::Session>),
     /// The sessions of every harness, found for `/resume <id>` (the id).
     ResumeId(String, Vec<crate::transcript::Session>),
+    AllSessions(Vec<model::SessionEntry>),
+    SplitSession(std::result::Result<(), String>),
     Models(Result<(Box<driver::Candidate>, model::ConfigOption), String>),
     Switched(Result<Box<driver::Candidate>, String>),
     /// A session opened in its own harness, ready to show.

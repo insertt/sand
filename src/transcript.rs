@@ -92,6 +92,8 @@ pub struct Session {
     pub title: Option<String>,
     /// The model its last response came from (`claude-opus-5-5`, `astra`).
     pub model: Option<String>,
+    /// The branch recorded by the agent, when known.
+    pub branch: Option<String>,
     /// The reasoning effort of that response.
     pub effort: Option<String>,
     /// Time of the last response, falling back to file modification time.
@@ -177,6 +179,7 @@ struct Parsed {
     cwd: Option<String>,
     title: Option<String>,
     explicit_title: bool,
+    branch: Option<String>,
     /// The model selected for the turn (Codex records this before replying).
     model: Option<String>,
     /// Only actual assistant text confirms a change in model and activity.
@@ -252,6 +255,9 @@ impl Parsed {
         }
         if self.cwd.is_none() {
             self.cwd = text(&v["cwd"]);
+        }
+        if let Some(branch) = text(&v["gitBranch"]) {
+            self.branch = Some(branch);
         }
         if kind == "summary" || kind.ends_with("title") {
             let title = ["customTitle", "aiTitle", "title", "summary"].iter().find_map(|k| text(&v[k]));
@@ -356,6 +362,7 @@ impl Parsed {
         match kind {
             "session_meta" => {
                 self.id = self.id.take().or_else(|| text(&payload["id"]));
+                self.branch = text(&payload["git"]["branch"]);
                 self.cwd = self.cwd.take().or_else(|| text(&payload["cwd"]));
             }
             "turn_context" => {
@@ -586,6 +593,7 @@ fn describe(kind: Kind, path: &Path, sandbox: Option<String>) -> Option<Session>
     };
     let mut responded_at = parsed.responded_at;
     let mut title = parsed.title;
+    let mut branch = parsed.branch;
     if len > HEAD {
         // The middle of a long transcript is not read: without a reply in its
         // tail, the last one is unknown, and the file's time is the better guess.
@@ -599,6 +607,7 @@ fn describe(kind: Kind, path: &Path, sandbox: Option<String>) -> Option<Session>
                 }
                 tail_replied_at = tail.responded_at;
             }
+            branch = tail.branch.or(branch);
             if kind == Kind::Claude && tail.explicit_title {
                 title = tail.title;
             }
@@ -624,6 +633,7 @@ fn describe(kind: Kind, path: &Path, sandbox: Option<String>) -> Option<Session>
         earlier: Vec::new(),
         id: parsed.id.unwrap_or_else(fallback),
         cwd: parsed.cwd,
+        branch,
         title,
         model,
         effort,
@@ -1274,6 +1284,7 @@ mod tests {
             id: id.into(),
             cwd: Some(cwd.into()),
             title: Some("t".into()),
+            branch: None,
             model: None,
             effort: None,
             updated,
@@ -1453,6 +1464,14 @@ mod tests {
         assert!(prompt.contains("/home/agent/.sand/transcripts/codex-evil.md"), "{prompt}");
         let staged = fs::read_to_string(runtime.join("transcripts/codex-evil.md")).unwrap();
         assert!(staged.contains("ship it"));
+    }
+
+    #[test]
+    fn history_reads_recorded_branches() {
+        let claude = parse(Kind::Claude, &[json!({"gitBranch":"main"}), json!({"gitBranch":"fix/a"})]);
+        assert_eq!(claude.branch.as_deref(), Some("fix/a"));
+        let codex = parse(Kind::Codex, &[rollout("session_meta", json!({"git":{"branch":"dev"}}))]);
+        assert_eq!(codex.branch.as_deref(), Some("dev"));
     }
 
     #[test]

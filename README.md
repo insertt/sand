@@ -169,6 +169,12 @@ and an agent that supports resuming. For legacy or terminal handoffs and
 conversations whose sandbox is gone, use `--from`
 to continue from the transcript.
 
+Inside a native chat, `/sessions all` searches saved conversations across
+projects by title, directory, ID, sandbox, harness, model or recorded branch.
+Press Enter to open one in a split beside the current chat. In the project's
+`/sessions` picker, Ctrl+Enter also opens a saved sandbox session beside you.
+Enter resumes in place and Tab continues another harness's session here.
+
 ### Continuing a session in another harness
 
 ```console

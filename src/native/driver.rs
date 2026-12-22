@@ -511,12 +511,28 @@ impl Driver {
             }
             Command::Close => self.closed = true,
             Command::Quit => self.quit(),
-            Command::Discovered(rows, sessions) => {
+            Command::AllSessions(rows) => {
+                if let Some(picker) = self.t.picker.as_mut().filter(|p| p.all) {
+                    picker.sessions = rows;
+                    picker.loading = false;
+                    picker.listed_at = Some(crate::state::now() as i64);
+                }
+            }
+            Command::SplitSession(result) => {
+                if let Err(message) = result {
+                    self.composer.refuse(message, "error");
+                }
+            }
+            Command::Discovered(_, _, _) if self.t.picker.as_ref().is_some_and(|p| p.all) => {}
+            Command::Discovered(rows, sessions, eligible) => {
                 self.discovered = sessions;
                 if let Some(mut picker) = self.t.picker.take() {
                     picker.sessions = rows;
                     picker.loading = false;
                     self.merge_discovered(&mut picker);
+                    for row in &mut picker.sessions {
+                        row.reopen = row.reopen.take().filter(|key| eligible.contains(key));
+                    }
                     self.t.picker = Some(picker);
                 }
             }
@@ -1047,7 +1063,7 @@ impl Driver {
                     }
                     return;
                 }
-                let Some(picker) = self.t.picker.as_mut() else { return };
+                let Some(picker) = self.t.picker.as_mut().filter(|p| !p.all) else { return };
                 picker.listed_at = Some(crate::state::now() as i64);
                 // The transcripts still list sessions; the picker says why the agent's own are missing.
                 if let Err(err) = result {
@@ -1465,6 +1481,30 @@ impl Driver {
             return;
         }
         match command {
+            Builtin::AllSessions => {
+                let (Some(others), Some(dirs)) = (self.others.clone(), self.info.dirs.clone()) else {
+                    self.composer.refuse("No sandbox history available here", "error");
+                    return;
+                };
+                self.t.picker = Some(SessionPicker { all: true, loading: true, ..SessionPicker::default() });
+                let open = self.open_key();
+                self.background(move || {
+                    let sessions = others.finder.sessions();
+                    let eligible =
+                        eligible_splits(&sessions, &dirs, open.as_deref(), Sbx::prepared(false).list().ok().as_deref());
+                    let rows = sessions
+                        .into_iter()
+                        .filter(|s| eligible.contains(&s.key()))
+                        .map(|s| {
+                            let mut row = saved_entry(&s);
+                            row.id = s.key();
+                            row.harness = Some(s.last_used().kind.harness().to_owned());
+                            row
+                        })
+                        .collect();
+                    Command::AllSessions(rows)
+                });
+            }
             Builtin::Sessions | Builtin::Resume(None) => {
                 let current = self.session.clone();
                 self.t.picker = Some(SessionPicker { loading: true, current, ..SessionPicker::default() });
@@ -1544,7 +1584,16 @@ impl Driver {
 
     /// Opens a session picked in the session picker where it was last used:
     /// here, or in its own harness, which brings back its model.
+    fn split_session(&mut self, session: &SessionEntry) {
+        let Some(key) = session.reopen.clone() else { return };
+        self.t.picker = None;
+        self.background(move || Command::SplitSession(open_split(&key)));
+    }
+
     fn reopen(&mut self, session: SessionEntry) {
+        if self.t.picker.as_ref().is_some_and(|p| p.all) {
+            return self.split_session(&session);
+        }
         if session.harness.is_some() { self.reopen_there(&session) } else { self.resume(session) }
     }
 
@@ -1611,16 +1660,23 @@ impl Driver {
         self.check(sent);
     }
 
+    /// The session open here, as a transcript's key names it.
+    fn open_key(&self) -> Option<String> {
+        Some(format!("{}:{}", self.info.harness, self.session.as_deref()?))
+    }
+
     /// Looks for the other harnesses' sessions, off the surface's thread.
     fn discover(&self, rows: Vec<SessionEntry>) {
         let Some(others) = self.others.clone() else { return };
-        let (tx, waker) = (self.commands.clone(), self.waker.clone());
-        thread::spawn(move || {
-            if tx.send(Command::Discovered(rows, others.finder.sessions())).is_ok()
-                && let Some(waker) = &waker
-            {
-                waker.wake();
-            }
+        let (dirs, open) = (self.info.dirs.clone(), self.open_key());
+        self.background(move || {
+            let sessions = others.finder.sessions();
+            let eligible = dirs
+                .map(|dirs| {
+                    eligible_splits(&sessions, &dirs, open.as_deref(), Sbx::prepared(false).list().ok().as_deref())
+                })
+                .unwrap_or_default();
+            Command::Discovered(rows, sessions, eligible)
         });
     }
 
@@ -1663,10 +1719,8 @@ impl Driver {
             picker.sessions.push(SessionEntry {
                 id: id.clone(),
                 title,
-                cwd: found.cwd.clone(),
-                updated: Some(transcript::iso(found.last_used().updated)),
-                model: found.last_used().model.clone(),
                 harness: (kind != harness).then(|| kind.to_owned()),
+                ..saved_entry(found)
             });
         }
         picker.sort_newest_first();
@@ -2038,11 +2092,15 @@ impl Driver {
             picker.step(-1);
         } else if key.is("down") || key.is("ctrl+n") {
             picker.step(1);
+        } else if key.is("ctrl+enter") {
+            if let Some(session) = picker.chosen().cloned() {
+                self.split_session(&session);
+            }
         } else if key.is("enter") {
             if let Some(session) = picker.chosen().cloned() {
                 self.reopen(session);
             }
-        } else if key.is("tab") {
+        } else if key.is("tab") && !picker.all {
             if let Some(session) = picker.chosen().filter(|s| s.harness.is_some()).cloned() {
                 self.resume(session);
             }
@@ -2344,13 +2402,20 @@ impl Driver {
                     picker.selected = row;
                 }
             }
+            Msg::SplitChosen => {
+                if let Some(session) = self.t.picker.as_ref().and_then(SessionPicker::chosen).cloned() {
+                    self.split_session(&session);
+                }
+            }
             Msg::ResumeChosen => {
                 if let Some(session) = self.t.picker.as_ref().and_then(SessionPicker::chosen).cloned() {
                     self.reopen(session);
                 }
             }
             Msg::SwitchChosen => {
-                if let Some(session) = self.t.picker.as_ref().and_then(SessionPicker::chosen).cloned() {
+                if let Some(session) =
+                    self.t.picker.as_ref().filter(|p| !p.all).and_then(SessionPicker::chosen).cloned()
+                {
                     self.resume(session);
                 }
             }
@@ -2726,6 +2791,54 @@ fn stage_before(
     let (Some(others), Some(before)) = (others, before) else { return Ok((None, Vec::new())) };
     let (note, items) = transcript::stage_items(&before, &others.runtime, &others.sandbox_home)?;
     Ok((Some(note), items))
+}
+
+/// Both pickers only offer a split when `sand open` can use the original
+/// workspace, and never for the session `open` here: two agents would write to
+/// it. Read one host record per sandbox, off the rendering thread.
+fn eligible_splits(
+    sessions: &[History],
+    dirs: &crate::paths::Dirs,
+    open: Option<&str>,
+    live: Option<&[String]>,
+) -> std::collections::HashSet<String> {
+    let mut records = std::collections::HashMap::new();
+    sessions
+        .iter()
+        .filter_map(|s| {
+            let name = s.sandbox.as_ref()?;
+            if open == Some(s.key().as_str()) || live.is_some_and(|names| !names.contains(name)) {
+                return None;
+            }
+            let record = records.entry(name).or_insert_with(|| crate::state::load(dirs, name).ok().flatten());
+            crate::session::reopen_args(s, record.as_ref()?).ok()?;
+            Some(s.key())
+        })
+        .collect()
+}
+
+fn saved_entry(found: &History) -> SessionEntry {
+    let used = found.last_used();
+    SessionEntry {
+        title: found.title.clone(),
+        cwd: found.cwd.clone(),
+        updated: Some(transcript::iso(used.updated)),
+        model: used.model.clone(),
+        branch: used.branch.clone(),
+        sandbox: found.sandbox.clone(),
+        reopen: found.sandbox.as_ref().map(|_| found.key()),
+        ..Default::default()
+    }
+}
+
+/// Pass a single argument through Tern's argv interface. Never launch a
+/// shell command assembled from untrusted transcript content.
+fn open_split(key: &str) -> Result<(), String> {
+    let pane = crate::panes::own_pane().ok_or("Opening a session beside this one requires Tern")?;
+    let tern = crate::panes::host_tern().ok_or("Tern is unavailable")?;
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let exe = exe.to_str().ok_or("Sand's path is not UTF-8")?;
+    tern(&["split", &pane, "right", "--", exe, "open", key]).map(|_| ())
 }
 
 fn entry_of(found: &History) -> SessionEntry {
@@ -3800,6 +3913,7 @@ mod tests {
         crate::transcript::Session {
             kind: crate::transcript::Kind::Codex,
             id: "0199-codex".into(),
+            branch: Some("fix/login".into()),
             cwd: Some("/w".into()),
             title: Some("fix the login".into()),
             model: Some("astra".into()),
@@ -3837,7 +3951,11 @@ mod tests {
         let mut elsewhere = codex_session(dir);
         elsewhere.id = "other-dir".into();
         elsewhere.cwd = Some("/elsewhere".into());
-        d.command(Command::Discovered(rows, vec![codex_session(dir), mine, elsewhere]));
+        d.command(Command::Discovered(
+            rows,
+            vec![codex_session(dir), mine, elsewhere],
+            ["codex:0199-codex".to_owned()].into(),
+        ));
         d
     }
 
@@ -3848,7 +3966,60 @@ mod tests {
         let picker = d.t.picker.as_ref().unwrap();
         let rows: Vec<(&str, Option<&str>, Option<&str>)> =
             picker.sessions.iter().map(|s| (s.id.as_str(), s.harness.as_deref(), s.model.as_deref())).collect();
+        assert!(picker.sessions[0].reopen.is_some());
+        assert!(picker.sessions[1].reopen.is_none());
         assert_eq!(rows, [("0199-codex", Some("codex"), Some("astra")), ("C1", None, Some("claude-opus-5-5"))]);
+    }
+
+    #[test]
+    fn splits_exclude_missing_sandboxes_and_handoffs() {
+        let dir = tempfile::tempdir().unwrap();
+        let dirs = crate::paths::Dirs {
+            data: dir.path().into(),
+            home: dir.path().into(),
+            config_file: dir.path().join("config.toml"),
+        };
+        let saved: crate::state::SandboxState = serde_json::from_value(serde_json::json!({
+            "name":"codex-w", "harness":"codex","agent":"codex","kind":"project",
+            "mounts":{"primary":{"path":"/w","mode":"rw"},"extras":[]}
+        }))
+        .unwrap();
+        let one = codex_session(dir.path());
+        let mut handoff = one.clone();
+        handoff.id = "legacy".into();
+        handoff.origin = Some("terminal-handoff".into());
+        let sessions = [one, handoff];
+        assert!(eligible_splits(&sessions, &dirs, None, None).is_empty());
+        crate::state::save(&dirs, &saved).unwrap();
+        assert!(eligible_splits(&sessions, &dirs, None, Some(&[])).is_empty());
+        assert_eq!(
+            eligible_splits(&sessions, &dirs, Some("claude:0199-codex"), Some(&["codex-w".into()])),
+            ["codex:0199-codex".to_owned()].into()
+        );
+        // The conversation on screen does not open a second time beside itself.
+        let mut d = with_others(dir.path());
+        (d.info.harness, d.session) = ("codex".into(), Some("0199-codex".into()));
+        assert!(eligible_splits(&sessions, &dirs, d.open_key().as_deref(), None).is_empty());
+    }
+
+    #[test]
+    fn all_project_history_is_searchable_and_never_switches_the_current_agent() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut d = with_others(dir.path());
+        let mut row = saved_entry(&codex_session(dir.path()));
+        row.id = row.reopen.clone().unwrap();
+        row.harness = Some("codex".into());
+        d.t.picker = Some(SessionPicker { all: true, query: "codex-w login astra 0199".into(), ..Default::default() });
+        d.command(Command::AllSessions(vec![row]));
+        d.key(&Key::named("tab"));
+        let picker = d.t.picker.as_ref().unwrap();
+        assert_eq!(picker.chosen().unwrap().reopen.as_deref(), Some("codex:0199-codex"));
+        assert_eq!(d.session.as_deref(), Some("S"));
+        d.command(Command::Discovered(vec![], vec![], Default::default()));
+        assert!(d.t.picker.as_ref().unwrap().chosen().is_some());
+        d.t.picker = Some(SessionPicker::default());
+        d.command(Command::AllSessions(vec![SessionEntry::default()]));
+        assert!(d.t.picker.as_ref().unwrap().sessions.is_empty());
     }
 
     #[test]
