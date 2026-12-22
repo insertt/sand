@@ -411,7 +411,10 @@ The basics:
   each still runs in its own sandbox.
 - Choose **Open shell** from the sandbox menu (box icon) to open a login
   shell beside the chat in its sandbox and working directory. Exit the
-  shell to close the split.
+  shell to close the split. **Inspect sandbox** shows the directory, Git,
+  host access, mounts, MCP, pending approvals and recent network activity.
+  Refresh reads the current sandbox status and connections again. Choose
+  **Show last lines** to read the agent's latest stderr output locally.
 - The context bar shows how full the context window is. Click it for a
   breakdown (Claude Code only).
 - Click the cost to see **Quotas** (subscription limits for your accounts) and

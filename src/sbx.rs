@@ -487,7 +487,7 @@ fn mentions_login(message: &str) -> bool {
 /// Finds `name`'s entry in the output of `sbx ls --json` and returns its
 /// status. The schema is not documented, so this accepts an array or an object
 /// wrapping one, and a `status` or `state` field.
-fn parse_ls_state(json: &str, name: &str) -> Option<String> {
+pub(crate) fn parse_ls_state(json: &str, name: &str) -> Option<String> {
     fn find<'a>(value: &'a Value, name: &str) -> Option<&'a serde_json::Map<String, Value>> {
         match value {
             Value::Array(items) => items.iter().find_map(|item| find(item, name)),

@@ -141,6 +141,33 @@ fn blocked_hosts(log: PolicyLog, sandbox: &str) -> Vec<Blocked> {
     out
 }
 
+/// The inspector shows the most recent connections of this sandbox only.
+pub(crate) fn recent_connections(text: &str, sandbox: &str) -> Result<Vec<String>> {
+    let log = parse_log(text)?;
+    let mut rows: Vec<_> = log
+        .blocked_hosts
+        .into_iter()
+        .map(|e| ("Blocked", e))
+        .chain(log.allowed_hosts.into_iter().map(|e| ("Allowed", e)))
+        .filter(|(_, e)| e.vm_name.is_empty() || e.vm_name == sandbox)
+        .collect();
+    rows.sort_by_key(|(_, entry)| std::cmp::Reverse(instant(&entry.last_seen)));
+    Ok(rows
+        .into_iter()
+        .take(10)
+        .map(|(action, e)| {
+            let mut row = format!("{action} · {}", e.host);
+            if e.count_since > 1 {
+                row.push_str(&format!(" × {}", e.count_since));
+            }
+            if !e.reason.is_empty() {
+                row.push_str(&format!(" · {}", e.reason));
+            }
+            row
+        })
+        .collect())
+}
+
 fn read_blocked(sbx: &Sbx, sandbox: &str) -> Result<Vec<Blocked>> {
     let text = sbx
         .capture(args!["policy", "log", sandbox, "--json"])?
@@ -264,6 +291,15 @@ pub fn allow(args: AllowArgs, dirs: &Dirs, config: &Config) -> Result<i32> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn inspector_shows_only_this_sandbox_newest_first() {
+        let text = r#"{"allowed":[{"host":"ok","count":4,"last_seen":"2026-03-01T10:03:00Z"}],
+            "blocked":[{"host":"elsewhere","sandbox_id":"other"},
+                       {"host":"no","sandbox_id":"mine","reason":"deny","last_seen":"2026-03-01T10:02:00Z"}]}"#;
+        assert_eq!(super::recent_connections(text, "mine").unwrap(), ["Allowed · ok × 4", "Blocked · no · deny"]);
+        assert!(super::recent_connections("bad", "mine").is_err());
+    }
+
     use super::*;
 
     fn parse(json: &str) -> Vec<Blocked> {
