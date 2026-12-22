@@ -2,134 +2,18 @@
 //! every command. They check the sequence of sbx calls sand makes.
 #![cfg(unix)]
 
+mod common;
+
 use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpListener;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-struct Env {
-    _tmp: tempfile::TempDir,
-    root: PathBuf,
-    home: PathBuf,
-    data: PathBuf,
-    fake: PathBuf,
-    proj: PathBuf,
-    other: PathBuf,
-}
-
-impl Env {
-    fn new() -> Self {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = fs::canonicalize(tmp.path()).unwrap();
-        let env = Self {
-            home: root.join("home"),
-            data: root.join("data"),
-            fake: root.join("fake"),
-            proj: root.join("work/proj"),
-            other: root.join("work/other"),
-            root,
-            _tmp: tmp,
-        };
-        for dir in [&env.home, &env.fake, &env.proj, &env.other] {
-            fs::create_dir_all(dir).unwrap();
-        }
-        let script = env.root.join("sbx");
-        fs::write(&script, include_str!("fake_sbx.sh")).unwrap();
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
-        env
-    }
-
-    fn command(&self, args: &[&str]) -> Command {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_sand"));
-        cmd.args(args)
-            .current_dir(&self.proj)
-            .env("HOME", &self.home)
-            .env("XDG_CONFIG_HOME", self.home.join(".config"))
-            .env("SAND_DATA_DIR", &self.data)
-            .env("SAND_CONFIG", self.root.join("config.toml"))
-            .env("SAND_SBX", self.root.join("sbx"))
-            .env("FAKE_SBX_DIR", &self.fake)
-            // Nothing listens here: tests never ask a real registry.
-            .env("SAND_REGISTRY", "http://127.0.0.1:9")
-            .env_remove("VISUAL")
-            .env_remove("EDITOR")
-            .env_remove("CLAUDE_CONFIG_DIR")
-            .env_remove("HTTP_PROXY")
-            .env_remove("http_proxy")
-            .env_remove("ALL_PROXY")
-            .env_remove("all_proxy")
-            .env_remove("CODEX_HOME")
-            .env_remove("SAND_CONFIRM")
-            // A Tern pane running the tests is not the session sand starts in.
-            .env_remove("TERN_PANE")
-            .env_remove("SAND_TERN_DIALOG")
-            .env("TERM", "xterm-256color")
-            .env_remove("TERM_PROGRAM")
-            .env_remove("TERM_PROGRAM_VERSION")
-            .env_remove("LC_TERMINAL")
-            .env_remove("LC_TERMINAL_VERSION")
-            .env_remove("ITERM_SESSION_ID")
-            .env_remove("KITTY_WINDOW_ID")
-            .env_remove("WT_SESSION")
-            .env_remove("TERN_ACP")
-            .env("TERN_CONFIG_DIR", self.home.join("tern"))
-            .stdin(Stdio::null());
-        cmd
-    }
-
-    fn sand(&self, args: &[&str]) -> Output {
-        self.command(args).output().unwrap()
-    }
-
-    /// Runs sand and asserts it succeeded.
-    fn ok(&self, args: &[&str]) -> Output {
-        let out = self.sand(args);
-        assert!(out.status.success(), "sand {args:?} failed:\n{}", String::from_utf8_lossy(&out.stderr));
-        out
-    }
-
-    /// Runs sand, asserts it failed, and returns stderr.
-    fn fails(&self, args: &[&str]) -> String {
-        let out = self.sand(args);
-        assert!(!out.status.success(), "sand {args:?} unexpectedly succeeded");
-        String::from_utf8_lossy(&out.stderr).into_owned()
-    }
-
-    /// sbx invocations recorded since the last call, without the approval list
-    /// the network-prompt bridge polls in the background while a session runs.
-    fn take_log(&self) -> Vec<String> {
-        let path = self.fake.join("log");
-        let text = fs::read_to_string(&path).unwrap_or_default();
-        let _ = fs::remove_file(&path);
-        text.lines().filter(|line| *line != "policy approval ls --json").map(String::from).collect()
-    }
-
-    fn register_mcp(&self, names: &[&str]) {
-        fs::write(self.fake.join("mcp"), names.join("\n") + "\n").unwrap();
-    }
-
-    fn config(&self, text: &str) {
-        fs::write(self.root.join("config.toml"), text).unwrap();
-    }
-
-    /// What sand recorded about a sandbox.
-    fn state(&self, name: &str) -> serde_json::Value {
-        serde_json::from_str(&fs::read_to_string(self.sandbox_dir(name).join("state.json")).unwrap()).unwrap()
-    }
-
-    fn p(&self, path: &Path) -> String {
-        path.to_string_lossy().into_owned()
-    }
-
-    fn sandbox_dir(&self, name: &str) -> PathBuf {
-        self.data.join("sandboxes").join(name)
-    }
-}
+use common::{Env, script};
 
 fn has(log: &[String], needle: &str) -> bool {
     log.iter().any(|line| line.contains(needle))
@@ -219,12 +103,10 @@ fn harness_alone_means_the_current_directory() {
     b.ok(&["codex", "."]);
     let strip = |env: &Env| -> Vec<String> {
         let root = env.p(&env.root);
-        // The keep-alive session starts in the background and the API probe runs
-        // alongside the config copy, so their positions in the log vary.
+        // The API probe runs alongside the config copy, so its position in the log varies.
         let mut log: Vec<String> = env
             .take_log()
             .iter()
-            .filter(|l| !l.contains("read _"))
             .map(|l| {
                 if l.starts_with("run ") {
                     check_codex_launch(l, "codex-proj");
@@ -413,8 +295,7 @@ fn network_prompts_are_confirmed_on_the_host_and_applied_for_that_sandbox() {
     // Stands in for the native dialog: records the question and allows.
     let asked = env.root.join("asked");
     let confirm = env.root.join("confirm");
-    fs::write(&confirm, format!("#!/bin/sh\nprintf '%s\\n---\\n' \"$1\" >> '{}'\n", asked.display())).unwrap();
-    fs::set_permissions(&confirm, fs::Permissions::from_mode(0o755)).unwrap();
+    script(&confirm, &format!("#!/bin/sh\nprintf '%s\\n---\\n' \"$1\" >> '{}'\n", asked.display()));
 
     let gate = env.root.join("gate");
     let session: Child = env
@@ -554,8 +435,7 @@ fn opencode_gets_sands_plugin_and_sbx_approvals_are_asked_on_the_host() {
     fs::write(env.fake.join("approvals.json"), approvals).unwrap();
     let asked = env.root.join("asked");
     let confirm = env.root.join("confirm");
-    fs::write(&confirm, format!("#!/bin/sh\nprintf '%s\\n---\\n' \"$1\" >> '{}'\n", asked.display())).unwrap();
-    fs::set_permissions(&confirm, fs::Permissions::from_mode(0o755)).unwrap();
+    script(&confirm, &format!("#!/bin/sh\nprintf '%s\\n---\\n' \"$1\" >> '{}'\n", asked.display()));
     let host_config = env.home.join(".config/opencode");
     fs::create_dir_all(&host_config).unwrap();
     fs::write(host_config.join("opencode.json"), r#"{"provider": {"openai": {"options": {"apiKey": "sk-x"}}}}"#)
@@ -1022,8 +902,7 @@ fn each_sessions_agent_is_asked_about_in_its_own_session() {
     let session = |name: &str| {
         let asked = env.root.join(format!("asked-{name}"));
         let confirm = env.root.join(format!("confirm-{name}"));
-        fs::write(&confirm, format!("#!/bin/sh\nprintf '%s\\n---\\n' \"$1\" >> '{}'\n", asked.display())).unwrap();
-        fs::set_permissions(&confirm, fs::Permissions::from_mode(0o755)).unwrap();
+        script(&confirm, &format!("#!/bin/sh\nprintf '%s\\n---\\n' \"$1\" >> '{}'\n", asked.display()));
         let gate = env.root.join(format!("gate-{name}"));
         let child = env
             .command(&["claude"])
@@ -1678,9 +1557,8 @@ fn open_config_creates_edits_and_validates() {
     let env = Env::new();
     let editor = env.root.join("editor.sh");
     let config = env.root.join("config.toml");
-    let edit_with = |script: &str| {
-        fs::write(&editor, format!("#!/bin/sh\n{script}\n")).unwrap();
-        fs::set_permissions(&editor, fs::Permissions::from_mode(0o755)).unwrap();
+    let edit_with = |commands: &str| {
+        script(&editor, &format!("#!/bin/sh\n{commands}\n"));
         env.command(&["--open-config"]).env("EDITOR", &editor).output().unwrap()
     };
 

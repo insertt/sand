@@ -96,7 +96,18 @@ case "$cmd" in
       bash)
         case "$3" in
           curl*) printf '{"ok":true}\n%s' "${FAKE_SBX_API_CODE:-200}" ;;
-          exec*|*" exec "*) echo "ACP-READY" ;;
+          exec*|*" exec "*)
+            # An agent the test plays (tests/common/agent.rs) talks over two pipes, new for each start.
+            if [ -d "$root/agents/$sandbox" ]; then
+              pipes="$root/agents/$sandbox/$$"
+              mkfifo "$pipes.in" "$pipes.out" && : > "$pipes.ready"
+              cat "$pipes.out" &
+              cat > "$pipes.in"
+              wait
+              exit 0
+            fi
+            echo "ACP-READY"
+            ;;
         esac
         exit 0
         ;;
