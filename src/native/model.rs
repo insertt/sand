@@ -725,6 +725,7 @@ pub struct Transcript {
     /// The workspace's changes, in a sheet the branch chip opens; `None`
     /// inside while they are read.
     pub changes: Option<Option<Vec<super::git::FileDiff>>>,
+    pub checkpoints: super::checkpoints::History,
     /// The usage panel the cost in the bar opens, while open.
     pub usage: bool,
     /// The window of what fills the context, which the context bar opens, while open.
@@ -806,6 +807,7 @@ impl Default for Transcript {
             next_model: None,
             preview: None,
             changes: None,
+            checkpoints: Default::default(),
             usage: false,
             context_open: false,
             settings: None,
@@ -1358,6 +1360,7 @@ impl Transcript {
 
     /// Forgets the conversation (setup stays), for another session.
     pub fn reset_conversation(&mut self) {
+        self.checkpoints = Default::default();
         self.entries.clear();
         self.failure = None;
         self.preview = None;

@@ -26,6 +26,7 @@ pub enum Builtin {
     Fork,
     /// Mount a host directory into the sandbox (`DIR`, `DIR:ro`, `DIR:rw`).
     Mount(Option<String>),
+    Checkpoints,
     Settings,
     Help,
 }
@@ -37,6 +38,7 @@ const BUILTINS: &[(&str, &str, Option<&str>)] = &[
     ("fork", "Go on in a copy of this session, leaving the original as it is", None),
     ("mount", "Mount a directory of this computer into the sandbox", Some("<dir>[:ro|:rw]")),
     ("settings", "Change sand defaults for future runs", None),
+    ("checkpoints", "Record and review working tree changes by turn", None),
     ("help", "List the commands", None),
 ];
 
@@ -61,6 +63,7 @@ pub fn parse(text: &str) -> Option<Builtin> {
         "fork" => Builtin::Fork,
         "mount" => Builtin::Mount((!args.is_empty()).then(|| args.to_string())),
         "settings" => Builtin::Settings,
+        "checkpoints" => Builtin::Checkpoints,
         "help" => Builtin::Help,
         _ => return None,
     })
@@ -122,7 +125,18 @@ mod tests {
         assert_eq!(names("/re"), ["resume", "review", "release-notes"]);
         assert_eq!(
             names("/"),
-            ["sessions", "resume", "new", "fork", "mount", "settings", "help", "review", "release-notes"]
+            [
+                "sessions",
+                "resume",
+                "new",
+                "fork",
+                "mount",
+                "settings",
+                "checkpoints",
+                "help",
+                "review",
+                "release-notes"
+            ]
         );
         assert!(names("/resume").is_empty(), "a command typed whole needs no completion");
         assert!(names("/review x").is_empty());

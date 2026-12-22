@@ -412,6 +412,22 @@ The basics:
   past usage with its cost at API list prices. `usage_limits = false` disables
   the quota requests.
 
+### Turn checkpoints
+
+In a writable Git workspace, use `/checkpoints` and **Start recording** before
+sending a prompt. Reopen the panel to review each turn, compare a file with
+its latest recorded edit, or confirm **Restore file**. This restores the
+working copy only. Sand checks the current file against the end of that turn
+and refuses to overwrite later edits. New files are review-only. A checkpoint
+includes changes you made during the turn, too.
+
+Recording is off by default. Sand keeps up to ten turns in memory (32 MiB),
+reads tracked and untracked non-ignored UTF-8 files up to 128 KiB each, and
+skips links and binaries. Recording pauses if the initial scan exceeds 10,000
+files or 32 MiB of text. Leaving the conversation clears the history.
+
+### Other ways to run in Tern
+
 Agent arguments (`-- ...`) always open the terminal UI. With native drawing off,
 a Tern pane set to open agent commands as chats (Settings › Agents) shows the
 session in Tern's own agent chat; add `sand-<harness>` to `agents.keep_tui` in

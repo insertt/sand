@@ -123,6 +123,9 @@ pub struct Driver {
     images: super::images::Loader,
     /// A message forced past the running turn: sent once its stop is confirmed.
     forced: Option<Prompt>,
+    snapshot: Option<(super::checkpoints::Snapshot, String)>,
+    preparing: bool,
+    cancelled: bool,
     can_resume: bool,
     can_fork: bool,
     /// The session to go back to if resuming (or forking) another fails.
@@ -228,6 +231,9 @@ impl Driver {
             pasted_count: 0,
             images: Default::default(),
             forced: None,
+            snapshot: None,
+            preparing: false,
+            cancelled: false,
             can_resume: false,
             can_fork: false,
             previous: None,
@@ -467,6 +473,37 @@ impl Driver {
                 if scope.upgrade().is_some() {
                     self.apply_command(*command);
                 }
+            }
+            Command::BeforeTurn(result, prompt) => {
+                self.preparing = false;
+                if self.t.turn != Turn::Working {
+                    return;
+                }
+                if self.cancelled {
+                    self.response(Call::Prompt, Ok(serde_json::json!({"stopReason":"cancelled"})), now);
+                    return;
+                }
+                match result {
+                    Ok(snapshot) => {
+                        self.snapshot =
+                            Some((snapshot, prompt.text.lines().next().unwrap_or("Image").chars().take(72).collect()))
+                    }
+                    Err(error) => {
+                        self.t.checkpoints.enabled = false;
+                        self.t.entries.push(Entry::Notice(format!("Checkpoints paused: {error}")));
+                    }
+                }
+                self.dispatch(&prompt);
+            }
+            Command::AfterTurn(result, response) => {
+                if self.t.turn != Turn::Working {
+                    return;
+                }
+                match result {
+                    Ok(point) => self.t.checkpoints.record(point),
+                    Err(error) => self.t.entries.push(Entry::Notice(format!("Checkpoint failed: {error}"))),
+                }
+                self.response(Call::Prompt, response, now);
             }
             Command::Log(line) if self.t.turn == Turn::Setup => self.t.setup.log(line, now),
             // Once the chat runs, only what needs attention is shown.
@@ -863,6 +900,13 @@ impl Driver {
     }
 
     pub(super) fn response(&mut self, call: Call, result: Result<Value, String>, now: Instant) {
+        // Finish reading the working tree before any queued prompt can run.
+        if call == Call::Prompt
+            && let Some((before, label)) = self.snapshot.take()
+        {
+            self.background(move || Command::AfterTurn(before.finish(label), result));
+            return;
+        }
         match (call, result) {
             (Call::Options, _) => {}
             (Call::Initialize, Ok(result)) => {
@@ -1056,6 +1100,10 @@ impl Driver {
                 // A second force while the first waits: the first goes back to the queue's head.
                 if let Some(earlier) = self.forced.replace(prompt) {
                     self.t.queue.insert(0, earlier);
+                }
+                if self.preparing {
+                    self.cancelled = true;
+                    return;
                 }
                 if let Some(session) = self.session.clone() {
                     self.cancel_own_asks();
@@ -1275,6 +1323,13 @@ impl Driver {
                 self.start_new_session();
             }
             Builtin::Fork => self.fork(),
+            Builtin::Checkpoints => {
+                if self.workspace.is_some() && self.mount_mode == crate::mounts::Mode::Rw {
+                    self.t.checkpoints.open = true;
+                } else {
+                    self.composer.refuse("Checkpoints require a writable project workspace", "warning");
+                }
+            }
             Builtin::Mount(None) => {
                 self.composer.refuse("Say which directory: /mount <dir>, or <dir>:ro for read-only", "error");
             }
@@ -1617,7 +1672,9 @@ impl Driver {
     }
 
     fn prompt(&mut self, mut prompt: Prompt) {
-        let Some(session) = self.session.clone() else { return };
+        if self.session.is_none() {
+            return;
+        }
         prompt.context = std::mem::take(&mut self.agent_notes);
         // The files as they are now, for a prompt that waited in the queue.
         if let Some(root) = self.workspace.as_deref().filter(|_| self.can_embed) {
@@ -1629,7 +1686,20 @@ impl Driver {
         self.t.notes.clear();
         self.sent_here = true;
         self.t.prompt(&prompt, Instant::now());
-        let sent = self.client().map(|c| c.prompt(&session, &prompt));
+        if self.t.checkpoints.enabled
+            && let Some(root) = self.workspace.clone()
+        {
+            self.preparing = true;
+            self.cancelled = false;
+            self.background(move || Command::BeforeTurn(super::checkpoints::Snapshot::start(root), Box::new(prompt)));
+        } else {
+            self.dispatch(&prompt);
+        }
+    }
+
+    fn dispatch(&mut self, prompt: &Prompt) {
+        let Some(session) = self.session.clone() else { return };
+        let sent = self.client().map(|c| c.prompt(&session, prompt));
         self.check(sent);
     }
 
@@ -1998,6 +2068,11 @@ impl Driver {
 
     /// Stops the turn; a permission still waiting is answered as cancelled.
     fn cancel(&mut self) {
+        if self.preparing {
+            self.cancelled = true;
+            self.pause_queue();
+            return;
+        }
         let Some(session) = self.session.clone() else { return };
         self.cancel_own_asks();
         let sent = self.client().map(|c| c.cancel(&session));
@@ -2034,6 +2109,9 @@ impl Driver {
     }
 
     fn apply_msg(&mut self, msg: Msg) {
+        if self.t.checkpoints.open && !matches!(msg, Msg::Checkpoint(_)) {
+            return;
+        }
         if let Some(dialog) = &mut self.t.settings {
             if let Msg::Settings(action) = msg
                 && dialog.apply(action)
@@ -2235,6 +2313,18 @@ impl Driver {
             Msg::ModelTab(tab) => self.show_model_tab(tab),
             Msg::Favourite(model) => self.toggle_favourite(model),
             Msg::DefaultModel(on) => self.set_default_model(on),
+            Msg::Checkpoint(action) => {
+                if action == super::checkpoints::Action::Close {
+                    self.t.checkpoints.open = false;
+                    self.t.checkpoints.confirm = false;
+                    self.t.checkpoints.compare = false;
+                } else if self.t.turn == Turn::Idle
+                    && self.mount_mode == crate::mounts::Mode::Rw
+                    && let Some(root) = &self.workspace
+                {
+                    self.t.checkpoints.act(action, root);
+                }
+            }
             Msg::ShowUsage => {
                 self.t.usage = true;
                 // Opening the panel and clicking Refresh both request fresh data.
@@ -2274,6 +2364,12 @@ impl Driver {
         // Any other key takes back a first press of the exit keys.
         if !is_interrupt(key) && !key.is("ctrl+d") {
             self.t.exit_armed = None;
+        }
+        if self.t.checkpoints.open && !is_interrupt(key) && !key.is("ctrl+d") {
+            if key.is("escape") {
+                self.msg(Msg::Checkpoint(super::checkpoints::Action::Close));
+            }
+            return;
         }
         if self.t.settings.is_some() {
             if key.is("escape") {
@@ -2735,6 +2831,37 @@ mod tests {
 
     fn end_turn(d: &mut Driver, stop: &str) {
         d.response(Call::Prompt, Ok(serde_json::json!({"stopReason": stop})), Instant::now());
+    }
+
+    #[test]
+    fn checkpoints_finish_before_the_queue_moves_and_can_be_cancelled() {
+        use super::super::checkpoints::Action;
+        let dir = tempfile::tempdir().unwrap();
+        assert!(std::process::Command::new("git").args(["init", "-q"]).arg(dir.path()).status().unwrap().success());
+        let file = dir.path().join("draft");
+        fs::write(&file, "first").unwrap();
+        let mut d = working();
+        let (tx, rx) = std::sync::mpsc::channel();
+        d.commands = tx;
+        d.workspace = Some(dir.path().into());
+        type_and_send(&mut d, "/checkpoints");
+        assert!(d.t.checkpoints.open);
+        d.msg(Msg::Checkpoint(Action::Toggle));
+        d.key(&Key::named("escape"));
+        let drain = |d: &mut Driver| d.command(rx.recv_timeout(Duration::from_secs(10)).unwrap());
+        type_and_send(&mut d, "edit");
+        type_and_send(&mut d, "next");
+        drain(&mut d);
+        fs::write(&file, "edited").unwrap();
+        end_turn(&mut d, "end_turn");
+        assert_eq!(d.t.queue.len(), 1);
+        drain(&mut d);
+        assert!(d.t.queue.is_empty() && d.preparing);
+        assert_eq!(d.t.checkpoints.turns[0].files[0].path, "draft");
+        d.cancel();
+        drain(&mut d);
+        assert_eq!(d.t.turn, Turn::Idle);
+        assert_eq!(d.t.checkpoints.turns.len(), 1);
     }
 
     #[test]
