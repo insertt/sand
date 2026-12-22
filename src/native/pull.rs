@@ -24,7 +24,7 @@ pub struct Pull {
     pub tone: &'static str,
 }
 
-pub fn read(dir: &Path, branch: &str) -> Result<Pull, &'static str> {
+pub fn read(dir: &Path) -> Result<Pull, &'static str> {
     let child = Command::new("gh")
         .current_dir(dir)
         .env_remove("GH_REPO")
@@ -43,15 +43,16 @@ pub fn read(dir: &Path, branch: &str) -> Result<Pull, &'static str> {
         .map_err(|_| "Install the GitHub CLI (gh) on the host to check pull requests")?;
     let out = crate::sbx::read_bounded(child, 1 << 20, Duration::from_secs(12), "gh")
         .map_err(|_| "Could not find a pull request. Check the branch and gh authentication on the host")?;
-    parse(&out, branch).ok_or("GitHub returned no matching pull request for this branch")
+    parse(&out).ok_or("GitHub returned no usable pull request for this branch")
 }
 
-fn parse(out: &[u8], branch: &str) -> Option<Pull> {
+/// gh picks the pull request by what the checkout tracks, so its branch can
+/// have another name than the local one.
+fn parse(out: &[u8]) -> Option<Pull> {
     let data: Value = serde_json::from_slice(out).ok()?;
     let number = data["number"].as_u64()?;
     let url = data["url"].as_str()?;
     if number == 0
-        || data["headRefName"] != branch
         || !url.starts_with("https://")
         || !url.ends_with(&format!("/pull/{number}"))
         || url.contains(['\\', '@'])
@@ -99,6 +100,7 @@ fn parse(out: &[u8], branch: &str) -> Option<Pull> {
         _ => return None,
     };
     let title = data["title"].as_str()?;
+    let head = data["headRefName"].as_str()?;
     let base = data["baseRefName"].as_str()?;
     Some(Pull {
         number,
@@ -106,7 +108,7 @@ fn parse(out: &[u8], branch: &str) -> Option<Pull> {
         ci,
         tone,
         title: format!(
-            "#{number} {title}\n{branch} → {base} · {state} · {review}\n{passed} passed · {failed} failed · {pending} pending · {skipped} skipped"
+            "#{number} {title}\n{head} → {base} · {state} · {review}\n{passed} passed · {failed} failed · {pending} pending · {skipped} skipped"
         ),
     })
 }
@@ -132,19 +134,20 @@ mod tests {
             (json!([{"conclusion":"CANCELLED"},{"state":"PENDING"}]), "CI failed"),
             (json!([{"state":"ERROR"},{"conclusion":"SUCCESS"}]), "CI failed"),
         ] {
-            let pull = parse(answer(checks).to_string().as_bytes(), "fix").unwrap();
+            let pull = parse(answer(checks).to_string().as_bytes()).unwrap();
             assert_eq!(pull.ci, ci);
             assert!(pull.title.contains("fix → main · draft · changes requested"));
         }
     }
 
     #[test]
-    fn rejects_other_branches_and_invalid_links() {
+    fn rejects_incomplete_answers_and_invalid_links() {
         let mut data = answer(json!([]));
-        assert!(parse(data.to_string().as_bytes(), "other").is_none());
+        assert!(parse(data.to_string().as_bytes()).is_some());
+        assert!(parse(b"{}").is_none());
         for url in ["file:///tmp/pull/23", "https://github.com/o/r/pull/99", "https://github.com@other/pull/23"] {
             data["url"] = url.into();
-            assert!(parse(data.to_string().as_bytes(), "fix").is_none());
+            assert!(parse(data.to_string().as_bytes()).is_none());
         }
     }
 }

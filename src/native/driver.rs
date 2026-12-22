@@ -2257,8 +2257,7 @@ impl Driver {
                 }
                 let request = Arc::new(());
                 git.pull = super::pull::State::Reading(request.clone());
-                let branch = git.branch.clone();
-                self.background(move || Command::Update(Update::Pull(request, super::pull::read(&dir, &branch))));
+                self.background(move || Command::Update(Update::Pull(request, super::pull::read(&dir))));
             }
             Msg::ShowChanges => self.show_changes(),
             Msg::CloseChanges => self.t.changes = None,
