@@ -1494,12 +1494,26 @@ fn run_inner(
     let code = code?;
     // Before the disposal, which looks for other sessions.
     drop(session);
-    if disposal.is_some() {
-        drop(disposal);
-    } else {
-        log::info(format!("sandbox '{}' is kept; `sand {} --resume` attaches to it again", state.name, profile.name));
+    let disposed = disposal.is_some();
+    drop(disposal);
+    // A native chat can end in another harness's sandbox than it started in.
+    match native::moved_to().filter(|place| place.sandbox != state.name) {
+        Some(place) => log::info(kept(&place.sandbox, &place.harness, !is_default(dirs, &place, workspace))),
+        None if !disposed => log::info(kept(&state.name, &profile.name, false)),
+        None => {}
     }
     Ok(code)
+}
+
+/// Whether `sand <harness>` in `workspace` finds the sandbox of `place` without its name.
+fn is_default(dirs: &Dirs, place: &native::Place, workspace: Option<&Path>) -> bool {
+    workspace.is_some_and(|w| state::default_name(dirs, &place.harness, w).is_ok_and(|name| name == place.sandbox))
+}
+
+/// How to get back to a sandbox that outlives its session.
+fn kept(sandbox: &str, harness: &str, by_name: bool) -> String {
+    let name = if by_name { format!(" --name {sandbox}") } else { String::new() };
+    format!("sandbox '{sandbox}' is kept; `sand {harness} --resume{name}` attaches to it again")
 }
 
 /// The agent API and MCP checks, under way in the background. The API probe
@@ -1703,29 +1717,6 @@ impl Drop for Services {
             release();
         }
     }
-}
-
-/// Starts sand again with the harness of a session the person chose to
-/// continue in it, in its sandbox, resuming it there; answers its exit code.
-pub fn switch(to: native::Switch, dirs: &Dirs) -> Result<i32> {
-    let mut args: Vec<String> = vec![to.harness.clone()];
-    if let Some(name) = &to.sandbox {
-        args.extend(["--name".to_string(), name.clone()]);
-        // Attach to it as it is, without the "different setup" question.
-        if state::load(dirs, name)?.is_some() {
-            args.push("--resume".to_string());
-        }
-    }
-    args.extend(["--native".to_string(), "--from".to_string(), format!("{}:{}", to.harness, to.session)]);
-    log::step(format!("Switching to {}", crate::tern::product_name(&to.harness)));
-    // Ctrl+C is the new sand's to handle.
-    IN_SESSION.store(true, Ordering::SeqCst);
-    let mut cmd = std::process::Command::new(env::current_exe()?);
-    cmd.args(&args);
-    if let Some(dir) = &to.workspace {
-        cmd.current_dir(dir);
-    }
-    Ok(cmd.status()?.code().unwrap_or(1))
 }
 
 /// Keep setup, adapter startup and activation separate. A model preview
@@ -2326,6 +2317,26 @@ pub fn worktrees(action: WorktreeCommand, dirs: &Dirs, config: &Config) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_farewell_names_the_sandbox_the_chat_ended_in() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dirs = Dirs { data: tmp.path().into(), home: tmp.path().into(), config_file: tmp.path().join("c.toml") };
+        let place = |sandbox: &str| native::Place {
+            harness: "codex".into(),
+            sandbox: sandbox.into(),
+            session: None,
+            workspace: None,
+        };
+        let here = Some(Path::new("/dev/app"));
+        assert!(is_default(&dirs, &place("codex-app"), here));
+        assert!(!is_default(&dirs, &place("feature-x"), here) && !is_default(&dirs, &place("codex-app"), None));
+        assert_eq!(
+            kept("codex-app", "codex", false),
+            "sandbox 'codex-app' is kept; `sand codex --resume` attaches to it again"
+        );
+        assert!(kept("feature-x", "codex", true).contains("`sand codex --resume --name feature-x`"));
+    }
 
     #[test]
     fn first_word_is_a_harness_unless_it_is_a_path() {

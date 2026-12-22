@@ -98,6 +98,8 @@ pub enum Command {
     ResumeId(String, Vec<crate::transcript::Session>),
     Models(Result<(Box<driver::Candidate>, model::ConfigOption), String>),
     Switched(Result<Box<driver::Candidate>, String>),
+    /// A session opened in its own harness, ready to show.
+    Reopened(Result<Box<driver::Reopened>, String>),
     /// Talk to this agent (tests stand one in for `sbx exec`).
     #[cfg(test)]
     Agent(client::Client, Receiver<client::Incoming>),
@@ -161,27 +163,32 @@ pub struct Others {
     pub sandbox_home: String,
 }
 
-/// A session the person chose to continue in its own harness: the chat ends
-/// and sand starts again with that harness (see [`switch_requested`]).
+/// Where a chat that moved to another harness ended, for sand to start there again.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Switch {
+pub struct Place {
     pub harness: String,
-    /// The sandbox whose history holds the session; `None` for one on the host.
-    pub sandbox: Option<String>,
-    pub session: String,
-    /// The primary workspace on the host, where sand starts again.
+    pub sandbox: String,
+    /// The conversation (`codex:<id>`); `None` before anything was said.
+    pub session: Option<String>,
+    /// The primary workspace on the host.
     pub workspace: Option<PathBuf>,
 }
 
-static SWITCH: Mutex<Option<Switch>> = Mutex::new(None);
-
-fn request_switch(switch: Switch) {
-    *SWITCH.lock().unwrap_or_else(PoisonError::into_inner) = Some(switch);
+impl Place {
+    /// The command line that opens it: the sandbox as it is, without questions.
+    pub fn args(&self) -> Vec<String> {
+        let mut args = vec![self.harness.clone(), "--name".into(), self.sandbox.clone()];
+        args.extend(["--resume".to_string(), "--native".to_string()]);
+        args.extend(self.session.iter().flat_map(|s| ["--from".to_string(), s.clone()]));
+        args
+    }
 }
 
-/// The harness the person chose to switch to, once the chat has ended.
-pub fn switch_requested() -> Option<Switch> {
-    SWITCH.lock().unwrap_or_else(PoisonError::into_inner).take()
+static MOVED: Mutex<Option<Place>> = Mutex::new(None);
+
+/// Where the chat ended, if that is not the harness sand was started with.
+pub fn moved_to() -> Option<Place> {
+    MOVED.lock().unwrap_or_else(PoisonError::into_inner).clone()
 }
 
 /// Reads the host directories a sandbox mounts, as they are at the time.
@@ -342,6 +349,7 @@ fn surface(
     let code = driver.run(&mut session, sf, &rx);
     // They end once the surface is gone, so that what they log reaches the terminal.
     *ENDED.lock().unwrap_or_else(PoisonError::into_inner) = driver.services.take();
+    *MOVED.lock().unwrap_or_else(PoisonError::into_inner) = driver.moved_to();
     let closed = session.close();
     if driver.interrupted {
         log::set_sink(None);

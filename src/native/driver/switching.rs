@@ -26,12 +26,17 @@ impl Agent {
 
     /// The candidate is never allowed to run tools while it is being probed.
     fn wait(&mut self, expected: Call, updates: &mut Vec<Value>) -> Result<Value> {
+        self.answer(expected, updates)?.map_err(anyhow::Error::msg)
+    }
+
+    /// The agent's answer, which can be an error; `Err` when it gave none.
+    fn answer(&mut self, expected: Call, updates: &mut Vec<Value>) -> Result<Result<Value, String>> {
         let end = Instant::now() + Duration::from_secs(90);
         loop {
             let timeout = end.checked_duration_since(Instant::now()).context("adapter timed out")?;
             match self.rx.recv_timeout(timeout).context("waiting for adapter setup")? {
                 Incoming::Response { id, result } if self.client.call(id) == Some(expected) => {
-                    return result.map_err(anyhow::Error::msg);
+                    return Ok(result);
                 }
                 Incoming::Update(_, update) => updates.push(update),
                 Incoming::Closed => bail!("adapter exited during setup"),
@@ -61,6 +66,23 @@ pub struct Candidate {
     updates: Vec<Value>,
 }
 
+/// A session opened in its own harness, to take the place of the chat.
+pub struct Reopened {
+    candidate: Box<Candidate>,
+    found: History,
+    /// What the agent itself does not replay.
+    items: Vec<transcript::Item>,
+    how: Opened,
+}
+
+enum Opened {
+    /// Its agent has it, and goes on in it.
+    Itself,
+    /// A new session, which has its transcript: it is of another sandbox or
+    /// the host, or its agent refused to open it, saying why.
+    Carried { refused: Option<String> },
+}
+
 struct Target {
     harness: String,
     workspace: PathBuf,
@@ -71,21 +93,29 @@ struct Target {
 
 impl Target {
     fn connect(self, existing_only: bool) -> Result<(Box<Candidate>, ConfigOption)> {
+        let mut candidate = self.start(existing_only)?;
+        ensure!(
+            !candidate.init["agentCapabilities"]["sessionCapabilities"]["options"].is_null(),
+            "{} does not support session/options. Update its ACP adapter.",
+            candidate.info.product
+        );
+        let options = candidate.options()?;
+        Ok((candidate, options))
+    }
+
+    /// Sets the sandbox up and starts its agent, without a session yet.
+    fn start(self, existing_only: bool) -> Result<Box<Candidate>> {
+        // Never the sandboxes of whoever runs the tests.
+        if cfg!(test) {
+            bail!("no sandboxes in tests");
+        }
         let (info, spec) =
             crate::session::prepare_native(&self.harness, &self.workspace, self.name, self.mode, existing_only)?;
         let mut agent = Agent::spawn(&spec, self.waker)?;
         agent.client.initialize()?;
         let init = agent.wait(Call::Initialize, &mut Vec::new())?;
-        let capabilities = &init["agentCapabilities"]["sessionCapabilities"];
-        ensure!(
-            !capabilities["options"].is_null(),
-            "{} does not support session/options. Update its ACP adapter.",
-            info.product
-        );
-        agent.client.system_prompt = !capabilities["systemPrompt"].is_null();
-        let mut candidate = Box::new(Candidate { agent, spec, info, init, session: Value::Null, updates: Vec::new() });
-        let options = candidate.options()?;
-        Ok((candidate, options))
+        agent.client.system_prompt = !init["agentCapabilities"]["sessionCapabilities"]["systemPrompt"].is_null();
+        Ok(Box::new(Candidate { agent, spec, info, init, session: Value::Null, updates: Vec::new() }))
     }
 }
 
@@ -122,6 +152,90 @@ impl Candidate {
             others.finder.link(&self.spec.sandbox, &format!("{}:{id}", self.info.harness), parent)?;
         }
         Ok(self)
+    }
+}
+
+impl Candidate {
+    /// Opens `found` with its own agent, collecting what that replays. An
+    /// error leaves the chat it was to replace as it is.
+    fn reopen(mut self: Box<Self>, found: History) -> Result<Box<Reopened>> {
+        let caps = &self.init["agentCapabilities"];
+        let can_load = caps["loadSession"].as_bool().unwrap_or(false);
+        let can_resume = !caps["sessionCapabilities"]["resume"].is_null();
+        if !is_local(&found, &self.info) || !(can_load || can_resume) {
+            return self.carry(found, None);
+        }
+        let (history, items) = stage_before(&found, self.spec.others.as_ref(), can_load)?;
+        self.agent.client.history = history;
+        let cwd = found.cwd.as_deref().unwrap_or(&self.spec.cwd);
+        self.agent.client.open_session(&found.id, cwd, can_load)?;
+        let call = if can_load { Call::LoadSession } else { Call::ResumeSession };
+        match self.agent.answer(call, &mut self.updates)? {
+            Ok(answer) => self.session = answer,
+            Err(refused) => {
+                self.updates.clear();
+                return self.carry(found, Some(refused));
+            }
+        }
+        self.restore(&found.id, last_settings(self.spec.others.as_ref(), &found))?;
+        Ok(Box::new(Reopened { candidate: self, found, items, how: Opened::Itself }))
+    }
+
+    /// Goes on with `found` in a new session, from its transcript.
+    fn carry(mut self: Box<Self>, found: History, refused: Option<String>) -> Result<Box<Reopened>> {
+        let product = &self.info.product;
+        ensure!(
+            self.agent.client.system_prompt,
+            "{}{product} cannot receive background context. Update its ACP adapter.",
+            refused.as_ref().map(|e| format!("{e}. ")).unwrap_or_default()
+        );
+        let others = self.spec.others.as_ref().context("missing conversation history")?;
+        let (note, items) = transcript::stage_items(&found, &others.runtime, &others.sandbox_home)?;
+        self.agent.client.history = Some(note);
+        self.agent.client.new_session(&self.spec.cwd)?;
+        self.session = self.agent.wait(Call::NewSession, &mut self.updates)?;
+        let id = self.session["sessionId"].as_str().filter(|id| !id.is_empty());
+        let id = id.context("the adapter returned no session ID")?.to_string();
+        let used = found.last_used();
+        if used.kind.harness() == self.info.harness {
+            self.restore(&id, last_settings(self.spec.others.as_ref(), used))?;
+        }
+        if let Some(others) = &self.spec.others {
+            others.finder.link(&self.spec.sandbox, &format!("{}:{id}", self.info.harness), &found)?;
+        }
+        Ok(Box::new(Reopened { candidate: self, found, items, how: Opened::Carried { refused } }))
+    }
+
+    /// Sets the model and effort the conversation last ran with, as
+    /// `Driver::restore_settings` does, so that it is ready once on screen:
+    /// what the agent said of `session` then has them. What cannot be set is
+    /// left for the driver, which tells the person.
+    fn restore(&mut self, session: &str, wanted: Settings) -> Result<()> {
+        let answer = &mut self.session;
+        for (setting, value) in [(Setting::Model, wanted.model), (Setting::Effort, wanted.effort)] {
+            // The efforts on offer depend on the model: each starts from what the last one left.
+            let mut t = Transcript::default();
+            t.set_models(&answer["models"]);
+            t.set_options(&answer["configOptions"]);
+            let Some(id) = value.and_then(|v| choice_for(&t, setting, &v)) else { continue };
+            if t.choices(setting).1 == Some(&id) {
+                continue;
+            }
+            if let Some(option) = t.option(setting) {
+                self.agent.client.set_config(session, &option.id, &id)?;
+                if let Ok(mut set) = self.agent.answer(Call::SetConfig, &mut self.updates)?
+                    && set["configOptions"].is_array()
+                {
+                    answer["configOptions"] = set["configOptions"].take();
+                }
+            } else if setting == Setting::Model {
+                self.agent.client.set_model(session, &id)?;
+                if self.agent.answer(Call::SetModel, &mut self.updates)?.is_ok() {
+                    answer["models"]["currentModelId"] = id.into();
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -262,6 +376,78 @@ impl Driver {
         });
     }
 
+    /// Connects the harness `found` was last used with, and opens it there.
+    pub(super) fn begin_reopen(&mut self, found: History) {
+        let used = found.last_used();
+        let (harness, name) = (used.kind.harness().to_string(), used.sandbox.clone());
+        let hint = format!("no project directory to open it in. Run `sand {harness} --from {}`", used.key());
+        let (workspace, mode, waker) = (self.workspace.clone(), self.mount_mode, self.waker.clone());
+        self.background(move || {
+            let result = (|| {
+                // The sandbox can hold a directory above this workspace: it is opened as it is.
+                let saved = match &name {
+                    Some(name) => crate::state::load(&crate::paths::Dirs::discover()?, name)?,
+                    None => None,
+                };
+                let primary = saved.and_then(|s| s.mounts.primary);
+                let (workspace, mode) = match primary {
+                    Some(mount) => (mount.path, mount.mode),
+                    None => (workspace.context(hint)?, mode),
+                };
+                Target { harness, workspace, name, mode, waker }.start(false)?.reopen(found)
+            })();
+            Command::Reopened(result.map_err(|e| format!("{e:#}")))
+        });
+    }
+
+    /// The session is open in its harness: it takes the place of this chat, all at once.
+    pub(super) fn reopened(&mut self, result: Result<Box<Reopened>, String>) {
+        let Reopened { candidate, found, items, how } = match result {
+            Ok(reopened) => *reopened,
+            Err(err) => {
+                self.reopening = false;
+                self.t.resuming = None;
+                self.t.turn = Turn::Idle;
+                self.pause_queue();
+                self.composer.refuse(format!("Could not resume that session: {err}"), "error");
+                return;
+            }
+        };
+        let (answer, updates) = self.adopt(*candidate);
+        self.reopening = false;
+        self.session = None;
+        match &how {
+            Opened::Itself => {
+                let entry = entry_of(&found);
+                self.source = Some(found);
+                self.opening(&entry);
+            }
+            Opened::Carried { .. } => {
+                let used = found.last_used();
+                self.restore =
+                    (used.kind.harness() == self.info.harness).then(|| last_settings(self.others.as_ref(), used));
+                self.source = Some(found);
+                self.t.reset_conversation();
+                self.t.resuming = None;
+                self.session = answer["sessionId"].as_str().map(String::from);
+            }
+        }
+        self.t.replay(items);
+        if let Opened::Carried { refused: Some(err) } = &how {
+            let product = &self.info.product;
+            self.t.entries.push(Entry::Notice(format!(
+                "{product} could not resume the session ({err}); it goes on from its transcript"
+            )));
+        }
+        for update in updates {
+            self.t.apply(&update, Instant::now());
+        }
+        match how {
+            Opened::Itself => self.response(Call::LoadSession, Ok(answer), Instant::now()),
+            Opened::Carried { .. } => self.ready(&answer),
+        }
+    }
+
     pub(super) fn switched(&mut self, result: Result<Box<Candidate>, String>) {
         let candidate = match result {
             Ok(candidate) => candidate,
@@ -274,7 +460,20 @@ impl Driver {
                 return;
             }
         };
-        let Candidate { agent, spec, mut info, init, session, updates } = *candidate;
+        let (session, updates) = self.adopt(*candidate);
+        self.t.next_model = None;
+        self.session = session["sessionId"].as_str().map(String::from);
+        for update in updates {
+            self.t.apply(&update, Instant::now());
+        }
+        self.ready(&session);
+    }
+
+    /// Replaces the agent and its sandbox with the candidate's, keeping what
+    /// is the person's: the conversation on screen, the draft and the queue.
+    fn adopt(&mut self, candidate: Candidate) -> (Value, Vec<Value>) {
+        let Candidate { agent, spec, mut info, init, session, updates } = candidate;
+        self.moved = true;
         self.stop_probes.store(true, Ordering::Relaxed);
         self.stop_probes = Arc::new(AtomicBool::new(false));
         self.agent.take();
@@ -318,13 +517,8 @@ impl Driver {
         self.t.above = None;
         self.info = info;
         self.activate(spec);
-        self.t.next_model = None;
         self.agent = Some(agent);
         self.capabilities(&init);
-        self.session = session["sessionId"].as_str().map(String::from);
-        for update in updates {
-            self.t.apply(&update, Instant::now());
-        }
         // File mentions queued before the switch must resolve against this
         // sandbox's mounts, just like drafts submitted after the switch.
         if let Some(root) = &self.workspace {
@@ -332,7 +526,7 @@ impl Driver {
                 prompt.links = files::links(&prompt.text, root, &self.mounts);
             }
         }
-        self.ready(&session);
+        (session, updates)
     }
 }
 
@@ -482,6 +676,181 @@ mod tests {
         assert_eq!(lines.len(), 3);
         assert_eq!(lines[2]["method"], "session/prompt");
         assert_eq!(lines[2]["params"], json!({"sessionId":"second","prompt":[{"type":"text","text":"Follow-up"}]}));
+    }
+
+    /// A chat in Claude Code, and the Codex session of sandbox `two` it is to open.
+    fn with_codex_session(dir: &Path) -> (Driver, Box<Candidate>, History, Sender<Incoming>) {
+        let mut d = driver();
+        d.workspace = Some(dir.into());
+        d.t.entries.push(Entry::User("claude question".into(), Vec::new()));
+        d.composer.set("Unsent draft");
+        let mut candidate = Box::new(candidate(dir, "gpt"));
+        candidate.spec.workspace = Some(dir.into());
+        candidate.spec.profile.api_check_url = None;
+        candidate.init["agentCapabilities"]["loadSession"] = true.into();
+        let (tx, rx) = std::sync::mpsc::channel();
+        candidate.agent.rx = rx;
+        let file = dir.join("sandboxes/two/history/.codex_sessions/rollout-x.jsonl");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let line = |kind: &str, payload: Value| json!({"type": kind, "payload": payload}).to_string() + "\n";
+        let text = line("session_meta", json!({"id": "theirs", "cwd": "/w"}))
+            + &line("turn_context", json!({"model": "gpt", "effort": "high"}))
+            + &line("event_msg", json!({"type": "user_message", "message": "codex question"}))
+            + &line("event_msg", json!({"type": "agent_message", "message": "codex answer"}));
+        fs::write(file, text).unwrap();
+        let found = candidate.spec.others.as_ref().unwrap().finder.sessions().remove(0);
+        d.t.turn = Turn::Starting;
+        d.reopening = true;
+        (d, candidate, found, tx)
+    }
+
+    #[test]
+    fn a_session_opens_in_its_own_harness_behind_the_chat_and_replaces_it_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut d, candidate, found, tx) = with_codex_session(dir.path());
+        let chunk = |kind: &str, text: &str| {
+            let update = json!({"sessionUpdate": kind, "content": {"type": "text", "text": text}});
+            tx.send(Incoming::Update(Some("theirs".into()), update)).unwrap();
+        };
+        chunk("user_message_chunk", "codex question");
+        chunk("agent_message_chunk", "codex answer");
+        let options = json!([{"id": "model", "category": "model", "currentValue": "gpt",
+                              "options": [{"value": "gpt", "name": "GPT"}]}]);
+        tx.send(Incoming::Response { id: 1, result: Ok(json!({"configOptions": options})) }).unwrap();
+        let ready = candidate.reopen(found);
+        assert!(matches!(d.t.entries.as_slice(), [Entry::User(t, _)] if t == "claude question"), "still on screen");
+        d.command(Command::Reopened(ready.map_err(|e| e.to_string())));
+        d.stop_probes.store(true, Ordering::Relaxed);
+
+        assert!(!d.quit && !d.reopening && d.t.turn == Turn::Idle);
+        assert_eq!((d.info.harness.as_str(), d.session.as_deref()), ("codex", Some("theirs")));
+        assert!(matches!(d.t.entries.as_slice(),
+            [Entry::User(q, _), Entry::Agent(a), Entry::Resumed(_)] if q == "codex question" && a.text == "codex answer"));
+        assert_eq!((d.t.model_name(), d.composer.draft.as_str()), (Some("GPT"), "Unsent draft"));
+        let wire = fs::read_to_string(dir.path().join("wire")).unwrap();
+        let sent: Value = serde_json::from_str(wire.lines().next().unwrap()).unwrap();
+        assert_eq!((wire.lines().count(), &sent["method"]), (1, &json!("session/load")));
+        assert_eq!(sent["params"]["sessionId"], "theirs");
+        // A restart (onto a new image) goes on there, not where sand was started.
+        assert_eq!(
+            d.moved_to().unwrap().args(),
+            ["codex", "--name", "two", "--resume", "--native", "--from", "codex:theirs"]
+        );
+    }
+
+    /// What the agent answers: `efforts` come with the model `current`.
+    fn configured(current: &str, efforts: &[&str], effort: &str) -> Value {
+        let efforts: Vec<Value> = efforts.iter().map(|e| json!({"value": e, "name": e})).collect();
+        json!({"configOptions": [
+            {"id": "model", "category": "model", "currentValue": current,
+             "options": [{"value": "gpt", "name": "GPT"}, {"value": "mini", "name": "Mini"}]},
+            {"id": "effort", "category": "thought_level", "currentValue": effort, "options": efforts}]})
+    }
+
+    #[test]
+    fn a_session_is_back_on_its_model_and_effort_before_it_shows() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut d, candidate, found, tx) = with_codex_session(dir.path());
+        for (id, result) in [
+            (1, configured("mini", &["low"], "low")),
+            (2, configured("gpt", &["low", "high"], "low")),
+            (3, configured("gpt", &["low", "high"], "high")),
+        ] {
+            tx.send(Incoming::Response { id, result: Ok(result) }).unwrap();
+        }
+        d.command(Command::Reopened(candidate.reopen(found).map_err(|e| e.to_string())));
+        d.stop_probes.store(true, Ordering::Relaxed);
+        assert_eq!(d.t.turn, Turn::Idle, "nothing is left to start");
+        assert_eq!((d.t.choices(Setting::Model).1, d.t.choices(Setting::Effort).1), (Some("gpt"), Some("high")));
+        let wire = fs::read_to_string(dir.path().join("wire")).unwrap();
+        let sent: Vec<Value> = wire.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        assert_eq!(sent.len(), 3, "each is set once: {wire}");
+        assert_eq!(sent[1]["params"], json!({"sessionId": "theirs", "configId": "model", "value": "gpt"}));
+        assert_eq!(sent[2]["params"], json!({"sessionId": "theirs", "configId": "effort", "value": "high"}));
+    }
+
+    #[test]
+    fn a_session_whose_model_is_refused_or_gone_still_opens_and_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut d, candidate, found, tx) = with_codex_session(dir.path());
+        tx.send(Incoming::Response { id: 1, result: Ok(configured("mini", &["low"], "low")) }).unwrap();
+        tx.send(Incoming::Response { id: 2, result: Err("no".into()) }).unwrap();
+        d.command(Command::Reopened(candidate.reopen(found).map_err(|e| e.to_string())));
+        d.stop_probes.store(true, Ordering::Relaxed);
+        d.response(Call::SetConfig, Err("no".into()), Instant::now());
+        assert_eq!((d.t.turn, d.t.model_name()), (Turn::Idle, Some("Mini")));
+        assert!(d.composer.alert().is_some_and(|a| a.text.contains("could not be changed")));
+
+        let dir = tempfile::tempdir().unwrap();
+        let (mut d, candidate, found, tx) = with_codex_session(dir.path());
+        let mut answer = configured("mini", &["low"], "low");
+        answer["configOptions"][0]["options"].as_array_mut().unwrap().remove(0);
+        tx.send(Incoming::Response { id: 1, result: Ok(answer) }).unwrap();
+        d.command(Command::Reopened(candidate.reopen(found).map_err(|e| e.to_string())));
+        d.stop_probes.store(true, Ordering::Relaxed);
+        assert_eq!(d.t.turn, Turn::Idle);
+        assert!(d.t.entries.iter().any(|e| matches!(e, Entry::Notice(n) if n.contains("no longer offered"))));
+    }
+
+    #[test]
+    fn a_session_that_does_not_open_there_leaves_the_chat_as_it_was() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut d, candidate, found, tx) = with_codex_session(dir.path());
+        d.send(Prompt::text("typed meanwhile"));
+        tx.send(Incoming::Closed).unwrap();
+        let failed = candidate.reopen(found);
+        d.command(Command::Reopened(failed.map_err(|e| e.to_string())));
+        assert_eq!((d.info.harness.as_str(), d.session.as_deref()), ("claude", Some("original")));
+        assert!(matches!(d.t.entries.as_slice(), [Entry::User(t, _)] if t == "claude question"));
+        assert!(d.t.turn == Turn::Idle && d.t.resuming.is_none() && !d.reopening && d.moved_to().is_none());
+        assert!(d.t.queue_paused && d.t.queue.len() == 1, "it was not meant for this conversation");
+        assert!(d.composer.alert().unwrap().text.contains("Could not resume"));
+    }
+
+    #[test]
+    fn a_session_its_agent_refuses_goes_on_there_from_its_transcript() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut d, candidate, found, tx) = with_codex_session(dir.path());
+        tx.send(Incoming::Response { id: 1, result: Err("gone".into()) }).unwrap();
+        let mut new = configured("gpt", &["low", "high"], "high");
+        new["sessionId"] = "new".into();
+        tx.send(Incoming::Response { id: 2, result: Ok(new) }).unwrap();
+        let ready = candidate.reopen(found);
+        d.command(Command::Reopened(ready.map_err(|e| e.to_string())));
+        d.stop_probes.store(true, Ordering::Relaxed);
+        assert_eq!((d.info.harness.as_str(), d.session.as_deref(), d.t.turn), ("codex", Some("new"), Turn::Idle));
+        assert!(matches!(&d.t.entries[0], Entry::User(t, _) if t == "codex question"));
+        assert!(matches!(d.t.entries.last(), Some(Entry::Notice(n)) if n.contains("gone")));
+        assert!(fs::read_to_string(dir.path().join("wire")).unwrap().contains("session/new"));
+    }
+
+    #[test]
+    fn a_session_from_elsewhere_goes_on_in_a_new_one_that_is_ready_when_it_shows() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut d, candidate, mut found, tx) = with_codex_session(dir.path());
+        found.sandbox = None;
+        let mut new = configured("mini", &["low"], "low");
+        new["sessionId"] = "new".into();
+        for (id, result) in [
+            (1, new),
+            (2, configured("gpt", &["low", "high"], "low")),
+            (3, configured("gpt", &["low", "high"], "high")),
+        ] {
+            tx.send(Incoming::Response { id, result: Ok(result) }).unwrap();
+        }
+        let ready = candidate.reopen(found);
+        assert!(matches!(d.t.entries.as_slice(), [Entry::User(t, _)] if t == "claude question"), "still on screen");
+        d.command(Command::Reopened(ready.map_err(|e| e.to_string())));
+        d.stop_probes.store(true, Ordering::Relaxed);
+        assert_eq!((d.session.as_deref(), d.t.turn), (Some("new"), Turn::Idle), "nothing is left to start");
+        assert!(d.t.resuming.is_none() && d.restore.is_none());
+        assert!(matches!(d.t.entries.as_slice(),
+            [Entry::User(q, _), Entry::Agent(a)] if q == "codex question" && a.text == "codex answer"));
+        assert_eq!((d.t.choices(Setting::Model).1, d.t.choices(Setting::Effort).1), (Some("gpt"), Some("high")));
+        let wire = fs::read_to_string(dir.path().join("wire")).unwrap();
+        assert_eq!(wire.lines().count(), 3, "each is set once: {wire}");
+        let links = fs::read_to_string(dir.path().join("sandboxes/two/history/conversations.json")).unwrap();
+        assert!(links.contains("codex:new") && links.contains("codex:theirs"), "one conversation: {links}");
     }
 
     #[test]

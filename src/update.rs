@@ -416,14 +416,25 @@ fn restart_args(args: impl Iterator<Item = OsString>) -> Vec<OsString> {
 }
 
 /// Runs sand again with the same arguments, to recreate the sandbox from the
-/// build `digest`, and answers its exit code.
-pub fn restart(digest: &str) -> Result<i32> {
-    let exe = env::current_exe()?;
-    let args = restart_args(env::args_os().skip(1));
+/// build `digest`, and answers its exit code. A chat that `moved` to another
+/// harness since it started goes on there: the build is that sandbox's.
+pub fn restart(digest: &str, moved: Option<crate::native::Place>) -> Result<i32> {
+    let mut command = Command::new(env::current_exe()?);
+    match moved {
+        Some(place) => {
+            command.args(place.args());
+            if let Some(dir) = &place.workspace {
+                command.current_dir(dir);
+            }
+        }
+        None => {
+            command.args(restart_args(env::args_os().skip(1)));
+        }
+    }
     crate::log::step("Restarting sand on the new nightly image");
     // Ctrl+C is the new sand's to handle.
     crate::session::IN_SESSION.store(true, Ordering::SeqCst);
-    let status = Command::new(exe).args(args).env(SWITCH_ENV, digest).status()?;
+    let status = command.env(SWITCH_ENV, digest).status()?;
     Ok(status.code().unwrap_or(1))
 }
 
