@@ -2974,8 +2974,8 @@ fn confirm_card(index: usize, ask: &super::Confirm) -> Node<Msg> {
     card.child(answers).into()
 }
 
-/// Network access sbx blocked and holds for the person, with its own options.
-fn network_card(approval: &crate::network::Approval, info: &Info) -> Node<Msg> {
+/// The answers sbx offers to an approval, the first that allows it leading.
+fn network_answers(approval: &crate::network::Approval) -> ui::Row<Msg> {
     let mut answers = ui::row().key("answers").gap("sm").wrap(true);
     let mut first_allow = true;
     for (i, choice) in approval.options.iter().enumerate() {
@@ -2988,6 +2988,11 @@ fn network_card(approval: &crate::network::Approval, info: &Info) -> Node<Msg> {
         }
         answers = answers.child(button.on_click(Msg::Network(approval.id.clone(), choice.id.clone())));
     }
+    answers
+}
+
+/// Network access sbx blocked and holds for the person, with its own options.
+fn network_card(approval: &crate::network::Approval, info: &Info) -> Node<Msg> {
     ui::card()
         .key(format!("net-{}", approval.id))
         .role("agent.request")
@@ -3001,7 +3006,7 @@ fn network_card(approval: &crate::network::Approval, info: &Info) -> Node<Msg> {
             )]))
             .key("why"),
         )
-        .child(answers)
+        .child(network_answers(approval))
         .into()
 }
 
@@ -6273,7 +6278,7 @@ mod tests {
         t.network.push(crate::network::Approval {
             id: "approval".into(),
             host: "pending.example".into(),
-            options: vec![],
+            options: vec![crate::network::Choice { id: "once".into(), label: "Allow once".into() }],
         });
         t.inspector = Some(Inspector {
             request: Default::default(),
@@ -6300,6 +6305,7 @@ mod tests {
             "claude-app",
             "/tmp/checkout",
             "pending.example",
+            "Allow once",
             "Allowed · github.com",
             "sbx mcp auth github",
             "/src/app (rw)",
