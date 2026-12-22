@@ -775,6 +775,7 @@ pub enum Msg {
     /// The session picker's Resume: the highlighted session, in the harness
     /// (and with the model) it last used.
     ResumeChosen,
+    SplitChosen,
     /// The session picker's Switch: continue the highlighted session, another
     /// harness's, in this one.
     SwitchChosen,
@@ -1240,6 +1241,12 @@ fn session_picker(picker: &SessionPicker, info: &Info) -> Node<Msg> {
         if let Some(model) = &session.model {
             facts.insert("model".to_string(), json!(model));
         }
+        if let Some(name) = &session.sandbox {
+            facts.insert("sandbox".into(), json!(name));
+        }
+        if let Some(branch) = &session.branch {
+            facts.insert("branch".into(), json!(branch));
+        }
         ui::PickerItem {
             facts,
             icon: Some(ui::Icon::from(session_icon(session, info))),
@@ -1261,6 +1268,20 @@ fn session_picker(picker: &SessionPicker, info: &Info) -> Node<Msg> {
             priority: Some(1.5),
             min: None,
         });
+    }
+    for (id, name, show) in [
+        ("sandbox", "Sandbox", picker.sessions.iter().any(|s| s.sandbox.is_some())),
+        ("branch", "Branch", picker.sessions.iter().any(|s| s.branch.is_some())),
+    ] {
+        if show {
+            columns.push(ui::PickerColumn {
+                id: id.into(),
+                head: Some(name.into()),
+                format: Some(ui::ColumnFormat::Dim),
+                priority: Some(if picker.all && id == "sandbox" { 2.5 } else { 1.0 }),
+                min: None,
+            });
+        }
     }
     if cwds.len() > 1 {
         columns.push(ui::PickerColumn {
@@ -1289,10 +1310,17 @@ fn session_picker(picker: &SessionPicker, info: &Info) -> Node<Msg> {
     // Another harness's session resumes in that harness, with the model it last
     // used, or switches to this one, which goes on from its transcript.
     let mut actions = vec![action("close", "Close", "esc", false)];
-    if picker.chosen().is_some_and(|s| s.harness.is_some()) {
-        actions.push(action("switch", &format!("Switch to {}", info.product), "tab", false));
+    if picker.all {
+        actions.push(action("split", "Open beside", "enter", true));
+    } else {
+        if picker.chosen().is_some_and(|s| s.reopen.is_some()) {
+            actions.push(action("split", "Open beside", "ctrl+enter", false));
+        }
+        if picker.chosen().is_some_and(|s| s.harness.is_some()) {
+            actions.push(action("switch", &format!("Switch to {}", info.product), "tab", false));
+        }
+        actions.push(action("resume", "Resume", "enter", true));
     }
-    actions.push(action("resume", "Resume", "enter", true));
     let project = info.workspace.as_deref().and_then(|w| w.rsplit('/').find(|p| !p.is_empty()));
     let (state, empty) = match (&picker.error, picker.loading) {
         (Some(_), _) => (ui::PickerState::Error, String::new()),
@@ -1300,6 +1328,7 @@ fn session_picker(picker: &SessionPicker, info: &Info) -> Node<Msg> {
         (None, false) if !picker.query.trim().is_empty() => {
             (ui::PickerState::Ready, format!("No sessions match “{}”", picker.query.trim()))
         }
+        (None, false) if picker.all => (ui::PickerState::Ready, "No saved sandbox sessions to reopen".to_string()),
         (None, false) => (ui::PickerState::Ready, "No sessions yet in this project".to_string()),
     };
     let mut sheet = ui::picker()
@@ -1311,7 +1340,11 @@ fn session_picker(picker: &SessionPicker, info: &Info) -> Node<Msg> {
         .icon("history")
         .query(picker.query.clone())
         .cursor(picker.query.encode_utf16().count())
-        .placeholder(project.map_or("Search sessions…".to_string(), |p| format!("Search sessions in {p}…")))
+        .placeholder(if picker.all {
+            "Search all sandboxes…".to_owned()
+        } else {
+            project.map_or("Search sessions…".to_string(), |p| format!("Search sessions in {p}…"))
+        })
         .noun("sessions")
         .state(state)
         .empty(empty)
@@ -1326,6 +1359,7 @@ fn session_picker(picker: &SessionPicker, info: &Info) -> Node<Msg> {
         .on_activate(|item| Msg::Session(item.to_string()))
         .on_action("close", Msg::ClosePicker)
         .on_action("resume", Msg::ResumeChosen)
+        .on_action("split", Msg::SplitChosen)
         .on_action("switch", Msg::SwitchChosen);
     if let Some(chosen) = picker.chosen() {
         sheet = sheet.selected(chosen.id.clone());
@@ -5663,6 +5697,20 @@ mod tests {
             .map(|a| a["id"].as_str().unwrap().to_string())
             .collect();
         assert_eq!(ids, ["close", "resume"], "this harness's own session resumes");
+
+        let picker = t.picker.as_mut().unwrap();
+        picker.sessions[1].sandbox = Some("claude-demo".into());
+        picker.sessions[1].branch = Some("feature/a".into());
+        picker.sessions[1].reopen = Some("claude:one".into());
+        let props = session_picker(picker, &info()).props().clone();
+        assert_eq!(props["items"][1]["facts"]["sandbox"], "claude-demo");
+        assert_eq!(props["items"][1]["facts"]["branch"], "feature/a");
+        assert_eq!(props["actions"][1]["id"], "split");
+        picker.all = true;
+        let props = session_picker(picker, &info()).props().clone();
+        assert_eq!(props["actions"].as_array().unwrap().len(), 2);
+        assert_eq!(props["actions"][1]["id"], "split");
+        assert_eq!(props["actions"][1]["keys"], json!(["enter"]));
 
         t.picker = Some(SessionPicker { loading: true, ..SessionPicker::default() });
         let v = view(&t, &Composer::default(), &info());

@@ -1086,7 +1086,7 @@ pub fn open(id: Option<&str>, dirs: &Dirs, config: &Config) -> Result<i32> {
     run_inner(args, dirs, config, None, Some(found.clone()))
 }
 
-fn reopen_args(found: &transcript::Session, saved: &SandboxState) -> Result<RunArgs> {
+pub(crate) fn reopen_args(found: &transcript::Session, saved: &SandboxState) -> Result<RunArgs> {
     let primary = saved.mounts.primary.as_ref().context("the sandbox has no primary workspace")?;
     let cwd = container_path(&primary.path.to_string_lossy());
     if found.sandbox.as_ref() != Some(&saved.name)
@@ -2415,6 +2415,7 @@ mod tests {
         let mut found = transcript::Session {
             kind: transcript::Kind::Codex,
             id: "0199abcd".into(),
+            branch: None,
             cwd: Some("/project one".into()),
             sandbox: Some("project-one".into()),
             model: None,

@@ -18,6 +18,7 @@ pub struct SlashCommand {
 pub enum Builtin {
     /// Browse the sessions, to resume one.
     Sessions,
+    AllSessions,
     /// Resume the session given, or pick one.
     Resume(Option<String>),
     /// Leave this session for a new one.
@@ -31,7 +32,7 @@ pub enum Builtin {
 }
 
 const BUILTINS: &[(&str, &str, Option<&str>)] = &[
-    ("sessions", "Browse this project's sessions and resume one", None),
+    ("sessions", "Browse this project's sessions or search all sandboxes", Some("[all]")),
     ("resume", "Resume a session (the picker without an id)", Some("[session id]")),
     ("new", "Start a new session", None),
     ("fork", "Go on in a copy of this session, leaving the original as it is", None),
@@ -55,6 +56,7 @@ pub fn parse(text: &str) -> Option<Builtin> {
     let (name, args) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
     let args = args.trim();
     Some(match name {
+        "sessions" if args == "all" => Builtin::AllSessions,
         "sessions" => Builtin::Sessions,
         "resume" => Builtin::Resume((!args.is_empty()).then(|| args.to_string())),
         "new" | "clear" => Builtin::New,
@@ -104,6 +106,7 @@ mod tests {
     #[test]
     fn sands_commands_are_recognized() {
         assert_eq!(parse("/sessions"), Some(Builtin::Sessions));
+        assert_eq!(parse("/sessions all"), Some(Builtin::AllSessions));
         assert_eq!(parse("/settings"), Some(Builtin::Settings));
         assert_eq!(parse(" /resume  abc-123 "), Some(Builtin::Resume(Some("abc-123".into()))));
         assert_eq!(parse("/resume"), Some(Builtin::Resume(None)));

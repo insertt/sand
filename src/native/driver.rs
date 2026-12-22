@@ -495,6 +495,19 @@ impl Driver {
             }
             Command::Close => self.closed = true,
             Command::Quit => self.quit(),
+            Command::AllSessions(rows) => {
+                if let Some(picker) = self.t.picker.as_mut().filter(|p| p.all) {
+                    picker.sessions = rows;
+                    picker.loading = false;
+                    picker.listed_at = Some(crate::state::now() as i64);
+                }
+            }
+            Command::SplitSession(result) => {
+                if let Err(message) = result {
+                    self.composer.refuse(message, "error");
+                }
+            }
+            Command::Discovered(_, _) if self.t.picker.as_ref().is_some_and(|p| p.all) => {}
             Command::Discovered(rows, sessions) => {
                 self.discovered = sessions;
                 if let Some(mut picker) = self.t.picker.take() {
@@ -945,7 +958,7 @@ impl Driver {
                     }
                     return;
                 }
-                let Some(picker) = self.t.picker.as_mut() else { return };
+                let Some(picker) = self.t.picker.as_mut().filter(|p| !p.all) else { return };
                 picker.listed_at = Some(crate::state::now() as i64);
                 // The transcripts still list sessions; the picker says why the agent's own are missing.
                 if let Err(err) = result {
@@ -1257,6 +1270,34 @@ impl Driver {
             return;
         }
         match command {
+            Builtin::AllSessions => {
+                let (Some(others), Some(dirs)) = (self.others.clone(), self.info.dirs.clone()) else {
+                    self.composer.refuse("No sandbox history available here", "error");
+                    return;
+                };
+                self.t.picker = Some(SessionPicker { all: true, loading: true, ..SessionPicker::default() });
+                self.background(move || {
+                    let mut records = std::collections::HashMap::new();
+                    let rows = others
+                        .finder
+                        .sessions()
+                        .into_iter()
+                        .filter_map(|s| {
+                            let name = s.sandbox.as_ref()?;
+                            let record = records
+                                .entry(name.clone())
+                                .or_insert_with(|| crate::state::load(&dirs, name).ok().flatten());
+                            // A stale or repurposed sandbox cannot reopen this conversation.
+                            crate::session::reopen_args(&s, record.as_ref()?).ok()?;
+                            let mut row = saved_entry(&s);
+                            row.id = s.key();
+                            row.harness = Some(s.last_used().kind.harness().to_owned());
+                            Some(row)
+                        })
+                        .collect();
+                    Command::AllSessions(rows)
+                });
+            }
             Builtin::Sessions | Builtin::Resume(None) => {
                 let current = self.session.clone();
                 self.t.picker = Some(SessionPicker { loading: true, current, ..SessionPicker::default() });
@@ -1336,7 +1377,16 @@ impl Driver {
 
     /// Opens a session picked in the session picker where it was last used:
     /// here, or in its own harness, which brings back its model.
+    fn split_session(&mut self, session: &SessionEntry) {
+        let Some(key) = session.reopen.clone() else { return };
+        self.t.picker = None;
+        self.background(move || Command::SplitSession(open_split(&key)));
+    }
+
     fn reopen(&mut self, session: SessionEntry) {
+        if self.t.picker.as_ref().is_some_and(|p| p.all) {
+            return self.split_session(&session);
+        }
         if session.harness.is_some() { self.reopen_there(&session) } else { self.resume(session) }
     }
 
@@ -1455,10 +1505,8 @@ impl Driver {
             picker.sessions.push(SessionEntry {
                 id: id.clone(),
                 title,
-                cwd: found.cwd.clone(),
-                updated: Some(transcript::iso(found.last_used().updated)),
-                model: found.last_used().model.clone(),
                 harness: (kind != harness).then(|| kind.to_owned()),
+                ..saved_entry(found)
             });
         }
         picker.sort_newest_first();
@@ -1821,11 +1869,15 @@ impl Driver {
             picker.step(-1);
         } else if key.is("down") || key.is("ctrl+n") {
             picker.step(1);
+        } else if key.is("ctrl+enter") {
+            if let Some(session) = picker.chosen().cloned() {
+                self.split_session(&session);
+            }
         } else if key.is("enter") {
             if let Some(session) = picker.chosen().cloned() {
                 self.reopen(session);
             }
-        } else if key.is("tab") {
+        } else if key.is("tab") && !picker.all {
             if let Some(session) = picker.chosen().filter(|s| s.harness.is_some()).cloned() {
                 self.resume(session);
             }
@@ -2124,13 +2176,20 @@ impl Driver {
                     picker.selected = row;
                 }
             }
+            Msg::SplitChosen => {
+                if let Some(session) = self.t.picker.as_ref().and_then(SessionPicker::chosen).cloned() {
+                    self.split_session(&session);
+                }
+            }
             Msg::ResumeChosen => {
                 if let Some(session) = self.t.picker.as_ref().and_then(SessionPicker::chosen).cloned() {
                     self.reopen(session);
                 }
             }
             Msg::SwitchChosen => {
-                if let Some(session) = self.t.picker.as_ref().and_then(SessionPicker::chosen).cloned() {
+                if let Some(session) =
+                    self.t.picker.as_ref().filter(|p| !p.all).and_then(SessionPicker::chosen).cloned()
+                {
                     self.resume(session);
                 }
             }
@@ -2506,6 +2565,30 @@ fn stage_before(
     let (Some(others), Some(before)) = (others, before) else { return Ok((None, Vec::new())) };
     let (note, items) = transcript::stage_items(&before, &others.runtime, &others.sandbox_home)?;
     Ok((Some(note), items))
+}
+
+fn saved_entry(found: &History) -> SessionEntry {
+    let used = found.last_used();
+    SessionEntry {
+        title: found.title.clone(),
+        cwd: found.cwd.clone(),
+        updated: Some(transcript::iso(used.updated)),
+        model: used.model.clone(),
+        branch: used.branch.clone(),
+        sandbox: found.sandbox.clone(),
+        reopen: found.sandbox.as_ref().map(|_| found.key()),
+        ..Default::default()
+    }
+}
+
+/// Pass a single argument through Tern's argv interface. Never launch a
+/// shell command assembled from untrusted transcript content.
+fn open_split(key: &str) -> Result<(), String> {
+    let pane = crate::panes::own_pane().ok_or("Opening a session beside this one requires Tern")?;
+    let tern = crate::panes::host_tern().ok_or("Tern is unavailable")?;
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let exe = exe.to_str().ok_or("Sand's path is not UTF-8")?;
+    tern(&["split", &pane, "right", "--", exe, "open", key]).map(|_| ())
 }
 
 fn entry_of(found: &History) -> SessionEntry {
@@ -3344,6 +3427,7 @@ mod tests {
         crate::transcript::Session {
             kind: crate::transcript::Kind::Codex,
             id: "0199-codex".into(),
+            branch: Some("fix/login".into()),
             cwd: Some("/w".into()),
             title: Some("fix the login".into()),
             model: Some("astra".into()),
@@ -3393,6 +3477,26 @@ mod tests {
         let rows: Vec<(&str, Option<&str>, Option<&str>)> =
             picker.sessions.iter().map(|s| (s.id.as_str(), s.harness.as_deref(), s.model.as_deref())).collect();
         assert_eq!(rows, [("0199-codex", Some("codex"), Some("astra")), ("C1", None, Some("claude-opus-5-5"))]);
+    }
+
+    #[test]
+    fn all_project_history_is_searchable_and_never_switches_the_current_agent() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut d = with_others(dir.path());
+        let mut row = saved_entry(&codex_session(dir.path()));
+        row.id = row.reopen.clone().unwrap();
+        row.harness = Some("codex".into());
+        d.t.picker = Some(SessionPicker { all: true, query: "codex-w login astra 0199".into(), ..Default::default() });
+        d.command(Command::AllSessions(vec![row]));
+        d.key(&Key::named("tab"));
+        let picker = d.t.picker.as_ref().unwrap();
+        assert_eq!(picker.chosen().unwrap().reopen.as_deref(), Some("codex:0199-codex"));
+        assert_eq!(d.session.as_deref(), Some("S"));
+        d.command(Command::Discovered(vec![], vec![]));
+        assert!(d.t.picker.as_ref().unwrap().chosen().is_some());
+        d.t.picker = Some(SessionPicker::default());
+        d.command(Command::AllSessions(vec![SessionEntry::default()]));
+        assert!(d.t.picker.as_ref().unwrap().sessions.is_empty());
     }
 
     #[test]
