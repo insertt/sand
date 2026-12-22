@@ -406,7 +406,8 @@ The basics:
 - Pick the model, reasoning effort and permission mode under the input. You can
   switch between Claude Code and Codex there without losing the conversation;
   each still runs in its own sandbox.
-- The context bar shows how full the context window is.
+- The context bar shows how full the context window is. Click it for a
+  breakdown (Claude Code only).
 - Click the cost to see **Quotas** (subscription limits for your accounts) and
   past usage with its cost at API list prices. `usage_limits = false` disables
   the quota requests.

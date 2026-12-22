@@ -26,8 +26,8 @@ use super::files;
 use super::git::{DiffBody, FileDiff, Git};
 use super::images::{Inline, Preview, Reply, State};
 use super::model::{
-    Approval, Blocked, Entry, Image, Limits, Permission, Question, SessionEntry, SessionPicker, Setting, Setup,
-    StepStatus, TargetKind, Thought, ToolCall, ToolContent, ToolStatus, Transcript, Turn, TurnUsage,
+    Approval, Blocked, Entry, Image, Limits, Permission, Question, Reading, SessionEntry, SessionPicker, Setting,
+    Setup, StepStatus, TargetKind, Thought, ToolCall, ToolContent, ToolStatus, Transcript, Turn, TurnUsage,
 };
 use super::models::{DefaultModel, Tab};
 use super::servers::{Server, ServerState};
@@ -59,7 +59,7 @@ pub const STYLE: &str = r#"
 }
 /* Tern flattens the dock's root column. Size each row like the composer. */
 .sf:is([data-role='sand.composer'], [data-role='sand.composer.alert'], [data-role='sand.notes'],
-       [data-role='sand.queue'], [data-role='sand.context'], [data-role='agent.request'],
+       [data-role='sand.queue'], [data-role='agent.request'],
        [data-role='omp.hud.todo'], [data-role='omp.working'], [data-role='omp.hud.activity'], [data-role='omp.tray']) {
 	width: calc(100% - 24px) !important;
 	max-width: var(--rd-composer, 736px) !important;
@@ -131,21 +131,32 @@ pub const STYLE: &str = r#"
 }
 .sf-col[data-role='sand.composer'] > .sf-editor.sf .sf-ed-ph { color: var(--t3); }
 
-/* The context bar, as Tern's own chat draws it: over the card, the share
-   used at the left and the window at the right, on a hairline that fills. */
-.sf-col[data-role='sand.context'] {
-	margin-bottom: -2px !important;
-	padding: 0 46px;
-	gap: 3px;
-	font: 11.5px/1 var(--sans);
+/* The context bar: Tern draws omp's meter on the card's top edge by its role. */
+.sf-meter[data-role='omp.composer.context'] { cursor: pointer; }
+/* Its figures stand over the card: room for them under what is above it. */
+.sf-col[data-role='sand.composer']:has(> .sf-meter[data-role='omp.composer.context']) { margin-top: 10px !important; }
+.sf-col[data-role='omp.tray'] + .sf-col[data-role='sand.composer']:has(> .sf-meter[data-role='omp.composer.context']) {
+	margin-top: 16px !important;
 }
-.sf-row[data-role='sand.context.head'] { align-items: baseline; }
-.sf[data-role='sand.context.used'] { color: var(--t2); }
-.sf[data-role='sand.context.size'] { color: var(--t3); }
-.sf-row[data-role='sand.context.track'] { gap: 0; height: 1.5px; border-radius: 1px; overflow: hidden; }
-.sf[data-role='sand.context.fill'] { flex-basis: 0 !important; min-width: 0; height: 100%; border-radius: 1px; background: var(--t2); }
-.sf[data-role='sand.context.fill'][data-tone] { background: var(--tc); }
-.sf[data-role='sand.context.rest'] { flex-basis: 0 !important; min-width: 0; }
+.sf-text[data-role='omp.context.used'], .sf-text[data-role='omp.context.room'] {
+	color: var(--t3);
+	font: 13px/28px var(--sans);
+	font-variant-numeric: tabular-nums;
+}
+.sf-text[data-role='omp.context.used'] .sf-t-strong { color: var(--t1); font: 600 28px/28px var(--sans); letter-spacing: -0.03em; }
+.sf-col[data-role='omp.context'] > .sf-meter { margin: 10px 0 12px; }
+/* What fills the context: a row a kind, its share at the right. */
+.sf-col[data-role='sand.context.rows'] { gap: 0; }
+.sf-row[data-role='sand.context.row'] { gap: 8px; min-height: 30px; align-items: center; font: 13px/1.4 var(--sans); }
+.sf-row[data-role='sand.context.row'] + .sf-row[data-role='sand.context.row'] { border-top: 1px solid var(--l1); }
+.sf[data-role='sand.context.name'] { color: var(--t1); }
+.sf:is([data-role='sand.context.tokens'], [data-role='sand.context.share']) {
+	color: var(--t3);
+	font-variant-numeric: tabular-nums;
+	text-align: right;
+}
+.sf[data-role='sand.context.share'] { min-width: 52px; }
+.sf[data-role='sand.context.note'] { margin-top: 10px; color: var(--t3); font: 12px/1.45 var(--sans); }
 
 /* The bar: the model, effort and mode chips, the auto-approve toggle, the cost
    and send, as omp's: flat 24px chips on the card's own fill. */
@@ -799,6 +810,9 @@ pub enum Msg {
     /// The cost in the bar: the usage panel, and that closed.
     ShowUsage,
     CloseUsage,
+    /// The context bar: the window of what fills it, and that closed.
+    ShowContext,
+    CloseContext,
     /// The welcome card's Continue.
     ContinueLast,
     /// The welcome card's way to the earlier sessions.
@@ -964,6 +978,9 @@ fn floating(t: &Transcript, composer: &Composer, info: &Info) -> Vec<Node<Msg>> 
     }
     if t.usage {
         return vec![usage_panel(t, info)];
+    }
+    if t.context_open {
+        return vec![context_panel(t, info)];
     }
     if let Some(picker) = &t.picker {
         return vec![session_picker(picker, info)];
@@ -1340,7 +1357,7 @@ fn duration(d: Duration) -> String {
 
 fn compact(n: u64) -> String {
     match n {
-        n if n >= 1_000_000 => format!("{:.1}M", n as f64 / 1e6),
+        n if n >= 1_000_000 => format!("{:.1}M", n as f64 / 1e6).replace(".0M", "M"),
         n if n >= 1_000 => format!("{:.1}k", n as f64 / 1e3).replace(".0k", "k"),
         n => n.to_string(),
     }
@@ -2454,50 +2471,164 @@ fn dock(t: &Transcript, composer: &Composer, info: &Info) -> Vec<Node<Msg>> {
     if !t.queue.is_empty() {
         nodes.push(queue(t));
     }
-    nodes.extend(context_bar(t));
     nodes.push(composer_node(t, composer, info));
     nodes
 }
 
-/// The context window in use, over the composer as Tern's own chat shows it:
-/// the share used and the window's size over a hairline that fills, amber
-/// from half the window or 150k tokens and red from 90% or 500k (as omp).
+/// The context in use, as omp's composer shows it: a meter along the card's
+/// top edge with the share used and the window's size, amber from half the
+/// window or 150k tokens and red from 90% or 500k, a mark where it compacts.
+/// Hovering says it in words and a click opens [`context_panel`].
 fn context_bar(t: &Transcript) -> Option<Node<Msg>> {
-    let (used, size) = t.context.filter(|(_, size)| *size > 0)?;
-    let fraction = (used as f64 / size as f64).min(1.0);
-    let share = |tokens: f64| (tokens / size as f64).min(1.0);
-    let tone = if fraction >= share(500_000.0).min(0.9) {
-        Some("error")
-    } else if fraction >= share(150_000.0).min(0.5) {
-        Some("warning")
-    } else {
-        None
-    };
-    let percent = format!("{:.0}%", fraction * 100.0);
-    let head = ui::row()
-        .key("head")
-        .role("sand.context.head")
-        .child(ui::text(percent).key("used").role("sand.context.used"))
-        .child(ui::row().key("gap").grow(1.0))
-        .child(ui::text(compact(size)).key("size").role("sand.context.size"));
-    let mut fill = ui::row().key("fill").role("sand.context.fill").grow(fraction);
-    if let Some(tone) = tone {
-        fill = fill.tone(tone);
+    let (used, size) = t.context_use()?;
+    let of = |tokens: u64| (tokens as f64 / size as f64).min(1.0);
+    let mut title = vec![
+        format!("Context {:.0}% used", of(used) * 100.0),
+        format!("{} of {} tokens", compact(used), compact(size)),
+    ];
+    let mut meter = ui::meter()
+        .key("context")
+        .role("omp.composer.context")
+        .value(of(used))
+        .thresholds(ui::Thresholds { warn: Some(of(150_000).min(0.5)), bad: Some(of(500_000).min(0.9)) })
+        .label(format!("{:.0}%", of(used) * 100.0))
+        .total(compact(size));
+    if let Some(at) = t.breakdown.as_ref().and_then(|b| b.threshold(size)) {
+        let compacts = format!("Auto-compact at {:.0}%", of(at) * 100.0);
+        title.push(compacts.clone());
+        meter = meter.marks([ui::MeterMark {
+            at: of(at),
+            title: Some(compacts),
+            icon: Some("context.compaction".into()),
+            tone: None,
+        }]);
     }
-    let track = ui::row()
-        .key("track")
-        .role("sand.context.track")
-        .child(fill)
-        .child(ui::row().key("rest").role("sand.context.rest").grow(1.0 - fraction));
-    Some(
-        ui::col()
-            .key("context")
-            .role("sand.context")
-            .title(format!("{} of {} tokens of context", compact(used), compact(size)))
-            .child(head)
-            .child(track)
-            .into(),
-    )
+    Some(meter.title(title.join("\n")).on_click(Msg::ShowContext).into())
+}
+
+/// The color of a kind of content in the context's window.
+fn context_token(id: &str) -> &'static str {
+    match id {
+        "system_prompt" => "accent",
+        "system_tools" => "warning",
+        "mcp_tools" | "mcp_instructions" => "error",
+        "memory_files" => "muted",
+        "custom_agents" => "info",
+        "skills" => "success",
+        _ => "userMessageText",
+    }
+}
+
+/// What fills the context, as omp's `/context`: the total, a bar of the kinds
+/// of content up to the room kept for compacting, and a row for each.
+fn context_panel(t: &Transcript, info: &Info) -> Node<Msg> {
+    let share = |tokens: u64, size: u64| match tokens as f64 / size as f64 * 100.0 {
+        p if p > 0.0 && p < 0.05 => "<0.1%".to_string(),
+        p => format!("{p:.1}%"),
+    };
+    let row = |key: String, glyph: &str, token: &str, name: &str, tokens: u64, size: u64| {
+        ui::row()
+            .key(key)
+            .role("sand.context.row")
+            .child(ui::text(spans(&[(glyph, token)])).key("glyph"))
+            .child(ui::text(name.to_string()).key("name").role("sand.context.name").grow(1.0))
+            .child(ui::text(compact(tokens)).key("tokens").role("sand.context.tokens"))
+            .child(ui::text(share(tokens, size)).key("share").role("sand.context.share"))
+    };
+    let mut body = ui::col().key("body").role("omp.context");
+    if let Some((used, size)) = t.context_use() {
+        let of = |tokens: u64| (tokens as f64 / size as f64).min(1.0);
+        let breakdown = t.breakdown.as_ref();
+        let threshold = breakdown.and_then(|b| b.threshold(size));
+        let room = match threshold {
+            Some(at) if used >= at => format!("Past auto-compaction at {:.0}%", of(at) * 100.0),
+            Some(at) => format!("{} left before auto-compaction at {:.0}%", compact(at - used), of(at) * 100.0),
+            None => format!("{} free", compact(size.saturating_sub(used))),
+        };
+        let mut kinds: Vec<(String, &str, &str, u64)> = breakdown
+            .map(|b| b.split(used))
+            .unwrap_or_default()
+            .into_iter()
+            .enumerate()
+            .map(|(i, (c, tokens))| (format!("c{i}"), context_token(&c.id), c.name.as_str(), tokens))
+            .collect();
+        if kinds.is_empty() {
+            kinds.push(("used".into(), "accent", "Used", used));
+        }
+        let buffer = threshold.map_or(0, |at| size - at.max(used).min(size));
+        let free = size.saturating_sub(used + buffer);
+        let part = |tokens: u64, token: &str, name: &str, hatch: bool| ui::Part {
+            value: of(tokens),
+            token: Some(token.to_string()),
+            label: Some(format!("{name} · {} tokens ({})", compact(tokens), share(tokens, size))),
+            hatch: hatch.then_some(true),
+        };
+        let mut parts: Vec<ui::Part> =
+            kinds.iter().map(|(_, token, name, tokens)| part(*tokens, token, name, false)).collect();
+        parts.push(part(free, "track", "Free space", false));
+        let mut rows: Vec<Node<Msg>> = kinds
+            .iter()
+            .map(|(key, token, name, tokens)| row(key.clone(), "■", token, name, *tokens, size).into())
+            .collect();
+        if buffer > 0 {
+            parts.push(part(buffer, "warning", "Auto-compact buffer", true));
+            rows.push(row("buffer".into(), "▨", "warning", "Auto-compact buffer", buffer, size).into());
+        }
+        rows.push(row("free".into(), "□", "dim", "Free space", free, size).into());
+        let mut meter =
+            ui::meter().key("bar").value(of(used)).style(ui::MeterStyle::Bar).size(ui::Size::Lg).parts(parts);
+        if let Some(at) = threshold {
+            meter = meter.marks([ui::MeterMark {
+                at: of(at),
+                tone: Some(Tone::Warning),
+                title: Some(format!("Auto-compaction at {:.0}% · {} tokens", of(at) * 100.0, compact(at))),
+                icon: None,
+            }]);
+        }
+        let detail = format!(" of {} tokens · {:.0}%", compact(size), of(used) * 100.0);
+        body = body
+            .child(
+                ui::row()
+                    .key("summary")
+                    .role("omp.context.summary")
+                    .align("baseline")
+                    .wrap(true)
+                    .child(
+                        ui::text(spans(&[(&compact(used), "strong"), (&detail, "dim")]))
+                            .key("used")
+                            .role("omp.context.used")
+                            .grow(1.0),
+                    )
+                    .child(ui::text(room).key("room").role("omp.context.room")),
+            )
+            .child(meter)
+            .child(ui::col().key("rows").role("sand.context.rows").children(rows));
+    }
+    let note = match t.breakdown_read {
+        _ if t.context_use().is_none() && t.breakdown_read != Reading::Pending => {
+            format!("{} has not reported its context yet.", info.product)
+        }
+        Reading::Unsupported if t.breakdown.is_none() => {
+            format!("{} does not say what fills its context.", info.product)
+        }
+        Reading::Pending if t.breakdown.is_none() => "Reading what fills it…".to_string(),
+        Reading::Failed if t.breakdown.is_none() => "What fills it could not be read.".to_string(),
+        Reading::Failed => "These shares are from an earlier read; a new one failed.".to_string(),
+        _ => "The split is an estimate. MCP tools count as messages.".to_string(),
+    };
+    body = body.child(ui::text(note).key("note").role("sand.context.note").prop("wrap", "word"));
+    let model = format!(" · {}", info.model(t));
+    let head = spans(&[("Context", "strong"), (&model, "muted")]);
+    ui::overlay()
+        .key("context")
+        .role("omp.overlay.context")
+        .anchor(ui::Anchor::Center)
+        .size("md")
+        .modal(true)
+        .head(head)
+        .end(ui::button("Close").key("close").variant("quiet").size("sm").keys(["esc"]).on_click(Msg::CloseContext))
+        .child(body)
+        .into()
 }
 
 /// What happened while the pane was hidden, until the next message or a dismissal.
@@ -2934,7 +3065,7 @@ fn composer_node(t: &Transcript, composer: &Composer, info: &Info) -> Node<Msg> 
     if !composer.images.is_empty() {
         col = col.child(attachments("images", &composer.images, true).prop("composerPart", "attachments"));
     }
-    col.child(editor).child(bar(t, info)).into()
+    col.children(context_bar(t)).child(editor).child(bar(t, info)).into()
 }
 
 /// A dismissible error or warning in the dock above the composer.
@@ -4496,6 +4627,52 @@ mod tests {
     }
 
     #[test]
+    fn the_context_bar_marks_the_compaction_and_opens_what_fills_it() {
+        use super::super::context::{Breakdown, Category};
+        let category = |id: &str, name: &str, tokens| Category { id: id.into(), name: name.into(), tokens };
+        let mut t = Transcript::default();
+        t.turn = Turn::Idle;
+        t.context = Some((50_000, 200_000));
+        t.breakdown = Some(Breakdown {
+            categories: vec![
+                category("system_prompt", "System prompt", 10_000),
+                category("messages", "Messages", 30_000),
+            ],
+            window: 200_000,
+            threshold: Some(160_000),
+        });
+        t.context_open = true;
+        let v = view(&t, &Composer::default(), &info());
+        let bar = find(region(&v, 1), "omp.composer.context").unwrap();
+        assert_eq!(bar.props()["title"], "Context 25% used\n50k of 200k tokens\nAuto-compact at 80%");
+        assert_eq!(bar.props()["marks"][0]["at"], 0.8);
+        let panel = region(&v, 2);
+        assert_eq!(find(panel, "omp.context.room").unwrap().props()["text"], "110k left before auto-compaction at 80%");
+        let rows = |v: &View<Msg>| -> Vec<(String, String)> {
+            let text = |n: &Node<Msg>, i: usize| n.child_nodes()[i].props()["text"].as_str().unwrap().to_string();
+            let rows = find(region(v, 2), "sand.context.rows").unwrap();
+            rows.child_nodes().iter().map(|r| (text(r, 1), text(r, 2))).collect()
+        };
+        let expected =
+            [("System prompt", "12.5k"), ("Messages", "37.5k"), ("Auto-compact buffer", "40k"), ("Free space", "110k")];
+        assert_eq!(rows(&v), expected.map(|(a, b)| (a.to_string(), b.to_string())), "scaled to what is used");
+
+        // Before the agent reports its use, the estimate stands in.
+        t.context = None;
+        let v = view(&t, &Composer::default(), &info());
+        let bar = find(region(&v, 1), "omp.composer.context").unwrap();
+        assert_eq!(bar.props()["title"], "Context 20% used\n40k of 200k tokens\nAuto-compact at 80%");
+        t.context = Some((50_000, 200_000));
+
+        // Without a breakdown (Codex), the total alone.
+        t.breakdown = None;
+        t.breakdown_read = Reading::Unsupported;
+        let v = view(&t, &Composer::default(), &info());
+        assert_eq!(rows(&v), [("Used", "50k"), ("Free space", "150k")].map(|(a, b)| (a.into(), b.into())));
+        assert_eq!(find(region(&v, 2), "omp.context.room").unwrap().props()["text"], "150k free");
+    }
+
+    #[test]
     fn the_cost_opens_a_usage_panel_of_the_session_and_the_subscriptions_quotas() {
         let mut t = Transcript::default();
         (t.turn, t.cost, t.context) = (Turn::Idle, Some(2.79), Some((80_000, 200_000)));
@@ -5025,10 +5202,11 @@ mod tests {
         assert_eq!(usage.props()["title"], "This turn: 8.0s · 18,000 tokens · $0.04");
 
         let dock = region(&v, 1);
-        let context = find(dock, "sand.context").expect("a context bar over the composer");
-        assert_eq!(find(context.child_nodes(), "sand.context.used").unwrap().props()["text"], "40%");
-        assert_eq!(find(context.child_nodes(), "sand.context.size").unwrap().props()["text"], "200k");
-        assert_eq!(find(context.child_nodes(), "sand.context.fill").unwrap().props()["grow"], 0.4);
+        let composer = find(dock, "sand.composer").unwrap();
+        let context = find(composer.child_nodes(), "omp.composer.context").expect("a context bar on the composer");
+        assert_eq!(context.props()["value"], 0.4);
+        assert_eq!((&context.props()["label"], &context.props()["total"]), (&json!("40%"), &json!("200k")));
+        assert!(context.props().get("marks").is_none(), "where it compacts is not known yet");
         // One row, as omp's: the chips, where it runs, then at the right the bell, the cost and send.
         assert!(find(dock, "sand.composer.facts").is_none());
         let bar = find(dock, "sand.composer.bar").unwrap();

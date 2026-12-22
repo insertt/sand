@@ -33,6 +33,7 @@ fn scene(number: &str) -> Driver {
     if matches!(number, "1" | "6" | "7") {
         if number == "6" {
             d.t.queue.push(prompt("Check the formatting too."));
+            context(&mut d);
         }
         let error = if number == "7" {
             "The model is temporarily unavailable because the request exceeded your current usage limit. Try again at 3:00 PM or switch to another model to continue."
@@ -59,11 +60,35 @@ fn scene(number: &str) -> Driver {
                 "Allow",
                 "Deny",
             )),
-            "8" => subagents(&mut d, now),
+            "8" => {
+                subagents(&mut d, now);
+                context(&mut d);
+            }
+            "9" => context(&mut d),
             _ => {}
         }
     }
     d
+}
+
+/// A context in use, with what fills it.
+fn context(d: &mut Driver) {
+    use super::context::{Breakdown, Category};
+    d.t.context = Some((184_000, 1_000_000));
+    let category = |(id, name, tokens): (&str, &str, u64)| Category { id: id.into(), name: name.into(), tokens };
+    d.t.breakdown = Some(Breakdown {
+        categories: [
+            ("system_prompt", "System prompt", 3_500),
+            ("system_tools", "System tools", 11_400),
+            ("memory_files", "Memory files", 10_000),
+            ("skills", "Skills", 2_800),
+            ("messages", "Messages", 156_300),
+        ]
+        .map(category)
+        .to_vec(),
+        window: 1_000_000,
+        threshold: Some(967_000),
+    });
 }
 
 /// Three subagents launched together: one done, one at work, one failed.
@@ -207,7 +232,7 @@ fn startup_scene(number: &str) -> Driver {
 
 pub fn run(startup: bool) -> Result<i32> {
     let scene = if startup { startup_scene } else { scene };
-    let keys = if startup { "1234567" } else { "012345678" };
+    let keys = if startup { "1234567" } else { "0123456789" };
     let mut session = super::connect().ok_or_else(|| anyhow!("run sand demo inside Tern with TSP enabled"))?;
     let mut d = scene("1");
     let sf = driver::open(&mut session, &d.info)?;
@@ -225,6 +250,8 @@ pub fn run(startup: bool) -> Result<i32> {
                 Some(Input::Msg(
                     msg @ (Msg::ViewAgent(_)
                     | Msg::DismissAlert
+                    | Msg::ShowContext
+                    | Msg::CloseContext
                     | Msg::DismissNotes
                     | Msg::QueueDiscard
                     | Msg::DismissHost(_)),

@@ -16,6 +16,7 @@ mod client;
 mod clipboard;
 mod commands;
 mod composer;
+pub mod context;
 pub mod demo;
 mod describe;
 mod driver;
@@ -118,6 +119,8 @@ pub enum Update {
     Mcp(Vec<McpStatus>),
     /// The workspace's branch and changes, `None` outside a repository.
     Git(Option<git::Git>),
+    /// What fills the context of a session (its id), `None` when that could not be read.
+    Context(String, Option<context::Breakdown>),
     /// The changes' diffs the changes sheet asked for.
     Diffs(Vec<git::FileDiff>),
     Mounts(Vec<String>),
@@ -134,6 +137,9 @@ pub struct ChatSpec {
     pub sbx: Sbx,
     /// The `sbx exec` of the harness's ACP command.
     pub launch: Vec<OsString>,
+    /// The `sbx exec` that reads what fills a session's context, its id to be
+    /// added; `None` for a harness that cannot say.
+    pub context: Option<Vec<OsString>>,
     /// Where the agent's stderr goes.
     pub log: PathBuf,
     pub paths: Option<PathMap>,
@@ -894,7 +900,7 @@ mod tests {
         has(r#""target":"Delete build""#);
         has(r#""text":"rm -rf build""#);
         has("Haiku 5.5");
-        has(r#""text":"25%","key":"used""#);
+        has(r#""label":"25%""#);
         has("$0.12");
     }
 
