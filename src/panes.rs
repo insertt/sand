@@ -64,9 +64,9 @@ fn run_tern(bin: &OsString, args: &[&str]) -> Result<String, String> {
     }
 }
 
-/// Tern quotes the words after `--` for the user's shell. The work directory
-/// is inside the sandbox (a worktree, for example), not Tern's host-side cwd.
-pub fn sandbox_shell(tern: &Tern, pane: &str, sbx: &crate::sbx::Sbx, sandbox: &str, cwd: &str) -> Result<(), String> {
+/// Runs `launch`, the arguments of an interactive `sbx exec`, in a split right
+/// of `pane`. Tern quotes the words after `--` for the user's shell.
+pub fn sandbox_shell(tern: &Tern, pane: &str, sbx: &crate::sbx::Sbx, launch: &[OsString]) -> Result<(), String> {
     let path = std::path::Path::new(sbx.program());
     // Tern can start in a different host directory. Keep a relative SAND_SBX
     // path pointing at the CLI we started with, and leave bare names on PATH.
@@ -76,7 +76,11 @@ pub fn sandbox_shell(tern: &Tern, pane: &str, sbx: &crate::sbx::Sbx, sandbox: &s
         path.to_owned()
     };
     let bin = path.to_str().ok_or("Tern needs a UTF-8 path to sbx")?;
-    tern(&["split", pane, "right", "--", bin, "exec", "-it", "--workdir", cwd, sandbox, "bash", "-l"])?;
+    let mut args = vec!["split", pane, "right", "--", bin];
+    for word in launch {
+        args.push(word.to_str().ok_or("Tern needs a UTF-8 path to the working directory")?);
+    }
+    tern(&args)?;
     Ok(())
 }
 
@@ -984,7 +988,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sandbox_shell_passes_the_active_workspace_as_one_word() {
+    fn sandbox_shell_passes_each_word_of_the_launch_unchanged() {
         let sbx = crate::sbx::Sbx::with_bin("custom-sbx");
         let tern: Tern = Box::new(|args| {
             assert_eq!(
@@ -1000,13 +1004,26 @@ mod tests {
                     "--workdir",
                     "/work/June's build $(touch x)",
                     "codex-123",
+                    "env",
+                    "TERM_PROGRAM=tern",
                     "bash",
                     "-l"
                 ]
             );
             Err("dock the pane first".into())
         });
-        let result = sandbox_shell(&tern, "17", &sbx, "codex-123", "/work/June's build $(touch x)");
+        let launch = crate::args![
+            "exec",
+            "-it",
+            "--workdir",
+            "/work/June's build $(touch x)",
+            "codex-123",
+            "env",
+            "TERM_PROGRAM=tern",
+            "bash",
+            "-l"
+        ];
+        let result = sandbox_shell(&tern, "17", &sbx, &launch);
         assert_eq!(result, Err("dock the pane first".into()));
     }
 

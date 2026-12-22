@@ -588,6 +588,7 @@ mod tests {
             sbx: Sbx::with_bin("unused"),
             launch: vec![],
             context: None,
+            shell: vec![],
             log: dir.join("log"),
             paths: None,
             cwd: "/w".into(),
