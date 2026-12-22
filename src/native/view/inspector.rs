@@ -114,7 +114,7 @@ pub(super) fn sheet(t: &Transcript, info: &Info, panel: &Inspector) -> Node<Msg>
     sheet.into()
 }
 
-fn ports(ports: &crate::native::ports::Ports, name: &str) -> Node<Msg> {
+fn ports(ports: &crate::native::inspector::ports::Ports, name: &str) -> Node<Msg> {
     let mut card = ui::card().key("ports").role("sand.ports").head("Ports").collapsible(true);
     let bindings = ports.published.as_deref().unwrap_or_default();
     if ports.published.is_none() {

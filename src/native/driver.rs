@@ -773,7 +773,7 @@ impl Driver {
         });
     }
 
-    fn preview_port(&mut self, binding: super::ports::Binding, split: bool) {
+    fn preview_port(&mut self, binding: super::inspector::ports::Binding, split: bool) {
         // Ignore a click from a sheet that was closed or replaced.
         let visible = self
             .t
@@ -789,7 +789,7 @@ impl Driver {
         let (tx, waker) = (self.commands.clone(), self.waker.clone());
         self.t.inspector = None;
         thread::spawn(move || {
-            if let Err(error) = super::ports::preview(&sbx, &sandbox, &binding, split) {
+            if let Err(error) = super::inspector::ports::preview(&sbx, &sandbox, &binding, split) {
                 let _ = tx.send(Command::Log(Line::Error(format!("Preview of {sandbox} failed: {error}"))));
                 if let Some(waker) = waker {
                     waker.wake();

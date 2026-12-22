@@ -838,7 +838,7 @@ pub enum Msg {
     ReadAgentLog,
     CloseInspector,
     /// A Tern browser over the chat, or in a right split.
-    PreviewPort(super::ports::Binding, bool),
+    PreviewPort(super::inspector::ports::Binding, bool),
     /// The status's "new image ready": offer the restart on it again.
     OfferImage,
     /// The bell opened: its notifications that waited on the person are read.
