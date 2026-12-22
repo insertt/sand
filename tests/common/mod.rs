@@ -1,12 +1,32 @@
 //! What the end-to-end tests share: an environment of the test's own with a
-//! fake `sbx`.
+//! fake `sbx`, the agents behind it, and a terminal that speaks Tern's
+//! Surface Protocol.
 #![allow(dead_code, reason = "each test program uses a part of it")]
+
+pub mod agent;
+pub mod tern;
 
 use std::fs;
 use std::io::Write;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
+
+/// How long anything a test waits for may take, on a busy CI machine too.
+pub const LIMIT: Duration = Duration::from_secs(30);
+
+/// Waits until `ready` answers something; fails with `what` after [`LIMIT`].
+pub fn until<T>(what: &str, mut ready: impl FnMut() -> Option<T>) -> T {
+    let deadline = Instant::now() + LIMIT;
+    loop {
+        if let Some(found) = ready() {
+            return found;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
 
 /// Writes an executable script. A shell writes it, not the test: a process
 /// another test starts meanwhile would inherit the open file, and running the
