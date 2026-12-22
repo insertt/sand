@@ -26,8 +26,8 @@ use super::files;
 use super::git::{DiffBody, FileDiff, Git};
 use super::images::{Inline, Preview, Reply, State};
 use super::model::{
-    Approval, Blocked, Entry, Image, Limits, Permission, Question, SessionPicker, Setting, Setup, StepStatus,
-    TargetKind, Thought, ToolCall, ToolContent, ToolStatus, Transcript, Turn, TurnUsage,
+    Approval, Blocked, Entry, Image, Limits, Permission, Question, SessionEntry, SessionPicker, Setting, Setup,
+    StepStatus, TargetKind, Thought, ToolCall, ToolContent, ToolStatus, Transcript, Turn, TurnUsage,
 };
 use super::models::{DefaultModel, Tab};
 use super::servers::{Server, ServerState};
@@ -691,15 +691,15 @@ pub const STYLE: &str = r#"
 .sf[data-role='sand.header.wordmark'] { font: 700 36px/1.05 var(--sans); color: var(--t1); letter-spacing: -0.02em; }
 .sf[data-role='sand.header.version'] { font: 12px/1.4 var(--sans); color: var(--t3); }
 .sf-col[data-role='sand.header'] .sf[data-role='agent.where'] { font: 12.5px/1.4 var(--sans); }
-/* The welcome card in the header (no setup log above it): just under the line of where it runs. */
-.sf-col[data-role='sand.header'] > .sf[data-role='omp.welcome'] { margin: 14px 0 0 !important; text-align: left; }
-/* The welcome card's Continue and suggested prompts: roomier than a small button. */
-.sf[data-role='agent.starters'] { gap: 10px !important; }
+/* The welcome card's session buttons: centered as the header, roomier than a small button. */
+.sf[data-role='agent.starters'] { gap: 10px !important; justify-content: center; }
 .sf[data-role='agent.starters'] > .sf-button {
 	padding: 7px 14px !important;
 	gap: 8px;
 	border-radius: 10px !important;
 }
+/* The Continue's model logo at the size of the other icons: a button does not bound a provider's. */
+.sf[data-role='agent.starters'] > .sf-button.sf > :is(.ico, .sf-btn-ic) { width: 14px !important; height: 14px !important; margin: 0 !important; }
 
 /* A tool's head: its label centered on its icon, however many lines it takes. */
 .sf-tool > .sf-tool-head { align-items: center; }
@@ -797,9 +797,10 @@ pub enum Msg {
     /// The cost in the bar: the usage panel, and that closed.
     ShowUsage,
     CloseUsage,
-    /// The welcome card's Continue, and its suggested prompts.
+    /// The welcome card's Continue.
     ContinueLast,
-    Suggest(String),
+    /// The welcome card's way to the earlier sessions.
+    Sessions,
     /// An option of one of sbx's network approvals (approval id, option id).
     Network(String, String),
     /// A host a tool saw blocked, allowed for this sandbox or put away.
@@ -874,12 +875,6 @@ pub struct Info {
 }
 
 impl Info {
-    /// How the agent signs in, as far as the host can tell: ACP does not report
-    /// subscription limits, so only Vertex AI is known, and the rest is just the API's state.
-    fn auth_label(&self) -> &'static str {
-        if self.vertex { "API (Vertex)" } else { "API" }
-    }
-
     fn model<'a>(&'a self, t: &'a Transcript) -> &'a str {
         t.model_name().or(self.model.as_deref()).unwrap_or(self.product.as_str())
     }
@@ -1226,12 +1221,9 @@ fn session_picker(picker: &SessionPicker, info: &Info) -> Node<Msg> {
         if let Some(model) = &session.model {
             facts.insert("model".to_string(), json!(model));
         }
-        // Led by the logo of the model it last used, or else of its harness's maker.
-        let harness = session.harness.as_deref().unwrap_or(&info.harness);
-        let model = session.model.as_deref().unwrap_or_default();
         ui::PickerItem {
             facts,
-            icon: Some(ui::Icon::from(model_icon(harness, model, model))),
+            icon: Some(ui::Icon::from(session_icon(session, info))),
             ..ui::PickerItem::new(session.id.clone(), session.label())
         }
     });
@@ -1403,18 +1395,20 @@ fn transcript(t: &Transcript, info: &Info) -> Vec<Node<Msg>> {
     }
     // Setup's log only with `--verbose`, or when it failed; otherwise the working line says how it goes.
     let log = !t.setup.steps.is_empty() && (info.verbose || (t.setup.failed() && t.failure.is_none()));
-    let welcome = (t.entries.is_empty() && !matches!(t.turn, Turn::Setup | Turn::Exited)).then(|| welcome(t, info));
-    // Without the log between them, the welcome card sits in the header, clear of
-    // the room Tern leaves between the transcript's blocks.
+    // While nothing is said, the welcome card holds the header and is all the
+    // transcript shows: what Tern needs to seat a floating composer in the
+    // middle of the pane, until the first prompt or a resumed conversation.
+    let empty = t.entries.is_empty() && t.turn != Turn::Exited;
     let mut nodes = Vec::new();
-    match welcome {
-        Some(welcome) if !log => nodes.push(header(t, info).child(welcome).into()),
-        welcome => {
-            nodes.push(header(t, info).into());
-            if log {
-                nodes.push(setup(&t.setup, info));
-            }
-            nodes.extend(welcome);
+    if empty && !log {
+        nodes.push(welcome(t, info, Some(header(t, info))));
+    } else {
+        nodes.push(header(t, info).into());
+        if log {
+            nodes.push(setup(&t.setup, info));
+        }
+        if empty && t.turn != Turn::Setup {
+            nodes.push(welcome(t, info, None));
         }
     }
     nodes.extend(blocks(&t.entries, "", t.turn == Turn::Working, t));
@@ -1664,14 +1658,10 @@ fn header(t: &Transcript, info: &Info) -> ui::Col<Msg> {
         .child(ui::text(where_).key("where").role("agent.where"))
 }
 
-/// What greets the person before the first message, under the header: the
-/// mounts, the API and MCP servers, prompts to start with, and the keys.
-fn welcome(t: &Transcript, info: &Info) -> Node<Msg> {
-    let mut facts = ui::kv().key("facts");
-    for (i, mount) in info.mounts.iter().enumerate() {
-        facts = facts.item(if i == 0 { "mounts" } else { "" }, Span::new(mount.clone()).style("path"));
-    }
-    facts = facts.item(info.auth_label(), api_spans(info)).item("MCP", mcp_spans(info));
+/// What greets the person before the first message, under the `header` (which
+/// it holds unless the setup log comes between): the last session to continue,
+/// the way to the others, and the keys.
+fn welcome(t: &Transcript, info: &Info, header: Option<ui::Col<Msg>>) -> Node<Msg> {
     let tips: Vec<Span> = [("⇧Enter", "new line"), ("⇧Tab", "mode"), ("Esc", "stop"), ("Ctrl+C ×2", "quit")]
         .iter()
         .enumerate()
@@ -1680,89 +1670,42 @@ fn welcome(t: &Transcript, info: &Info) -> Node<Msg> {
             gap.into_iter().chain([Span::new(*key).style("key"), Span::new(format!(" {text}")).style("muted")])
         })
         .collect();
-    ui::card()
-        .key("welcome")
-        .role("omp.welcome")
-        .child(facts)
-        .child(starters(t))
-        .child(ui::text(tips).key("tips").role("omp.welcome.tip"))
-        .into()
+    let mut card = ui::card().key("welcome").role("omp.welcome");
+    if let Some(header) = header {
+        card = card.child(header);
+    }
+    if let Some(last) = &t.last_session {
+        card = card.child(starters(last, info));
+    }
+    card.child(ui::text(tips).key("tips").role("omp.welcome.tip")).into()
 }
 
-/// Prompts to start with, and the last conversation to continue.
-const SUGGESTIONS: &[&str] = &["Explain this codebase", "Find and fix a bug", "Review my uncommitted changes"];
-
-fn starters(t: &Transcript) -> Node<Msg> {
-    let mut row = ui::row().key("starters").role("agent.starters").gap("sm").wrap(true);
-    if let Some(last) = &t.last_session {
-        let label: String = last.label().chars().take(48).collect();
-        row = row.child(
+/// The last conversation to continue, led by its model's logo, and the picker
+/// of the earlier ones.
+fn starters(last: &SessionEntry, info: &Info) -> Node<Msg> {
+    let label: String = last.label().chars().take(48).collect();
+    ui::row()
+        .key("starters")
+        .role("agent.starters")
+        .gap("sm")
+        .wrap(true)
+        .child(
             ui::button(format!("Continue “{label}”"))
                 .key("continue")
                 .variant("primary")
                 .size("sm")
-                .icon("history")
+                .icon(session_icon(last, info).as_str())
                 .on_click(Msg::ContinueLast),
-        );
-    }
-    for (i, prompt) in SUGGESTIONS.iter().enumerate() {
-        row = row.child(ui::button(*prompt).key(i).size("sm").on_click(Msg::Suggest(prompt.to_string())));
-    }
-    row.into()
+        )
+        .child(ui::button("All sessions").key("sessions").size("sm").icon("history").on_click(Msg::Sessions))
+        .into()
 }
 
-fn api_spans(info: &Info) -> Vec<Span> {
-    let host = info.api_host.clone().unwrap_or_else(|| "API".to_string());
-    match info.api {
-        Some(ApiState::Ok) => vec![Span::new("✓ ").style("success"), Span::new(format!("{host} reachable"))],
-        Some(ApiState::Blocked) => {
-            vec![
-                Span::new("✗ ").style("error"),
-                Span::new(format!("{host} blocked by the network policy")).style("error"),
-            ]
-        }
-        Some(ApiState::Unreachable) => {
-            vec![Span::new("✗ ").style("error"), Span::new(format!("{host} unreachable")).style("error")]
-        }
-        Some(ApiState::NotConfigured | ApiState::Skipped) | None => vec![Span::new("not checked").style("muted")],
-    }
-}
-
-fn mcp_spans(info: &Info) -> Vec<Span> {
-    let marks = info.mcp.iter().map(|s| (&s.name, mcp_mark(s.state)));
-    let marks: Vec<_> = marks.chain(info.agent_mcp.iter().map(|s| (&s.name, server_mark(s.state)))).collect();
-    if marks.is_empty() {
-        let text = if info.mcp_awaited { "known after your first message" } else { "none" };
-        return vec![Span::new(text).style("muted")];
-    }
-    marks
-        .into_iter()
-        .enumerate()
-        .flat_map(|(i, (name, (mark, style)))| {
-            let gap = (i > 0).then(|| Span::new("  "));
-            gap.into_iter().chain([Span::new(format!("{name} ")), Span::new(mark).style(style)])
-        })
-        .collect()
-}
-
-fn server_mark(state: ServerState) -> (&'static str, &'static str) {
-    match state {
-        ServerState::Connected => ("✓", "success"),
-        ServerState::Connecting => ("…", "muted"),
-        ServerState::NeedsAuth => ("⚠ auth", "warning"),
-        ServerState::Failed => ("✗", "error"),
-        ServerState::Disabled => ("off", "muted"),
-        ServerState::Unreported => ("?", "muted"),
-    }
-}
-
-fn mcp_mark(state: McpState) -> (&'static str, &'static str) {
-    match state {
-        McpState::Ok => ("✓", "success"),
-        McpState::NeedsAuth => ("⚠ auth", "warning"),
-        McpState::Error => ("✗", "error"),
-        McpState::Unknown => ("?", "muted"),
-    }
+/// The logo of the model a session last used, or else of its harness's maker.
+fn session_icon(session: &SessionEntry, info: &Info) -> String {
+    let harness = session.harness.as_deref().unwrap_or(&info.harness);
+    let model = session.model.as_deref().unwrap_or_default();
+    model_icon(harness, model, model)
 }
 
 /// A sent message, as omp's user card, with the images sent with it.
@@ -4879,9 +4822,12 @@ mod tests {
         let quiet = Info { verbose: false, ..info() };
         let v = view(&t, &Composer::default(), &quiet);
         assert!(find(region(&v, 0), "sand.setup").is_none());
-        // The card sits in the header then, with no room between them.
-        let header = &v.regions()[0].unwrap().child_nodes()[0];
-        assert_eq!(header.child_nodes().last().unwrap().props()["role"], "omp.welcome");
+        // The card holds the header then, and is all of the transcript: the
+        // opening Tern centers a floating composer in.
+        let main = v.regions()[0].unwrap().child_nodes();
+        assert_eq!(main.len(), 2, "the card and the spacer under it");
+        assert_eq!(main[0].props()["role"], "omp.welcome");
+        assert_eq!(main[0].child_nodes()[0].props()["role"], "sand.header");
         // Unless setup failed.
         t.setup.log(Line::Error("`sbx run` failed".into()), now);
         let v = view(&t, &Composer::default(), &quiet);
@@ -5595,20 +5541,25 @@ mod tests {
     }
 
     #[test]
-    fn the_welcome_offers_the_last_session_and_starters() {
+    fn the_welcome_offers_the_last_session_and_the_others() {
         let mut t = Transcript::default();
         t.turn = Turn::Idle;
         t.last_session = Some(super::super::model::SessionEntry {
             id: "S9".into(),
             title: Some("Fix the build".into()),
+            model: Some("gpt-6".into()),
             ..Default::default()
         });
         let v = view(&t, &Composer::default(), &info());
         let starters = find(v.regions()[0].unwrap().child_nodes(), "agent.starters").unwrap();
-        let labels: Vec<&str> = starters.child_nodes().iter().map(|b| b.props()["text"].as_str().unwrap()).collect();
-        assert_eq!(labels[0], "Continue “Fix the build”");
-        assert_eq!(labels.len(), 1 + SUGGESTIONS.len());
-        assert_eq!(thousands(1_234_567), "1,234,567");
+        let buttons = starters.child_nodes();
+        let labels: Vec<&str> = buttons.iter().map(|b| b.props()["text"].as_str().unwrap()).collect();
+        assert_eq!(labels, ["Continue “Fix the build”", "All sessions"]);
+        assert_eq!(buttons[0].props()["icon"], "provider:openai");
+
+        t.last_session = None;
+        let v = view(&t, &Composer::default(), &info());
+        assert!(find(v.regions()[0].unwrap().child_nodes(), "agent.starters").is_none());
     }
 
     #[test]
@@ -5788,8 +5739,6 @@ mod tests {
             let menu = sandbox_menu(&t, &info);
             let items = menu.props()["items"].as_array().unwrap();
             assert!(items.iter().any(|i| i["label"] == label && i["id"] == "mcp.none"), "{items:?}");
-            let welcome: String = mcp_spans(&info).iter().map(|s| s.t.as_str()).collect();
-            assert_eq!(welcome, if mcp_awaited { "known after your first message" } else { "none" });
         }
     }
 

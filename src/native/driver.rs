@@ -2195,10 +2195,7 @@ impl Driver {
             }
             Msg::Settings(_) => {}
             Msg::CloseUsage => self.t.usage = false,
-            Msg::Suggest(prompt) => {
-                self.composer.set(&prompt);
-                self.submit();
-            }
+            Msg::Sessions => self.builtin(Builtin::Sessions),
             Msg::Focus => {}
         }
     }
