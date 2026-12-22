@@ -1742,9 +1742,22 @@ fn acp_launch(profile: &Profile, state: &SandboxState, workdir: Option<&Path>) -
     if let Some(dir) = start_dir(state, workdir) {
         cmd.extend(args!["--workdir", dir]);
     }
-    let env = vertex_env(profile, &state.name).map(|pair| format!("{} ", shell_quote(&pair))).unwrap_or_default();
+    let env: String = acp_env(profile, &state.name).iter().map(|pair| format!("{} ", shell_quote(pair))).collect();
     cmd.extend(args![&state.name, "bash", "-lc", format!("{}{env}exec {command}", npm_prefix_guard(profile))]);
     cmd
+}
+
+/// The ACP agent's environment. The mod loads over ACP too and its host tools
+/// name the session from `SAND_SESSION`. Without it their requests would go to
+/// the sandbox's primary session, behind that session's questions and asked in
+/// its pane. The native chat shows what the agent does itself: no status reports.
+fn acp_env(profile: &Profile, name: &str) -> Vec<String> {
+    let mut env: Vec<String> = vertex_env(profile, name).into_iter().collect();
+    if profile.shipped_mod().is_some() {
+        env.push(format!("{}={}", attention::SESSION_ENV, attention::session_id()));
+        env.push(format!("{}=0", attention::REPORT_ENV));
+    }
+    env
 }
 
 /// For an ACP command run through npx: creates `$NPM_CONFIG_PREFIX/lib`
@@ -2277,5 +2290,15 @@ mod tests {
             agent_args(&claude, &s(&["fix the build"])),
             s(&["--dangerously-skip-permissions", "fix the build"])
         );
+    }
+
+    #[test]
+    fn an_acp_agent_names_its_session_for_the_mods_host_tools() {
+        let claude = Profile::resolve("claude", &Config::default()).unwrap();
+        assert!(claude.shipped_mod().is_some(), "claude ships its mod");
+        let env = acp_env(&claude, "claude-proj");
+        let session = format!("{}={}", attention::SESSION_ENV, attention::session_id());
+        assert!(env.contains(&session), "{env:?}");
+        assert!(env.contains(&format!("{}=0", attention::REPORT_ENV)), "{env:?}");
     }
 }

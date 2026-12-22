@@ -128,6 +128,28 @@ pub struct DaemonStatus {
     /// Set once the daemon's executable was replaced: it hands over to the new one.
     #[serde(default)]
     pub outdated: bool,
+    /// Requests the agents filed that wait for an outcome, oldest first.
+    #[serde(default)]
+    pub requests: Vec<Waiting>,
+}
+
+/// A request handed to a session that has not answered it yet, as `Status` lists it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Waiting {
+    pub sandbox: String,
+    pub id: String,
+    /// `host_run`, `mount`, `host_capture`, …; `allow` for a network request.
+    pub kind: String,
+    /// What it asks for, on one line: the command, the path, the pane or the host.
+    pub what: String,
+    /// The session that answers it.
+    pub session: String,
+    /// The request named no session it could go to, so the primary took it.
+    pub fallback: bool,
+    /// Seconds since it was handed over.
+    pub age: u64,
+    /// Seconds since its session went away, when it did.
+    pub orphaned: Option<u64>,
 }
 
 /// The subscription limits, as the daemon last read them.

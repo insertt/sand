@@ -37,7 +37,7 @@ use anyhow::Result;
 use serde_json::{Value, json};
 
 use super::proto::{
-    self, Attached, DaemonStatus, Limits, MIN_PROTOCOL, PROTOCOL, Role, SessionInfo, ToClient, ToDaemon,
+    self, Attached, DaemonStatus, Limits, MIN_PROTOCOL, PROTOCOL, Role, SessionInfo, ToClient, ToDaemon, Waiting,
 };
 use super::transport::{Endpoint, Identity, Listener, Stream};
 use super::{LATEST_FILE, Latest, VERSION};
@@ -180,6 +180,31 @@ struct Inflight {
     session: String,
     /// Since when that session has been gone.
     orphaned: Option<Instant>,
+    /// When it was handed over, its kind and what it asks for, for `sand daemon status`.
+    since: Instant,
+    kind: String,
+    what: String,
+    /// It named no session it could go to: the primary took it.
+    fallback: bool,
+}
+
+impl Inflight {
+    fn new(session: String, request: &Value, fallback: bool) -> Self {
+        let text = |key: &str| request[key].as_str().map(str::trim).filter(|s| !s.is_empty());
+        let kind = text("kind").unwrap_or("allow").to_string();
+        let what = match kind.as_str() {
+            "host_run" => text("command"),
+            "mount" => text("path"),
+            "host_capture" | "host_stop" => text("id").or(text("block")),
+            _ => text("host").or(text("approval")),
+        };
+        // Agent text: kept to one short line.
+        let mut what: String = what.unwrap_or_default().chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+        if what.chars().count() > 80 {
+            what = what.chars().take(79).chain(['…']).collect();
+        }
+        Self { session, orphaned: None, since: Instant::now(), kind, what, fallback }
+    }
 }
 
 /// A question shown in the agent's UI, for one session's agent.
@@ -643,6 +668,22 @@ impl Daemon {
             })
             .collect();
         sessions.sort_by(|a, b| (&a.sandbox, a.pid).cmp(&(&b.sandbox, b.pid)));
+        let mut requests: Vec<Waiting> = lock(&self.sandboxes)
+            .iter()
+            .flat_map(|(sandbox, entry)| {
+                entry.inflight.iter().map(move |(id, i)| Waiting {
+                    sandbox: sandbox.clone(),
+                    id: id.clone(),
+                    kind: i.kind.clone(),
+                    what: i.what.clone(),
+                    session: i.session.clone(),
+                    fallback: i.fallback,
+                    age: i.since.elapsed().as_secs(),
+                    orphaned: i.orphaned.map(|t| t.elapsed().as_secs()),
+                })
+            })
+            .collect();
+        requests.sort_by(|a, b| b.age.cmp(&a.age).then_with(|| a.id.cmp(&b.id)));
         DaemonStatus {
             pid: std::process::id(),
             version: VERSION.to_string(),
@@ -651,6 +692,7 @@ impl Daemon {
             endpoint: self.endpoint.describe(),
             sessions,
             outdated: self.outdated.load(Ordering::Relaxed),
+            requests,
         }
     }
 
@@ -1025,11 +1067,10 @@ impl Service {
                     self.pass_answer(policy, &id, &request);
                 }
                 _ => {
-                    let target = session
-                        .as_deref()
-                        .and_then(|s| d.session_conn(&self.sandbox, s))
-                        .filter(|c| c.bridge())
-                        .or_else(|| d.primary_of(&self.sandbox));
+                    let named =
+                        session.as_deref().and_then(|s| d.session_conn(&self.sandbox, s)).filter(|c| c.bridge());
+                    let fallback = named.is_none();
+                    let target = named.or_else(|| d.primary_of(&self.sandbox));
                     // Nobody answers requests now: it waits for a session that does.
                     let Some(conn) = target else { continue };
                     let Some(session) = conn.session_id().map(str::to_string) else { continue };
@@ -1037,7 +1078,7 @@ impl Service {
                         .entry(self.sandbox.clone())
                         .or_default()
                         .inflight
-                        .insert(id.clone(), Inflight { session, orphaned: None });
+                        .insert(id.clone(), Inflight::new(session, &request, fallback));
                     if conn.send(&ToClient::Request { id: id.clone(), request }) {
                         let _ = fs::remove_file(&path);
                     } else if let Some(s) = lock(&d.sandboxes).get_mut(&self.sandbox) {
@@ -1225,6 +1266,38 @@ mod tests {
         assert_eq!(id, "r1");
         daemon.stop("done");
         daemon.main_loop();
+    }
+
+    #[test]
+    fn the_status_lists_requests_waiting_and_those_the_primary_took_for_naming_no_session() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(tmp.path()).unwrap();
+        let dirs = Dirs { home: root.join("home"), data: root.join("data"), config_file: root.join("c.toml") };
+        let inbox = dirs.requests_dir("claude-proj");
+        let (daemon, main) = daemon(&dirs);
+        let older = Link::start(&dirs, info("claude-proj", "100"));
+        let newer = Link::start(&dirs, info("claude-proj", "200"));
+        let (to_older, to_newer) = (older.handle().requests(), newer.handle().requests());
+        until("the oldest session is primary", || older.handle().primary());
+
+        put(&inbox, "r1", json!({"kind": "host_run", "command": "docker\nps", "session": "200"}));
+        assert_eq!(to_newer.recv_timeout(Duration::from_secs(5)).unwrap().0, "r1");
+        put(&inbox, "r2", json!({"kind": "host_run", "command": "make test"}));
+        assert_eq!(to_older.recv_timeout(Duration::from_secs(5)).unwrap().0, "r2");
+
+        let mut listed = daemon.status().requests;
+        listed.sort_by(|a, b| a.id.cmp(&b.id));
+        let seen: Vec<_> = listed
+            .iter()
+            .map(|r| (r.id.as_str(), r.kind.as_str(), r.what.as_str(), r.session.as_str(), r.fallback))
+            .collect();
+        assert_eq!(seen, [("r1", "host_run", "docker ps", "200", false), ("r2", "host_run", "make test", "100", true)]);
+
+        newer.handle().outcome("r1", json!({"ok": true, "allowed": true, "message": "ran"}));
+        until("r1 written", || result(&dirs, "r1").is_some());
+        assert_eq!(daemon.status().requests.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["r2"]);
+        daemon.stop("done");
+        main.join().unwrap();
     }
 
     #[test]

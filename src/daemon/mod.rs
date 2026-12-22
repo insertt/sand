@@ -310,7 +310,23 @@ fn status(dirs: &Dirs, json: bool) -> Result<i32> {
             s.description
         );
     }
+    for (i, r) in status.requests.iter().enumerate() {
+        println!("  {} {}", label(if i == 0 { "waiting" } else { "" }), waiting_line(r, &status.sessions));
+    }
     Ok(0)
+}
+
+/// `claude-proj host_run `docker ps` — 42s, session 1234 (primary: named no session)`.
+fn waiting_line(r: &proto::Waiting, sessions: &[proto::Attached]) -> String {
+    let what = if r.what.is_empty() { String::new() } else { format!(" `{}`", r.what) };
+    let primary = sessions.iter().any(|s| s.sandbox == r.sandbox && s.session == r.session && s.primary);
+    let routed = match (r.fallback, primary) {
+        (true, true) => " (primary: named no session)",
+        (true, false) => " (named no session)",
+        _ => "",
+    };
+    let gone = r.orphaned.map(|g| format!(", its session gone {}", uptime(g))).unwrap_or_default();
+    format!("{} {}{what} — {}, session {}{routed}{gone}", r.sandbox, r.kind, uptime(r.age), r.session)
 }
 
 /// `3d 4h`, `2h 5m`, `7m`, `12s`.
@@ -334,5 +350,36 @@ mod tests {
         assert_eq!(uptime(7 * 60 + 3), "7m");
         assert_eq!(uptime(2 * 3600 + 5 * 60), "2h 5m");
         assert_eq!(uptime(3 * 86_400 + 4 * 3600 + 59), "3d 4h");
+    }
+
+    #[test]
+    fn waiting_requests_say_where_they_went_and_for_how_long() {
+        let session = |session: &str, primary| proto::Attached {
+            sandbox: "claude-proj".into(),
+            session: session.into(),
+            pid: 1,
+            description: String::new(),
+            primary,
+            version: VERSION.into(),
+        };
+        let sessions = [session("100", true), session("200", false)];
+        let request = |session: &str, fallback| proto::Waiting {
+            sandbox: "claude-proj".into(),
+            id: "r1".into(),
+            kind: "host_run".into(),
+            what: "docker ps".into(),
+            session: session.into(),
+            fallback,
+            age: 42,
+            orphaned: None,
+        };
+        assert_eq!(
+            waiting_line(&request("100", true), &sessions),
+            "claude-proj host_run `docker ps` — 42s, session 100 (primary: named no session)"
+        );
+        assert_eq!(
+            waiting_line(&request("200", false), &sessions),
+            "claude-proj host_run `docker ps` — 42s, session 200"
+        );
     }
 }
