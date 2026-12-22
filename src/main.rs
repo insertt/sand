@@ -64,8 +64,12 @@ fn dispatch(cli: Cli, native_default: &mut bool) -> Result<i32> {
     let config = Config::load(&dirs)?;
     *native_default = config.tern_native.unwrap_or(true);
     match cli.command {
-        None => {
-            let code = session::run(cli.run, &dirs, &config)?;
+        None | Some(Command::Open { .. }) => {
+            let code = if let Some(Command::Open { id, .. }) = cli.command {
+                session::open(id.as_deref(), &dirs, &config)?
+            } else {
+                session::run(cli.run, &dirs, &config)?
+            };
             // The person chose to restart on a newer nightly image the session downloaded.
             match update::restart_requested() {
                 Some(digest) => update::restart(&digest, native::moved_to()),

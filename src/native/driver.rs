@@ -130,6 +130,7 @@ pub struct Driver {
     /// Provider history behind the current conversation, including an
     /// uncommitted switch (no response from the new provider yet).
     source: Option<History>,
+    exact: bool,
     provider_title: Option<String>,
     /// Once the user sends something, a previous source alone is stale.
     sent_here: bool,
@@ -232,6 +233,7 @@ impl Driver {
             can_fork: false,
             previous: None,
             source: None,
+            exact: false,
             provider_title: None,
             sent_here: false,
             can_configure: false,
@@ -601,6 +603,7 @@ impl Driver {
         let ChatSpec {
             sbx, cwd, profile, sandbox, mcp, workspace, mounts, activate, from, others, mode, context, ..
         } = spec;
+        self.exact = spec.exact;
         self.mount_mode = mode;
         self.context_launch = context;
         if workspace.is_some() {
@@ -884,6 +887,7 @@ impl Driver {
                 self.ready(&result);
             }
             (Call::LoadSession | Call::ResumeSession, Ok(result)) => {
+                self.exact = false;
                 let title = self.t.resuming.take().unwrap_or_default();
                 if self.source.as_ref().is_none_or(|s| s.earlier.is_empty()) {
                     self.t.entries.push(Entry::Resumed(title));
@@ -894,6 +898,9 @@ impl Driver {
                 self.t.resuming = None;
                 self.restore = None;
                 self.session = self.previous.take();
+                if self.exact {
+                    return self.history_error(format!("The session could not be resumed: {err}"));
+                }
                 if let Some(found) = self.source.take() {
                     self.carry(found);
                     // Carried, the conversation goes on in a new session; either way the person hears why.
@@ -1468,6 +1475,9 @@ impl Driver {
 
     fn open_history(&mut self, found: History) {
         if !is_local(&found, &self.info) || !(self.can_load || self.can_resume) {
+            if self.exact {
+                return self.history_error("The agent cannot resume this conversation over ACP".into());
+            }
             return self.carry(found);
         }
         let (history, items) = match stage_before(&found, self.others.as_ref(), self.can_load) {
@@ -1487,6 +1497,10 @@ impl Driver {
     /// chat stays as it was; with no session to stay in (a `--from` start, or
     /// a resume that failed), the chat goes on in a new one, without it.
     fn history_error(&mut self, message: String) {
+        if self.exact {
+            self.t.exited(message, None, Instant::now());
+            return;
+        }
         if let Some(p) = &mut self.t.picker {
             p.error = Some(message);
             return;
@@ -3484,6 +3498,25 @@ mod tests {
         let mut d = start();
         d.response(Call::Initialize, Ok(caps(false)), Instant::now());
         assert!(d.t.resuming.is_none() && d.t.queue.is_empty(), "an agent that cannot load");
+
+        // Explicit reopening must never silently fork, even on an agent with no load support.
+        for load in [true, false] {
+            let mut d = start();
+            d.exact = true;
+            d.response(Call::Initialize, Ok(caps(load)), Instant::now());
+            if load {
+                assert_eq!(d.session.as_deref(), Some("0199-codex"));
+                d.response(Call::LoadSession, Err("gone".into()), Instant::now());
+            }
+            assert_eq!(d.t.turn, Turn::Exited);
+            assert!(d.session.is_none());
+        }
+        let mut d = start();
+        d.exact = true;
+        d.response(Call::Initialize, Ok(caps(true)), Instant::now());
+        d.response(Call::LoadSession, Ok(serde_json::json!({})), Instant::now());
+        assert_eq!(d.session.as_deref(), Some("0199-codex"));
+        assert!(!d.exact);
     }
 
     /// What a test agent was sent.

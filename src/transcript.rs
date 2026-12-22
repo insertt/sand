@@ -1089,6 +1089,9 @@ pub fn list(args: SessionsArgs, dirs: &Dirs, config: &Config) -> Result<i32> {
         line.push(']');
         println!("{line}");
     }
+    if sessions.iter().any(|s| s.sandbox.is_some()) {
+        println!("\nIn Tern, reopen a sandbox conversation with `sand open <id>`.");
+    }
     let example = &sessions[0];
     println!(
         "\nContinue one in another harness with `sand <harness> --from {}:{}` (or `--from {}` for the latest).",

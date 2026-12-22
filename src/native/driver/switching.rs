@@ -594,6 +594,7 @@ mod tests {
             mounts: Arc::new(Vec::new),
             activate: Box::new(|| Services { usage_poke: None, activity_ask: None, finish: None, release: None }),
             from: None,
+            exact: false,
             others: Some(Others {
                 finder: transcript::Finder::new(&dirs, &config),
                 runtime: dirs.runtime_dir("two"),

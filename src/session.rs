@@ -1056,7 +1056,54 @@ fn agent_args(profile: &Profile, user: &[String]) -> Vec<String> {
 }
 
 pub fn run(args: RunArgs, dirs: &Dirs, config: &Config) -> Result<i32> {
-    run_inner(args, dirs, config, None)
+    run_inner(args, dirs, config, None, None)
+}
+
+/// Resolve the whole conversation, including any provider switches. Only the
+/// host's saved sandbox record supplies paths for the new process.
+pub fn open(id: Option<&str>, dirs: &Dirs, config: &Config) -> Result<i32> {
+    let sessions = transcript::discover(dirs, config);
+    let found = match id {
+        Some(id) if !id.trim().is_empty() => transcript::pick(&sessions, id, None)?,
+        Some(_) => bail!("give a conversation id from `sand sessions`"),
+        None => {
+            let here = dunce::canonicalize(env::current_dir()?)?;
+            let here = container_path(&here.to_string_lossy());
+            sessions
+                .iter()
+                .find(|s| s.sandbox.is_some() && s.cwd.as_deref() == Some(&here))
+                .context("no saved sandbox session in the current directory")?
+        }
+    };
+    let name = found
+        .sandbox
+        .as_deref()
+        .context("that conversation lives on the host. Use --from to continue it in a sandbox")?;
+    validate_name(name)?;
+    let saved = state::load(dirs, name)?
+        .with_context(|| format!("no sandbox record for '{name}'. Use --from to continue from its history"))?;
+    let args = reopen_args(found, &saved)?;
+    run_inner(args, dirs, config, None, Some(found.clone()))
+}
+
+fn reopen_args(found: &transcript::Session, saved: &SandboxState) -> Result<RunArgs> {
+    let primary = saved.mounts.primary.as_ref().context("the sandbox has no primary workspace")?;
+    let cwd = container_path(&primary.path.to_string_lossy());
+    if found.sandbox.as_ref() != Some(&saved.name)
+        || saved.harness != found.kind.harness()
+        || found.cwd.as_deref() != Some(&cwd)
+    {
+        bail!(
+            "the saved conversation does not match the sandbox's harness and primary workspace. Use --from to continue from its history"
+        );
+    }
+    Ok(RunArgs {
+        targets: vec![saved.harness.clone(), format!("{}:{}", primary.path.display(), primary.mode)],
+        name: Some(saved.name.clone()),
+        native: true,
+        resume: true,
+        ..Default::default()
+    })
 }
 
 /// Use normal setup and locking for a composer switch. The caller still owns
@@ -1079,7 +1126,7 @@ pub fn prepare_native(
         ..Default::default()
     };
     let mut prepared = None;
-    run_inner(args, &dirs, &config, Some(&mut prepared))?;
+    run_inner(args, &dirs, &config, Some(&mut prepared), None)?;
     prepared.context("sandbox setup was cancelled")
 }
 
@@ -1088,6 +1135,7 @@ fn run_inner(
     dirs: &Dirs,
     config: &Config,
     target: Option<&mut Option<(native::Info, native::ChatSpec)>>,
+    reopen: Option<transcript::Session>,
 ) -> Result<i32> {
     let cwd = env::current_dir().context("determining the current directory")?;
     let (harness, specs) = split_targets(&args.targets, config, &cwd, &dirs.home);
@@ -1101,7 +1149,14 @@ fn run_inner(
     warn_exposing(dirs, req.mounts.all());
     let shell = opens_shell(&args, config, &req.profile.name);
     let native = native_eligible(&args, &req.profile, config, shell);
-    let carried = carried_session(&args, &req, dirs, config, native)?;
+    let exact = reopen.is_some();
+    if exact && !native {
+        bail!("sand open needs an interactive Tern pane and an ACP adapter");
+    }
+    let carried = match reopen {
+        Some(found) => Some(found),
+        None => carried_session(&args, &req, dirs, config, native)?,
+    };
     // Tern's own chat cannot restore Sand's cross-provider history.
     let handoff = if shell || carried.is_some() { None } else { tern_handoff(&args, &req, dirs, config, &cwd, native) };
     let profile = &req.profile;
@@ -1130,6 +1185,9 @@ fn run_inner(
     let (sbx, listed) = Sbx::connect_listing(!args.acp)?;
     // From here on, a Tern pane shows setup natively; sbx no longer gets the terminal then.
     let sbx = if target.is_some() || (native && native::start(native_info(&req, dirs))) { sbx.quiet() } else { sbx };
+    if exact && !native::active() {
+        bail!("sand open needs a native Tern pane and an ACP adapter");
+    }
     if args.native && !native::active() {
         log::warn("--native: this terminal does not speak the Tern Surface Protocol; opening the terminal UI");
     }
@@ -1160,7 +1218,7 @@ fn run_inner(
         None => sbx.exists(&req.name)?,
     };
     let mut current = state::load(dirs, &req.name)?;
-    if target.is_some() && args.resume && !exists {
+    if (exact || target.is_some()) && args.resume && !exists {
         bail!("sandbox '{}' no longer exists. Retry to set it up", req.name);
     }
     if !exists && current.is_some() {
@@ -1170,7 +1228,7 @@ fn run_inner(
     }
     log::info(if exists { format!("found '{}'", req.name) } else { format!("no sandbox named '{}'", req.name) });
 
-    if target.is_some() && exists {
+    if (exact || target.is_some()) && exists {
         let saved = current.as_ref().context("the target sandbox is not managed by sand")?;
         if saved.harness != profile.name || saved.mounts.primary != req.mounts.primary {
             bail!("sandbox '{}' has a different harness or workspace", req.name);
@@ -1457,7 +1515,7 @@ fn run_inner(
     let code = if shell {
         attach_shell(&sbx, profile, &state, workdir, keep_alive).map(|s| s.code().unwrap_or(1))
     } else if native::active() {
-        let spec = native_spec(
+        let mut spec = native_spec(
             &sbx,
             dirs,
             config,
@@ -1469,6 +1527,7 @@ fn run_inner(
             &description,
             carried,
         );
+        spec.exact = exact;
         IN_SESSION.store(true, Ordering::SeqCst);
         let result = native::chat(spec).unwrap_or_else(|| Err(anyhow::anyhow!("the native session is gone")));
         IN_SESSION.store(false, Ordering::SeqCst);
@@ -1769,6 +1828,7 @@ fn native_spec(
             })
         },
         from,
+        exact: false,
         others: Some(native::Others {
             finder: transcript::Finder::new(dirs, config),
             runtime: dirs.runtime_dir(&state.name),
@@ -2344,6 +2404,41 @@ pub fn worktrees(action: WorktreeCommand, dirs: &Dirs, config: &Config) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reopening_binds_the_agent_sandbox_and_workspace_to_the_host_record() {
+        let saved: SandboxState = serde_json::from_value(serde_json::json!({
+            "name":"project-one", "harness":"codex","agent":"codex","kind":"project",
+            "mounts":{"primary":{"path":"/project one","mode":"ro"},"extras":[]}
+        }))
+        .unwrap();
+        let mut found = transcript::Session {
+            kind: transcript::Kind::Codex,
+            id: "0199abcd".into(),
+            cwd: Some("/project one".into()),
+            sandbox: Some("project-one".into()),
+            model: None,
+            effort: None,
+            title: None,
+            updated: 0,
+            path: PathBuf::new(),
+            origin: None,
+            answered: true,
+            earlier: vec![],
+        };
+        let args = reopen_args(&found, &saved).unwrap();
+        assert_eq!(args.targets, ["codex", "/project one:ro"]);
+        assert!(args.native && args.resume);
+        assert_eq!(args.name.as_deref(), Some("project-one"));
+        found.cwd = Some("/another".into());
+        assert!(reopen_args(&found, &saved).is_err());
+        found.cwd = Some("/project one".into());
+        found.kind = transcript::Kind::Claude;
+        assert!(reopen_args(&found, &saved).is_err());
+        found.kind = transcript::Kind::Codex;
+        found.sandbox = None;
+        assert!(reopen_args(&found, &saved).is_err());
+    }
 
     #[test]
     fn the_farewell_names_the_sandbox_the_chat_ended_in() {
