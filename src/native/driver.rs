@@ -525,8 +525,9 @@ impl Driver {
     fn update(&mut self, update: Update) {
         match update {
             Update::Api(api) => self.info.api = Some(api),
-            // The host's figures are the ones with percentages: they replace the agent's.
+            // sandd's figures are the ones with percentages: they replace the agent's.
             Update::Limits(limits) => self.t.limits = (!limits.windows.is_empty()).then_some(limits),
+            Update::Accounts(accounts) => self.t.accounts = accounts,
             Update::Activity(activity) => {
                 self.t.activity = Some(activity);
                 self.t.activity_updated_at = Some(crate::state::now());
@@ -3036,7 +3037,7 @@ mod tests {
         d.msg(Msg::ShowUsage);
         assert_eq!(asked.load(Ordering::SeqCst), 1);
         assert_eq!(d.t.activity_updated_at, None);
-        let activity = crate::activity::Activity { today: 7, days: vec![] };
+        let activity = crate::activity::Activity { today: 7, ..Default::default() };
         d.update(Update::Activity(activity.clone()));
         let updated = d.t.activity_updated_at.unwrap();
         d.msg(Msg::ShowUsage); // Refresh while the panel is open.

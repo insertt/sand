@@ -76,6 +76,9 @@ pub struct Activity {
     pub today: i32,
     /// The days with any activity, oldest first.
     pub days: Vec<(i32, Day)>,
+    /// What of the last 30 days went through Vertex AI.
+    #[serde(default)]
+    pub vertex: Day,
 }
 
 impl Activity {
@@ -118,6 +121,8 @@ impl Activity {
 struct Counted {
     day: i32,
     usage: Day,
+    /// Vertex AI answered it.
+    vertex: bool,
 }
 
 /// What has been read so far: sandd keeps it while it runs, and reads only
@@ -129,6 +134,8 @@ pub struct Ledger {
     /// Each response, by its ids.
     counted: HashMap<u64, Counted>,
     days: BTreeMap<i32, Day>,
+    /// The part of `days` that went through Vertex AI.
+    vertex: BTreeMap<i32, Day>,
 }
 
 impl Ledger {
@@ -157,7 +164,11 @@ impl Ledger {
             .filter(|(_, d)| d.requests > 0)
             .map(|(d, day)| (*d, *day))
             .collect();
-        Activity { today, days }
+        let mut vertex = Day::default();
+        for (_, day) in self.vertex.range(today - 29..=today) {
+            vertex.add(day, 1.0);
+        }
+        Activity { today, days, vertex }
     }
 
     fn read_file(&mut self, path: &Path, agent: Agent) {
@@ -210,20 +221,23 @@ impl Ledger {
     }
 
     fn uncount(&mut self, key: u64) {
-        if let Some(before) = self.counted.remove(&key)
-            && let Some(day) = self.days.get_mut(&before.day)
-        {
-            day.add(&before.usage, -1.0);
+        if let Some(before) = self.counted.remove(&key) {
+            self.add(&before, -1.0);
+        }
+    }
+
+    fn add(&mut self, counted: &Counted, sign: f64) {
+        self.days.entry(counted.day).or_default().add(&counted.usage, sign);
+        if counted.vertex {
+            self.vertex.entry(counted.day).or_default().add(&counted.usage, sign);
         }
     }
 
     fn count(&mut self, key: u64, counted: Counted) {
-        if let Some(before) = self.counted.insert(key, counted)
-            && let Some(day) = self.days.get_mut(&before.day)
-        {
-            day.add(&before.usage, -1.0);
+        if let Some(before) = self.counted.insert(key, counted) {
+            self.add(&before, -1.0);
         }
-        self.days.entry(counted.day).or_default().add(&counted.usage, 1.0);
+        self.add(&counted, 1.0);
     }
 }
 
@@ -342,7 +356,9 @@ fn parse(line: &[u8]) -> Option<(u64, Counted)> {
     let tokens =
         usage.input_tokens + usage.output_tokens + usage.cache_creation_input_tokens + usage.cache_read_input_tokens;
     let cost = entry.cost_usd.unwrap_or_else(|| cost(&model, &usage).unwrap_or(0.0));
-    Some((key, Counted { day, usage: Day { cost, requests: 1, tokens } }))
+    // Vertex AI's message ids say so.
+    let vertex = message.id.as_deref().is_some_and(|id| id.starts_with("msg_vrtx_"));
+    Some((key, Counted { day, usage: Day { cost, requests: 1, tokens }, vertex }))
 }
 
 fn hash(parts: &[&str]) -> u64 {
@@ -616,6 +632,23 @@ mod tests {
     }
 
     #[test]
+    fn what_vertex_answered_is_known_by_its_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let projects = dir.path().join("box").join("history").join(CLAUDE_PROJECTS).join("-p");
+        fs::create_dir_all(&projects).unwrap();
+        let ts = "2026-12-09T12:00:00Z";
+        let lines = [("msg_vrtx_1", 5), ("msg_vrtx_1", 10), ("msg_01", 0)].map(|(id, out)| line(id, "r", ts, out));
+        fs::write(projects.join("s.jsonl"), lines.join("\n") + "\n").unwrap();
+        let mut ledger = Ledger::default();
+        ledger.scan(dir.path());
+        let day = local_day(parse_timestamp(ts).unwrap());
+        let activity = ledger.activity(day + 29, 365);
+        assert_eq!((activity.day(day).requests, activity.vertex.requests), (2, 1));
+        assert!(activity.vertex.cost > 0.0);
+        assert_eq!(ledger.activity(day + 30, 365).vertex.requests, 0, "the last 30 days only");
+    }
+
+    #[test]
     fn codex_rollouts_count_with_claudes_and_forks_count_once() {
         let dir = tempfile::tempdir().unwrap();
         let sessions = dir.path().join("box").join("history").join(CODEX_SESSIONS).join("2026/12/09");
@@ -663,8 +696,8 @@ mod tests {
     #[test]
     fn streaks_and_the_busiest_day() {
         let day = |cost: f64, requests: u64| Day { cost, requests, tokens: 0 };
-        let a =
-            Activity { today: 10, days: vec![(1, day(1.0, 1)), (2, day(3.0, 2)), (3, day(1.0, 9)), (7, day(0.5, 1))] };
+        let days = vec![(1, day(1.0, 1)), (2, day(3.0, 2)), (3, day(1.0, 9)), (7, day(0.5, 1))];
+        let a = Activity { today: 10, days, ..Default::default() };
         assert_eq!(a.streaks(), (4, 3));
         assert_eq!(a.busiest().map(|(d, _)| d), Some(2));
         assert_eq!(a.total(2, 7).requests, 12);

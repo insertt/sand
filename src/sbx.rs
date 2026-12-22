@@ -325,6 +325,11 @@ impl Sbx {
         Ok(self.capture(args!["ls", "--json"])?.and_then(|json| parse_ls_state(&json, name)))
     }
 
+    /// The running sandboxes of sbx agent `agent`.
+    pub fn running(&self, agent: &str) -> Result<Vec<String>> {
+        Ok(self.capture(args!["ls", "--json"])?.map(|json| parse_running(&json, agent)).unwrap_or_default())
+    }
+
     pub fn exists(&self, name: &str) -> Result<bool> {
         Ok(self.list()?.iter().any(|n| n == name))
     }
@@ -342,7 +347,6 @@ impl Sbx {
     /// A bounded binary read inside the sandbox. Never interpolate a path
     /// from a reply into a shell script or open it on the host.
     pub fn read_bytes(&self, sandbox: &str, path: &str, limit: usize) -> Result<Vec<u8>> {
-        use std::io::Read;
         let args = args![
             "exec",
             sandbox,
@@ -355,6 +359,14 @@ impl Sbx {
             path,
             limit.to_string()
         ];
+        self.capture_bounded(args, limit, Duration::from_secs(15))
+    }
+
+    /// Runs a command silently for at most `wait` and returns the first
+    /// `limit` bytes of its stdout: the host's own bounds, for what a sandbox
+    /// answers.
+    pub fn capture_bounded(&self, args: Vec<OsString>, limit: usize, wait: Duration) -> Result<Vec<u8>> {
+        use std::io::Read;
         let mut child = self
             .command(&args)
             .stdin(Stdio::null())
@@ -362,7 +374,6 @@ impl Sbx {
             .stdout(Stdio::piped())
             .spawn()
             .map_err(|e| self.spawn_error(e))?;
-        // Also bound the host side, independent of the sandbox's tools.
         let stdout = child.stdout.take().unwrap();
         let reader = thread::spawn(move || {
             let mut data = Vec::new();
@@ -377,7 +388,7 @@ impl Sbx {
                 }
                 return reader.join().map_err(|_| anyhow!("sandbox reader stopped"))?.map_err(Into::into);
             }
-            if start.elapsed() >= Duration::from_secs(15) {
+            if start.elapsed() >= wait {
                 let _ = child.kill();
                 let _ = child.wait();
                 bail!("sandbox read timed out");
@@ -489,6 +500,18 @@ fn parse_ls_state(json: &str, name: &str) -> Option<String> {
         .filter(|state| !state.is_empty())
 }
 
+/// The names of the running sandboxes of `agent` in `sbx ls --json`: a list,
+/// or an object that holds one.
+fn parse_running(json: &str, agent: &str) -> Vec<String> {
+    let parsed: Value = serde_json::from_str(json).unwrap_or_default();
+    let list = parsed.as_array().or_else(|| parsed.as_object()?.values().find_map(Value::as_array));
+    let running = list.into_iter().flatten().filter(|s| {
+        let state = s["status"].as_str().or(s["state"].as_str()).unwrap_or_default();
+        s["agent"] == agent && state.eq_ignore_ascii_case("running")
+    });
+    running.filter_map(|s| s["name"].as_str()).map(str::to_string).collect()
+}
+
 /// Runs an arbitrary host command (docker, …), streaming its output to stderr.
 pub fn run_host(program: &str, args: Vec<OsString>) -> Result<()> {
     log::command(format!("{program} {}", display(&args)));
@@ -567,6 +590,11 @@ mod tests {
         assert_eq!(parse_ls_state(list, "other"), None);
         assert_eq!(parse_ls_state(r#"[{"name": "x"}]"#, "x"), None);
         assert_eq!(parse_ls_state("not json", "x"), None);
+        let list = r#"[{"name": "a", "agent": "claude", "status": "running"}, {"name": "b", "agent": "claude",
+            "status": "stopped"}, {"name": "c", "agent": "codex", "status": "running"}]"#;
+        assert_eq!(parse_running(list, "claude"), ["a"]);
+        assert_eq!(parse_running(&format!("{{\"sandboxes\": {list}}}"), "codex"), ["c"]);
+        assert!(parse_running("not json", "claude").is_empty());
     }
 
     #[test]

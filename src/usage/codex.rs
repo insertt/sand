@@ -1,44 +1,23 @@
-//! Codex's ChatGPT usage endpoint. Codex owns credential renewal.
-use std::path::Path;
-
-use anyhow::{Context, Result};
+//! Codex's ChatGPT usage endpoint.
 use serde_json::Value;
 
-use super::{Answer, Fetched, Window, Windows, agent, fetched, read_usage};
+use super::{Banked, Quota, Window};
 
-pub(super) fn fetch(dir: &Path) -> Fetched {
-    let Ok(text) = std::fs::read_to_string(dir.join("auth.json")) else { return Fetched::NoLogin };
-    let Ok(auth) = serde_json::from_str::<Value>(&text) else { return Fetched::NoLogin };
-    let Some((token, account)) = login(&auth) else { return Fetched::NoLogin };
-    fetched(ask(token, account))
-}
+/// The proxy swaps `proxy-managed` for the ChatGPT login; an API key has no
+/// quotas. Someone may also have signed in inside the sandbox.
+pub(super) const SCRIPT: &str = r#"PATH="$HOME/.local/bin:$PATH"
+token=$(tr -d '\n' 2>/dev/null < "${CODEX_HOME:-$HOME/.codex}/auth.json" |
+  sed -nE 's/.*"access_token" *: *"([^"]+)".*/\1/p')
+if [ -z "$token" ]; then
+  case "${SBX_CRED_OPENAI_MODE:-oauth}" in oauth) token=proxy-managed ;; *) echo no-login; exit 0 ;; esac
+fi
+curl -s -m 10 -w '\n%{http_code} %header{retry-after}\n' \
+  -H "Authorization: Bearer $token" -H 'Accept: application/json' \
+  https://chatgpt.com/backend-api/wham/usage
+exit 0"#;
 
-fn login(auth: &Value) -> Option<(&str, Option<&str>)> {
-    if let Some(mode) = auth["auth_mode"].as_str()
-        && mode != "chatgpt"
-    {
-        return None;
-    }
-    let tokens = &auth["tokens"];
-    let token = tokens["access_token"].as_str()?.trim();
-    let account = tokens["account_id"].as_str().filter(|id| !id.is_empty());
-    (!token.is_empty()).then_some((token, account))
-}
-
-fn ask(token: &str, account: Option<&str>) -> Result<Answer> {
-    let mut request = agent()
-        .get("https://chatgpt.com/backend-api/wham/usage")
-        .header("Authorization", format!("Bearer {token}"))
-        .header("Accept", "application/json");
-    if let Some(id) = account {
-        request = request.header("ChatGPT-Account-Id", id);
-    }
-    let mut response = request.call().context("asking ChatGPT for Codex usage")?;
-    read_usage(&mut response, parse)
-}
-
-fn parse(body: &Value) -> Windows {
-    ["primary_window", "secondary_window"]
+pub(super) fn parse(body: &Value) -> Quota {
+    let windows = ["primary_window", "secondary_window"]
         .into_iter()
         .filter_map(|key| {
             let window = &body["rate_limit"][key];
@@ -47,7 +26,9 @@ fn parse(body: &Value) -> Windows {
                 .or_else(|| crate::state::now().checked_add(window["reset_after_seconds"].as_u64()?));
             Window::new(window["limit_window_seconds"].as_u64()?, window["used_percent"].as_f64()?, resets_at)
         })
-        .collect()
+        .collect();
+    let banked = body["rate_limit_reset_credits"]["available_count"].as_u64().filter(|count| *count > 0);
+    Quota { windows, banked: banked.map(|count| Banked { count, expires_at: None }) }
 }
 
 #[cfg(test)]
@@ -56,43 +37,12 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn only_a_chatgpt_login_supplies_credentials() {
-        let mut auth = json!({"auth_mode":"chatgpt","tokens":{"access_token":"token","account_id":"workspace"}});
-        assert_eq!(login(&auth), Some(("token", Some("workspace"))));
-        auth["auth_mode"] = json!("apikey");
-        assert_eq!(login(&auth), None);
-        assert_eq!(login(&json!({"tokens":{"access_token":"token"}})), Some(("token", None)));
-        assert_eq!(login(&json!({"tokens":{"access_token":" "}})), None);
-        let tmp = tempfile::tempdir().unwrap();
-        for text in ["proxy-managed", r#"{"OPENAI_API_KEY":"key"}"#, "{}"] {
-            std::fs::write(tmp.path().join("auth.json"), text).unwrap();
-            assert!(matches!(fetch(tmp.path()), Fetched::NoLogin));
-        }
-    }
-
-    #[test]
-    fn usage_errors_keep_auth_and_retry_outcomes_distinct() {
-        let response = |status| {
-            ureq::http::Response::builder()
-                .status(status)
-                .header("retry-after", "120")
-                .body(ureq::Body::builder().data("{}"))
-                .unwrap()
-        };
-        let fetch = |status| fetched(read_usage(&mut response(status), parse));
-        assert!(matches!(fetch(401), Fetched::Expired(_)));
-        assert!(matches!(fetch(429), Fetched::RateLimited(Some(wait)) if wait.as_secs() == 120));
-        assert!(matches!(fetch(500), Fetched::Failed(_)));
-        assert!(matches!(fetch(200), Fetched::Failed(_)), "missing windows are not zero usage");
-    }
-
-    #[test]
     fn relative_reset_is_anchored_when_fetched() {
         let before = crate::state::now();
         let body = json!({"rate_limit":{"primary_window":{
             "used_percent":55,"limit_window_seconds":18000,"reset_after_seconds":120
         }}});
-        let reset = parse(&body)[0].resets_at.unwrap();
+        let reset = parse(&body).windows[0].resets_at.unwrap();
         assert!((before + 120..=crate::state::now() + 120).contains(&reset));
     }
 
@@ -103,16 +53,26 @@ mod tests {
             "secondary_window":{"used_percent":101,"limit_window_seconds":604800}
         }});
         assert_eq!(
-            parse(&body),
+            parse(&body).windows,
             [
                 Window { seconds: 18000, used: 12.5, resets_at: Some(1793642400) },
                 Window { seconds: 604800, used: 100.0, resets_at: None }
             ]
         );
         body["rate_limit"]["primary_window"] = body["rate_limit"]["secondary_window"].take();
-        assert_eq!(parse(&body), [Window { seconds: 604800, used: 100.0, resets_at: None }]);
+        assert_eq!(parse(&body).windows, [Window { seconds: 604800, used: 100.0, resets_at: None }]);
         assert!(
-            parse(&json!({"rate_limit":{"primary_window":{"used_percent":55},"secondary_window":null}})).is_empty()
+            parse(&json!({"rate_limit":{"primary_window":{"used_percent":55},"secondary_window":null}}))
+                .windows
+                .is_empty()
         );
+    }
+
+    #[test]
+    fn banked_resets_are_counted() {
+        let banked = |count: Value| parse(&json!({"rate_limit_reset_credits": {"available_count": count}})).banked;
+        assert_eq!(banked(json!(2)), Some(Banked { count: 2, expires_at: None }));
+        assert_eq!(banked(json!(0)), None);
+        assert_eq!(parse(&json!({"rate_limit_reset_credits": null})).banked, None);
     }
 }

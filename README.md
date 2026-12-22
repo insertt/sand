@@ -853,32 +853,39 @@ second press. Ctrl+D twice quits too. This needs no setup in Tern and works for
 every kind of sandbox, but not with agent arguments, which open the terminal
 UI.
 
-Click the cost or gauge in the composer bar to see **Quotas**. For Claude Code
-Pro and Max and Codex with a ChatGPT login, the bars show how much of each
-quota you've used. Each row shows the percentage left and, when reported,
-how long until the quota resets (for example, `resets in 3h13m`). The sandbox menu
-shows `Subscription` when quotas are available.
+Click the cost or gauge in the composer bar to see **Quotas**: a row for every
+account your sandboxes can use, the one in use first. There is nothing to
+register: sand lists the logins and API keys `sbx` has (`sbx secret ls`), and
+Vertex AI when a harness is set up for it.
 
-[sandd](#host-daemon) checks quotas on first use and every five minutes
-while a session is open. **Refresh** rereads activity and requests a quota
-check. The timer beside the button shows when activity was last read. Quotas
-have their own timer because the provider check may be delayed. Finishing
-a turn or opening the panel also requests an earlier check. Sessions using
-the same provider and login directory share one pending refresh and wait
-at least two minutes between checks. If the
+- **Claude Pro and Max, and ChatGPT for Codex**: how much of each quota is
+  left, when it resets (`resets in 3h13m`), and the resets you have banked
+  (`1 reset banked`; point at it to see when it expires). sand only shows banked
+  resets, it never uses one. A login `sbx` keeps for one sandbox has its own row.
+- **Vertex AI** has no such quotas: its row shows the project and what the last
+  30 days would cost at list prices.
+- **API keys and other services** are listed as connected.
+
+[sandd](#host-daemon) asks for the quotas from inside a running sandbox of that
+agent, with the placeholder login it holds, which the `sbx` proxy swaps for the
+real one. So they are those of the login your agents use, even when Claude Code
+or Codex on this computer is signed in to another account, and sand reads no
+token. It never starts a sandbox for this: while none of an agent's runs, its
+row keeps the last figures and says how old they are. Claude's quotas are asked
+for as Claude Code does, under its name, because Anthropic shows banked resets
+to no other client.
+
+sandd checks the session's own login on first use and every five minutes, and
+the others when the panel opens. **Refresh** rereads activity and requests a
+quota check. The timer beside the button shows when activity was last read.
+Quotas have their own timer because the provider check may be delayed.
+Finishing a turn also requests an earlier check. Sessions using the same login
+share one pending refresh and wait at least two minutes between checks. If the
 provider rate limits requests, sandd backs off and respects longer
 `Retry-After` delays given in seconds, even across daemon restarts.
-A grey `~` marks figures that may be out of date.
-
-- For Codex, sand reads `$CODEX_HOME/auth.json` (normally `~/.codex/auth.json`)
-  and asks ChatGPT for usage. Codex handles login renewal. API keys and
-  credentials kept only in the system keyring don't supply quotas here.
-- For Claude Code, sand asks Anthropic using `~/.claude/.credentials.json`
-  or the macOS Keychain. Sand renews expired file logins and writes the new
-  tokens back to the file. Claude Code handles Keychain renewal.
-
-Requests run on the host. Sand never logs tokens or passes them to the
-sandbox. Set `usage_limits = false` to disable these requests.
+A grey `~` marks figures that may be out of date. The sandbox menu shows
+`Subscription` when quotas are available. Set `usage_limits = false` to
+disable these requests.
 
 The usage panel also shows what the agents in
 every sandbox did over the past year: a grid of days, the last 30 days and the
@@ -1091,7 +1098,7 @@ default_harness = "codex"
 nightly = true                       # use nightly harness images (see Templates)
 nightly_updates = "auto"             # download newer nightly images without asking ("ask" is the default, "off")
 tern_native = false                  # keep the agent's terminal UI in Tern
-usage_limits = false                 # disable host subscription quota requests (see Tern)
+usage_limits = false                 # disable subscription quota requests (see Tern)
 attach = "shell"                     # open a shell in the sandbox instead of the agent ("harness" is the default)
 sandbox_home = "/home/agent"         # the agent user's home in sandboxes (the default)
 

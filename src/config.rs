@@ -20,7 +20,7 @@ const STARTER: &str = r#"# sand configuration. Everything is optional; the READM
 # nightly = true                       # create sandboxes from nightly harness images
 # nightly_updates = "auto"             # download newer nightly images without asking ("ask", "off")
 # tern_native = false                  # keep the agent's terminal UI in Tern
-# usage_limits = false                 # don't ask for subscription limits using host logins
+# usage_limits = false                 # don't ask for subscription limits with the sandboxes' logins
 # attach = "shell"                     # open a shell in the sandbox instead of the agent
 
 # [harness.claude]
@@ -134,9 +134,8 @@ pub struct Config {
     /// Draw sessions natively in Tern when it can (default: true); false keeps
     /// the agent's terminal UI. `SAND_TERN_NATIVE` overrides it when set.
     pub tern_native: Option<bool>,
-    /// Ask supported providers for subscription quotas using their host logins
-    /// in Tern's native surface (default: true).
-    /// The token never enters the sandbox.
+    /// Ask supported providers for subscription quotas, from inside the
+    /// sandboxes and with their logins, in Tern's native surface (default: true).
     pub usage_limits: Option<bool>,
     /// What a session opens once the sandbox is set up (default: harness).
     /// `[harness.<name>] attach` overrides it for one harness; `--shell` and

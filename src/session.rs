@@ -1584,12 +1584,12 @@ fn opens_shell(args: &RunArgs, config: &Config, harness: &str) -> bool {
     config.attach(harness) == Attach::Shell
 }
 
-/// Select the host login without reading credentials in the session.
-fn usage_source(profile: &Profile, dirs: &Dirs, config: &Config) -> Option<crate::usage::Source> {
+/// Whose quotas the session's agent spends, when it signs in with a subscription.
+fn usage_source(profile: &Profile, config: &Config) -> Option<crate::usage::Source> {
     if profile.vertex.is_some() || !config.usage_limits.unwrap_or(true) {
         return None;
     }
-    crate::usage::Source::new(&profile.name, &sync::host_config_dir(profile, &dirs.home)?)
+    crate::usage::Source::of(&profile.agent)
 }
 
 /// What the native surface shows about the session before the sandbox is set up.
@@ -1735,7 +1735,8 @@ fn native_spec(
     description: &str,
     from: Option<transcript::Session>,
 ) -> native::ChatSpec {
-    let source = usage_source(profile, dirs, config);
+    let source = usage_source(profile, config);
+    let limits = config.usage_limits.unwrap_or(true);
     let watch = updater_watch(sbx, dirs, config, profile, state);
     let workspace = workdir.map(Path::to_path_buf).or_else(|| state.mounts.primary.as_ref().map(|m| m.path.clone()));
     native::ChatSpec {
@@ -1786,16 +1787,17 @@ fn native_spec(
 
                 if let (Some(source), Some(send)) = (source.clone(), native::updates()) {
                     link.watch_limits(source, move |limits| {
-                        send(native::Update::Limits(native::Limits {
-                            windows: limits.windows,
-                            fetched_at: limits.fetched_at,
-                            stale: limits.stale.is_some(),
-                        }));
+                        send(native::Update::Limits(limits.into()));
                     });
                 }
                 if let Some(send) = native::updates() {
                     link.on_activity(move |activity| {
                         send(native::Update::Activity(activity));
+                    });
+                }
+                if let Some(send) = native::updates() {
+                    link.on_accounts(move |accounts| {
+                        send(native::Update::Accounts(accounts));
                     });
                 }
                 // While this session is the sandbox's primary, it looks for newer images.
@@ -1815,7 +1817,12 @@ fn native_spec(
                     }),
                     activity_ask: Some({
                         let handle = link.handle();
-                        Box::new(move || handle.ask_activity())
+                        Box::new(move || {
+                            handle.ask_activity();
+                            if limits {
+                                handle.ask_accounts();
+                            }
+                        })
                     }),
                     finish: Some(Box::new(move || {
                         drop(updater.finish());

@@ -281,6 +281,18 @@ pub struct Limits {
     pub windows: crate::usage::Windows,
     pub fetched_at: u64,
     pub stale: bool,
+    pub banked: Option<crate::usage::Banked>,
+}
+
+impl From<crate::daemon::proto::Limits> for Limits {
+    fn from(limits: crate::daemon::proto::Limits) -> Self {
+        Self {
+            windows: limits.windows,
+            fetched_at: limits.fetched_at,
+            stale: limits.stale.is_some(),
+            banked: limits.banked,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -722,6 +734,8 @@ pub struct Transcript {
     pub cost: Option<f64>,
     /// The subscription limits; `None` for API keys and Vertex AI, which have none.
     pub limits: Option<Limits>,
+    /// Every account there is, once sandd listed them for the usage panel.
+    pub accounts: Vec<crate::accounts::Account>,
     /// The agents' activity of the past year, once sandd sent it.
     pub activity: Option<crate::activity::Activity>,
     pub activity_updated_at: Option<u64>,
@@ -787,6 +801,7 @@ impl Default for Transcript {
             context: None,
             cost: None,
             limits: None,
+            accounts: Vec::new(),
             activity: None,
             activity_updated_at: None,
             turn_start: None,

@@ -25,8 +25,8 @@ use super::files;
 use super::git::{DiffBody, FileDiff, Git};
 use super::images::{Inline, Preview, Reply, State};
 use super::model::{
-    Approval, Blocked, Entry, Image, Permission, Question, SessionPicker, Setting, Setup, StepStatus, TargetKind,
-    Thought, ToolCall, ToolContent, ToolStatus, Transcript, Turn, TurnUsage,
+    Approval, Blocked, Entry, Image, Limits, Permission, Question, SessionPicker, Setting, Setup, StepStatus,
+    TargetKind, Thought, ToolCall, ToolContent, ToolStatus, Transcript, Turn, TurnUsage,
 };
 use super::models::{DefaultModel, Tab};
 use crate::activity::{self, Activity};
@@ -3659,10 +3659,9 @@ pub(super) fn next_countdown_change(t: &Transcript, now: u64) -> Option<u64> {
     if !t.usage {
         return None;
     }
-    t.limits
-        .as_ref()?
-        .windows
-        .iter()
+    let others = t.accounts.iter().filter(|a| !a.current).filter_map(|a| a.limits.as_ref());
+    let windows = t.limits.iter().flat_map(|l| &l.windows).chain(others.flat_map(|l| &l.windows));
+    windows
         .filter_map(|window| {
             let at = window.resets_at?;
             let (unit, left) = countdown(at, now)?;
@@ -3671,14 +3670,17 @@ pub(super) fn next_countdown_change(t: &Transcript, now: u64) -> Option<u64> {
         .min()
 }
 
-fn reset_label(at: u64, now: u64) -> Option<String> {
-    let left = match countdown(at, now)? {
+fn time_left(at: u64, now: u64) -> Option<String> {
+    Some(match countdown(at, now)? {
         (3600, hours) => format!("{}d{}h", hours / 24, hours % 24),
         (_, 1440) => "1d0h".to_string(),
         (_, minutes) if minutes < 60 => format!("{minutes}m"),
         (_, minutes) => format!("{}h{}m", minutes / 60, minutes % 60),
-    };
-    Some(format!("resets in {left}"))
+    })
+}
+
+fn reset_label(at: u64, now: u64) -> Option<String> {
+    Some(format!("resets in {}", time_left(at, now)?))
 }
 
 /// The session's cost, as omp's: what it bills (`spend`), and a click opens
@@ -3798,13 +3800,11 @@ fn usage_panel(t: &Transcript, info: &Info) -> Node<Msg> {
                 .on_click(Msg::ShowUsage),
         );
 
-    let stale = t.limits.as_ref().is_some_and(|l| l.stale);
-    let meta = if stale {
-        "may be out of date"
-    } else if subscription {
-        "Subscription"
-    } else {
-        ""
+    let rows = account_rows(t, info);
+    let meta = match rows.len() {
+        0 => String::new(),
+        1 => "1 account".to_string(),
+        n => format!("{n} accounts"),
     };
     let head = ui::row()
         .key("head")
@@ -3814,58 +3814,14 @@ fn usage_panel(t: &Transcript, info: &Info) -> Node<Msg> {
         .child(ui::text("Quotas").key("title").role("omp.usage.section.title"))
         .child(ui::spacer().key("gap").grow(1.0))
         .children(t.limits.as_ref().map(|l| updated_ago(l.fetched_at)))
-        .child(ui::text(spans(&[(meta, "muted")])).key("meta").role("omp.usage.section.meta"));
-    let windows = t.limits.as_ref().map_or(&[][..], |l| l.windows.as_slice());
-    let quotas: Node<Msg> = if windows.is_empty() {
+        .child(ui::text(spans(&[(&meta, "muted")])).key("meta").role("omp.usage.section.meta"));
+    let quotas: Vec<Node<Msg>> = if rows.is_empty() {
         let why = if info.vertex { "Vertex AI reports no quotas." } else { "No subscription quotas reported." };
-        ui::text(spans(&[(why, "muted")])).key("none").role("omp.usage.none").prop("wrap", "word").into()
+        vec![ui::text(spans(&[(why, "muted")])).key("none").role("omp.usage.none").prop("wrap", "word").into()]
     } else {
-        let worst = windows.iter().map(|w| w.used).fold(0.0, f64::max);
-        let dot = limit_tone(worst, stale);
-        let now = crate::state::now();
-        let rows = windows.iter().enumerate().map(|(index, window)| {
-            let used = window.used;
-            let tone = limit_tone(used, stale);
-            let pct = format!("{}{}%", if stale { "~" } else { "" }, (100.0 - used).round());
-            let reset = window.resets_at.and_then(|at| reset_label(at, now)).map(|label| {
-                ui::text(spans(&[(&label, "muted")])).key("reset").role("omp.usage.reset").prop("truncate", "end")
-            });
-            ui::row()
-                .key(format!("window-{index}"))
-                .role("omp.usage.window")
-                .gap("md")
-                .align("center")
-                .child(
-                    ui::text(window_label(window.seconds)).key("label").role("omp.usage.label").prop("truncate", "end"),
-                )
-                .child(
-                    ui::meter().key("meter").value((used / 100.0).clamp(0.0, 1.0)).style("bar").size("md").tone(tone),
-                )
-                .child(ui::text(spans(&[(&pct, tone), (" left", "muted")])).key("pct").role("omp.usage.pct"))
-                .children(reset)
-                .into()
-        });
-        ui::row()
-            .key(info.harness.clone())
-            .role("omp.usage.provider")
-            .gap("lg")
-            .align("start")
-            .child(
-                ui::col().key("who").role("omp.usage.provider.head").gap("xs").child(
-                    ui::row()
-                        .key("name")
-                        .gap("sm")
-                        .align("center")
-                        .child(ui::text(spans(&[("●", dot)])).key("dot").role("omp.usage.dot"))
-                        .child(ui::text(info.product.clone()).key("n").role("omp.usage.provider.name")),
-                ),
-            )
-            .child(
-                ui::col().key("windows").role("omp.usage.windows").grow(1.0).children(rows.collect::<Vec<Node<Msg>>>()),
-            )
-            .into()
+        rows.iter().map(account_row).collect()
     };
-    let quotas = ui::col().key("quotas").role("omp.usage.quotas").child(head).child(quotas);
+    let quotas = ui::col().key("quotas").role("omp.usage.quotas").child(head).children(quotas);
     ui::overlay()
         .key("usage")
         .role("omp.overlay.usage")
@@ -3879,6 +3835,186 @@ fn usage_panel(t: &Transcript, info: &Info) -> Node<Msg> {
         .child(quotas)
         .child(activity_section(t.activity.as_ref()))
         .into()
+}
+
+/// An account as the panel shows it.
+struct AccountRow {
+    key: String,
+    name: String,
+    /// Quiet facts under the name.
+    facts: Vec<String>,
+    limits: Option<Limits>,
+    /// In place of the quotas, when there are none.
+    none: String,
+    current: bool,
+    /// Why the figures may be out of date.
+    stale: Option<String>,
+}
+
+/// The accounts sandd listed, the one in use first; before it did, the
+/// session's own when its limits are known.
+fn account_rows(t: &Transcript, info: &Info) -> Vec<AccountRow> {
+    use crate::accounts::Kind;
+    let own = |limits: &Option<Limits>| limits.clone().filter(|_| !info.vertex);
+    if t.accounts.is_empty() {
+        let name = match crate::usage::Source::of(&info.harness) {
+            Some(source) => crate::accounts::provider_name(source.provider).to_string(),
+            None => info.product.clone(),
+        };
+        return own(&t.limits)
+            .map(|limits| AccountRow {
+                key: info.harness.clone(),
+                name,
+                facts: vec![],
+                stale: limits.stale.then(|| "may be out of date".to_string()),
+                limits: Some(limits),
+                none: String::new(),
+                current: true,
+            })
+            .into_iter()
+            .collect();
+    }
+    let mut rows: Vec<AccountRow> = t
+        .accounts
+        .iter()
+        .map(|account| {
+            let current = if account.kind == Kind::Vertex { info.vertex } else { account.current && !info.vertex };
+            let mut limits: Option<Limits> = account.limits.clone().map(Limits::from);
+            let mut stale = account.limits.as_ref().and_then(|l| l.stale.clone());
+            // The agent reports its own between sandd's reads.
+            if current
+                && let Some(newer) = own(&t.limits)
+                && limits.as_ref().is_none_or(|l| l.fetched_at < newer.fetched_at)
+            {
+                stale = stale.filter(|_| newer.stale);
+                limits = Some(newer);
+            }
+            let none = match account.kind {
+                Kind::Subscription => match &account.why {
+                    Some(why) => format!("Quotas: {why}"),
+                    None => "Reading the quotas…".to_string(),
+                },
+                Kind::Connected => "Connected · sand reads no quotas of it".to_string(),
+                Kind::Vertex => match t.activity.as_ref().map(|a| a.vertex) {
+                    Some(spent) if spent.requests > 0 => {
+                        format!(
+                            "{} at list prices · {} in the last 30 days",
+                            money(spent.cost),
+                            requests(spent.requests)
+                        )
+                    }
+                    Some(_) => "No requests in the last 30 days · billed by Google Cloud".to_string(),
+                    None => "Billed by Google Cloud".to_string(),
+                },
+            };
+            AccountRow {
+                key: account.id.clone(),
+                name: account.name.clone(),
+                facts: account.detail.iter().cloned().collect(),
+                limits,
+                none,
+                current,
+                stale,
+            }
+        })
+        .collect();
+    rows.sort_by_key(|row| !row.current);
+    // Which of them the chat spends only needs saying when there are others.
+    if rows.len() > 1
+        && let Some(row) = rows.first_mut().filter(|row| row.current)
+    {
+        row.facts.push("in use".into());
+    }
+    rows
+}
+
+/// An account: who, its banked resets, and its quota windows.
+fn account_row(row: &AccountRow) -> Node<Msg> {
+    let now = crate::state::now();
+    let stale = row.stale.is_some();
+    let windows = row.limits.as_ref().map_or(&[][..], |l| l.windows.as_slice());
+    let worst = windows.iter().map(|w| w.used).fold(0.0, f64::max);
+    let dot = match limit_tone(worst, stale) {
+        "muted" if !stale && !windows.is_empty() => "success",
+        tone => tone,
+    };
+    let meta = |key: &str, text: &str, tone: &str| {
+        ui::text(spans(&[(text, tone)])).key(key).role("omp.usage.provider.meta").prop("truncate", "end")
+    };
+    let mut who = ui::col().key("who").role("omp.usage.provider.head").gap("xs").child(
+        ui::row()
+            .key("name")
+            .gap("sm")
+            .align("center")
+            .child(ui::text(spans(&[("●", dot)])).key("dot").role("omp.usage.dot"))
+            .child(ui::text(row.name.clone()).key("n").role("omp.usage.provider.name")),
+    );
+    if !row.facts.is_empty() {
+        who = who.child(meta("facts", &row.facts.join(" · "), "muted"));
+    }
+    if let Some(banked) = row.limits.as_ref().and_then(|l| l.banked.as_ref()) {
+        let text = format!("{} reset{} banked", banked.count, if banked.count == 1 { "" } else { "s" });
+        let left = banked.expires_at.and_then(|at| time_left(at, now));
+        let title = match left {
+            Some(left) if banked.count == 1 => format!("{text} · expires in {left}"),
+            Some(left) => format!("{text} · the first expires in {left}"),
+            None => text.clone(),
+        };
+        who = who.child(meta("banked", &text, "success").title(title));
+    }
+    if let (Some(why), Some(limits)) = (&row.stale, &row.limits) {
+        let age = ago(now.saturating_sub(limits.fetched_at));
+        who = who.child(meta("stale", &format!("read {age} ago"), "muted").title(why.clone()));
+    }
+    let windows: Node<Msg> = if windows.is_empty() {
+        ui::text(spans(&[(&row.none, "muted")])).key("none").role("omp.usage.none").prop("wrap", "word").into()
+    } else {
+        let rows: Vec<Node<Msg>> = windows
+            .iter()
+            .enumerate()
+            .map(|(index, window)| {
+                let used = window.used;
+                let tone = limit_tone(used, stale);
+                let pct = format!("{}{}%", if stale { "~" } else { "" }, (100.0 - used).round());
+                let reset = window.resets_at.and_then(|at| reset_label(at, now)).map(|label| {
+                    ui::text(spans(&[(&label, "muted")])).key("reset").role("omp.usage.reset").prop("truncate", "end")
+                });
+                ui::row()
+                    .key(format!("window-{index}"))
+                    .role("omp.usage.window")
+                    .gap("md")
+                    .align("center")
+                    .child(
+                        ui::text(window_label(window.seconds))
+                            .key("label")
+                            .role("omp.usage.label")
+                            .prop("truncate", "end"),
+                    )
+                    .child(
+                        ui::meter()
+                            .key("meter")
+                            .value((used / 100.0).clamp(0.0, 1.0))
+                            .style("bar")
+                            .size("md")
+                            .tone(tone),
+                    )
+                    .child(ui::text(spans(&[(&pct, tone), (" left", "muted")])).key("pct").role("omp.usage.pct"))
+                    .children(reset)
+                    .into()
+            })
+            .collect();
+        ui::col().key("windows").role("omp.usage.windows").grow(1.0).children(rows).into()
+    };
+    ui::row().key(row.key.clone()).role("omp.usage.provider").gap("lg").align("start").child(who).child(windows).into()
+}
+
+/// How long ago, in its largest unit.
+fn ago(seconds: u64) -> String {
+    match seconds {
+        s if s >= 86_400 => format!("{}d", s / 86_400),
+        s if s >= 3600 => format!("{}h", s / 3600),
+        s => format!("{}m", (s / 60).max(1)),
+    }
 }
 
 /// A day of the spark of the last 30 days: its cost, and what it was.
@@ -4377,11 +4513,12 @@ mod tests {
             fetched_at: crate::state::now().saturating_sub(120),
             windows: vec![crate::usage::Window { seconds: 7200, used: 31.0, resets_at: Some(1) }],
             stale: true,
+            banked: None,
         });
         let v = view(&t, &Composer::default(), &info);
         assert!(find(region(&v, 1), "sand.composer.usage").is_some());
         let panel = region(&v, 2);
-        assert_eq!(find(panel, "omp.usage.provider.name").unwrap().props()["text"], "Codex");
+        assert_eq!(find(panel, "omp.usage.provider.name").unwrap().props()["text"], "OpenAI");
         assert!(find(panel, "omp.usage.reset").is_none(), "a past reset is no longer upcoming");
         assert_eq!(find(panel, "omp.usage.label").unwrap().props()["text"], "2-hour");
         assert_eq!(find(panel, "omp.usage.pct").unwrap().props()["spans"][0]["t"], "~69%");
@@ -4398,6 +4535,7 @@ mod tests {
                 crate::usage::Window { seconds: 604_800, used: 91.0, resets_at: None },
             ],
             stale: false,
+            banked: None,
         });
         assert_eq!(next_countdown_change(&t, 4102444700), None);
         let v = view(&t, &Composer::default(), &info());
@@ -4462,6 +4600,88 @@ mod tests {
     }
 
     #[test]
+    fn every_account_has_a_row_with_its_quotas_and_banked_resets() {
+        use crate::accounts::{Account, Kind};
+        use crate::daemon::proto;
+        use crate::usage::{Banked, Quota, Window};
+        let now = crate::state::now();
+        let account = |id: &str, name: &str, kind| Account {
+            id: id.into(),
+            name: name.into(),
+            detail: None,
+            kind,
+            current: false,
+            limits: None,
+            why: None,
+        };
+        let limits = |used: f64, banked: Option<Banked>, age: u64| {
+            let windows = vec![Window { seconds: 18_000, used, resets_at: Some(4102444800) }];
+            proto::Limits::new(Quota { windows, banked }, now - age)
+        };
+        let stale = Some("read while a Codex sandbox runs".to_string());
+        let mut t = Transcript::default();
+        t.usage = true;
+        t.accounts = vec![
+            Account {
+                limits: Some(proto::Limits { stale, ..limits(20.0, None, 7300) }),
+                ..account("openai", "OpenAI", Kind::Subscription)
+            },
+            Account {
+                current: true,
+                limits: Some(limits(70.0, Some(Banked { count: 1, expires_at: Some(now + 7200) }), 60)),
+                ..account("anthropic", "Anthropic", Kind::Subscription)
+            },
+            Account {
+                why: Some("read while a Claude Code sandbox runs".into()),
+                detail: Some("claude-work".into()),
+                ..account("anthropic:claude-work", "Anthropic", Kind::Subscription)
+            },
+            account("xai::key", "xAI", Kind::Connected),
+            Account { detail: Some("acme".into()), ..account("vertex", "Vertex AI", Kind::Vertex) },
+        ];
+        t.activity =
+            Some(Activity { vertex: activity::Day { cost: 12.5, requests: 40, tokens: 9 }, ..Default::default() });
+        /// Each row's name, what is under it, and its first quota or why it has none.
+        fn rows(t: &Transcript, info: &Info) -> Vec<(String, Vec<String>, String)> {
+            let v = view(t, &Composer::default(), info);
+            let quotas = find(region(&v, 2)[0].child_nodes(), "omp.usage.quotas").unwrap();
+            let text = |n: &Node<Msg>| n.props()["spans"][0]["t"].as_str().unwrap().to_string();
+            let row = |row: &Node<Msg>| {
+                let who = row.child_nodes()[0].child_nodes();
+                let quota = find(row.child_nodes(), "omp.usage.pct").or(find(row.child_nodes(), "omp.usage.none"));
+                let name = find(who, "omp.usage.provider.name").unwrap().props()["text"].as_str().unwrap().to_string();
+                (name, who[1..].iter().map(text).collect(), text(quota.unwrap()))
+            };
+            quotas.child_nodes()[1..].iter().map(row).collect()
+        }
+        let seen = rows(&t, &info());
+        let seen: Vec<(&str, Vec<&str>, &str)> = seen
+            .iter()
+            .map(|(name, under, quota)| (name.as_str(), under.iter().map(String::as_str).collect(), quota.as_str()))
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                ("Anthropic", vec!["in use", "1 reset banked"], "30%"),
+                ("OpenAI", vec!["read 2h ago"], "~80%"),
+                ("Anthropic", vec!["claude-work"], "Quotas: read while a Claude Code sandbox runs"),
+                ("xAI", vec![], "Connected · sand reads no quotas of it"),
+                ("Vertex AI", vec!["acme"], "$12.50 at list prices · 40 requests in the last 30 days"),
+            ]
+        );
+
+        // What the agent said since is newer than what sandd read, and keeps the resets it has.
+        t.limits = Some(limits(75.0, Some(Banked { count: 2, expires_at: None }), 0).into());
+        let first = rows(&t, &info()).remove(0);
+        assert_eq!((first.1[1].as_str(), first.2.as_str()), ("2 resets banked", "25%"));
+
+        // On Vertex AI, that is the account in use.
+        let vertex = Info { vertex: true, ..info() };
+        let first = rows(&t, &vertex).remove(0);
+        assert_eq!((first.0.as_str(), first.1), ("Vertex AI", vec!["acme · in use".to_string()]));
+    }
+
+    #[test]
     fn the_usage_panel_draws_the_agents_activity_of_the_year() {
         use crate::activity::{Day, days_from_civil};
         let today = days_from_civil(2026, 12, 18); // a Friday
@@ -4470,7 +4690,8 @@ mod tests {
         let mut t = Transcript::default();
         t.usage = true;
         t.activity_updated_at = Some(crate::state::now() - 56);
-        t.activity = Some(Activity { today, days: vec![(busy, day(4.09, 119)), (today, day(0.23, 11))] });
+        t.activity =
+            Some(Activity { today, days: vec![(busy, day(4.09, 119)), (today, day(0.23, 11))], ..Default::default() });
         let v = view(&t, &Composer::default(), &info());
         let panel = &region(&v, 2)[0];
 

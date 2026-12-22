@@ -108,8 +108,10 @@ pub enum Command {
 /// What the status shows, as it changes.
 pub enum Update {
     Api(ApiState),
-    /// The subscription's limits, as the provider reports them to the host.
+    /// The limits of the login the agent uses, as the provider reports them.
     Limits(Limits),
+    /// Every account, with the limits of those that have any.
+    Accounts(Vec<crate::accounts::Account>),
     /// The agents' activity, as sandd read it from every sandbox's history.
     Activity(crate::activity::Activity),
     Mcp(Vec<McpStatus>),

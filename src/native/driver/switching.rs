@@ -491,6 +491,8 @@ impl Driver {
         self.agent_notes.clear();
         self.t.reset_provider();
         self.t.limits = None;
+        // Which of them is in use changes with the agent.
+        self.t.accounts.clear();
         self.t.last_session = None;
         self.t.context = None;
         self.t.cost = None;

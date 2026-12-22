@@ -207,7 +207,7 @@ impl Dialog {
             .child(toggle(
                 "limits",
                 "Show usage limits",
-                "Read subscription limits using your host login.",
+                "Read subscription limits with your sandboxes’ logins.",
                 draft.limits,
                 Action::Limits,
             ))
