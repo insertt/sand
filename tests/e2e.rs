@@ -139,7 +139,8 @@ fn starting(log: &[String], prefix: &str) -> Vec<String> {
     log.iter().filter(|line| line.starts_with(prefix)).cloned().collect()
 }
 
-/// An `sbx run` line without the session's own variables, which carry its process id.
+/// An `sbx run` or ACP `sbx exec` line without the session's own variables,
+/// which carry its process id: `-e` pairs of the one, prefixes of the other's script.
 fn launch(line: &str) -> String {
     let ours = |word: &str| word.starts_with("SAND_SESSION=") || word.starts_with("SAND_REPORT_STATUS=");
     let words: Vec<&str> = line.split(' ').collect();
@@ -148,6 +149,8 @@ fn launch(line: &str) -> String {
     while i < words.len() {
         if words[i] == "-e" && words.get(i + 1).is_some_and(|w| ours(w)) {
             i += 2;
+        } else if ours(words[i]) {
+            i += 1;
         } else {
             kept.push(words[i]);
             i += 1;
@@ -1196,7 +1199,10 @@ fn acp_mode_keeps_stdout_clean_and_merges_without_asking() {
     // Without a harness the configured default is used.
     env.config("default_harness = \"opencode\"\n");
     env.ok(&["--acp"]);
-    assert!(env.take_log().last().unwrap().ends_with("opencode-proj bash -lc exec opencode acp"));
+    let line = env.take_log().last().unwrap().clone();
+    assert!(launch(&line).ends_with("opencode-proj bash -lc exec opencode acp"), "{line}");
+    // Its mod's host tools name the session, so they are asked in this session's pane.
+    assert!(line.contains(" SAND_SESSION=") && line.contains(" SAND_REPORT_STATUS=0 exec "), "{line}");
 }
 
 #[test]
@@ -1233,7 +1239,7 @@ fn a_sandbox_handed_over_to_terns_chat_is_attached_without_setup() {
         "exec -i --workdir {} claude-proj bash -lc [ -n \"$NPM_CONFIG_PREFIX\" ] && mkdir -p \"$NPM_CONFIG_PREFIX/lib\" 2>/dev/null; exec npx -y @agentclientprotocol/claude-agent-acp",
         env.p(&env.proj)
     );
-    assert_eq!(log, vec![acp], "only the agent is started");
+    assert_eq!(log.iter().map(|l| launch(l)).collect::<Vec<_>>(), vec![acp], "only the agent is started");
     assert!(stderr(&out).contains("has set the sandbox up"), "{}", stderr(&out));
 
     // Without the handoff the sandbox is set up as usual.
@@ -1395,6 +1401,7 @@ fn vertex_auth_registers_a_refreshing_token_secret_and_points_claude_at_vertex()
     let log = env.take_log();
     assert!(starting(&log, "secret").is_empty(), "{log:#?}");
     assert!(stderr(&out).contains("already registered"), "{}", stderr(&out));
+    let log: Vec<String> = log.iter().map(|l| launch(l)).collect();
     assert!(has(&log, " ANTHROPIC_AUTH_TOKEN=sand-vertex-claude-proj exec "), "{log:#?}");
     // The ACP banner is not read before the agent starts, so the API is not probed.
     assert!(!has(&log, "curl -sS"), "{log:#?}");
