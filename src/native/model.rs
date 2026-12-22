@@ -844,7 +844,18 @@ fn block_text(block: &Value) -> Option<String> {
 
 /// sand's own host tools: the tools of its MCP servers that act on the
 /// person's computer.
-const HOST_TOOLS: [&str; 5] = ["host_run", "host_capture", "host_stop", "tern_ls", "request_mount"];
+const HOST_TOOLS: [&str; 10] = [
+    "tern_browser_open",
+    "tern_browser_snapshot",
+    "tern_browser_act",
+    "tern_browser_screenshot",
+    "tern_browser_close",
+    "host_run",
+    "host_capture",
+    "host_stop",
+    "tern_ls",
+    "request_mount",
+];
 
 /// The host tool `name` calls, from Claude Code's `mcp__<server>__<tool>`
 /// or an ACP title (`<server>: <tool>` or Codex's `Tool: <server>/<tool>`).
@@ -1610,7 +1621,7 @@ impl Confirm {
 /// A mount, host, pane or command: allowed (or run in a pane) or denied.
 impl From<&str> for Confirm {
     fn from(question: &str) -> Self {
-        if question.contains("asks to run a command") {
+        if question.lines().next().is_some_and(|s| s.contains("asks to run a command")) {
             Self {
                 question: question.into(),
                 yes: "Run".into(),
@@ -1619,7 +1630,7 @@ impl From<&str> for Confirm {
                 all_pane: crate::panes::own_pane().map(|_| crate::panes::ALLOW_ALL_IN_PANE.into()),
                 no: "Deny".into(),
             }
-        } else if question.contains("asks to read a Tern pane") {
+        } else if question.lines().next().is_some_and(|s| s.contains("asks to read a Tern pane")) {
             Self { all: Some(crate::panes::ALLOW_ALL.into()), ..Self::new(question, "Allow", "Deny") }
         } else {
             Self::new(question, "Allow", "Deny")

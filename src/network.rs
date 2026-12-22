@@ -57,6 +57,8 @@ use crate::paths::{Dirs, POLICY_DIR_NAME, REQUESTS_DIR_NAME, container_path};
 use crate::sbx::Sbx;
 use crate::session;
 
+mod browser;
+
 /// Where the mod is copied, relative to the sandbox home.
 pub const MOD_DIR: &str = ".local/share/sand/mods/sand";
 
@@ -203,6 +205,9 @@ pub struct Approval {
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 struct Request {
+    /// URLs and form input stay out of network-prompts.log.
+    #[serde(default, skip_serializing)]
+    browser: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     kind: Option<String>,
     #[serde(default)]
@@ -892,6 +897,7 @@ impl Bridge {
             own_pane: panes::own_pane(),
             readable: HashSet::new(),
             started: HashSet::new(),
+            previews: HashSet::new(),
             floats: HashMap::new(),
             jobs: jobs.clone(),
             waiting: Vec::new(),
@@ -966,6 +972,7 @@ struct Worker {
     own_pane: Option<String>,
     /// Panes the person let the agent read this session: (id, with scrollback).
     readable: HashSet<(u64, bool)>,
+    previews: HashSet<u64>,
     /// Panes the agent's commands opened, which later ones may be placed beside.
     started: HashSet<u64>,
     /// Of those, the panes that float, which a later floating command may reuse
@@ -1341,6 +1348,7 @@ impl Worker {
                 return self.answer_mount(path, request.mode.as_deref(), request.reason.as_deref(), false);
             }
             Some("tern_ls") => return self.answer_tern_ls(),
+            Some("browser") => return self.browser(request.browser.as_ref()),
             Some("host_capture") => {
                 let target = request.id.as_deref().or(request.block.as_deref()).unwrap_or_default();
                 return self.answer_host_capture(target, request);
@@ -2579,6 +2587,7 @@ mod tests {
             own_pane: None,
             readable: HashSet::new(),
             started: HashSet::new(),
+            previews: HashSet::new(),
             floats: HashMap::new(),
             jobs: Jobs::default(),
             waiting: Vec::new(),
@@ -2681,6 +2690,7 @@ mod tests {
         fs::write(&script, include_str!("../assets/mcp/sand.mjs")).unwrap();
         let Ok(mut node) = Command::new("node")
             .arg(&script)
+            .env("SAND_ASK_ON_HOST", "1")
             .env("SAND_REQUESTS_DIR", tmp.path().join("requests"))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -2709,6 +2719,10 @@ mod tests {
         assert_eq!(answers.len(), 4, "the notification gets no answer");
         assert_eq!(answers[0]["result"]["protocolVersion"], "2025-06-18");
         assert_eq!(answers[1]["result"]["tools"][0]["name"], "request_mount");
+        for op in ["open", "snapshot", "act", "screenshot", "close"] {
+            let name = format!("tern_browser_{op}");
+            assert!(answers[1]["result"]["tools"].as_array().unwrap().iter().any(|tool| tool["name"] == name));
+        }
         assert!(
             answers[2]["result"]["content"][0]["text"]
                 .as_str()
@@ -3339,6 +3353,72 @@ mod tests {
         let again = file(&mut worker, "r2", json!({"kind": "host_run", "command": "make deploy"}));
         assert!(again["message"].as_str().unwrap().ends_with("a moment ago"), "{again}");
         assert!(!calls.lock().unwrap().iter().any(|c| c.starts_with("split")));
+    }
+
+    #[test]
+    fn browser_requires_explicit_approval_even_for_auto_approved_sessions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut worker, asked) = worker(tmp.path(), Answer::Deny);
+        worker.own_pane = Some("7".into());
+        worker.tern = Some(Box::new(|_| panic!("must not run")));
+        worker.auto.store(true, Ordering::Relaxed);
+        for url in ["file:///etc/hosts", "javascript:void(0)", "http://user:pass@host", "https://a\\b", "https://a\nb"]
+        {
+            assert!(!worker.browser(Some(&json!({"op":"open","url":url}))).ok);
+        }
+        assert!(!worker.browser(Some(&json!({"op":"snapshot","block":7}))).ok);
+        assert!(asked.lock().unwrap().is_empty());
+        assert!(!worker.browser(Some(&json!({"op":"open","url":"https://example.com"}))).ok);
+        assert_eq!(asked.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn browser_only_drives_its_own_previews_and_rechecks_after_approval() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut worker, _) = worker(tmp.path(), Answer::Allow);
+        worker.own_pane = Some("7".into());
+        worker.confirm = Box::new(|_| Answer::Allow);
+        worker.tern = Some(Box::new(|args| {
+            assert_eq!(args[0], "browser");
+            let op: Value = serde_json::from_str(args[1]).unwrap();
+            let reply = match op["op"].as_str().unwrap() {
+                "open" => {
+                    assert_eq!(op["owner"], 7);
+                    assert!(op.get("profile").is_none());
+                    json!({"block":42})
+                }
+                "blocks" => json!({"blocks":[{"block":42,"owner":7,"url":"http://localhost:3000/"}]}),
+                "act" => {
+                    assert_eq!(op, json!({"op":"act","block":42,"action":"fill","ref":"r1","text":"private"}));
+                    json!({"done":true})
+                }
+                "capture" => json!({"data":"AQID"}),
+                "snapshot" => json!({"tree":"untrusted"}),
+                "close" => json!({}),
+                _ => panic!("unexpected {op}"),
+            };
+            Ok(json!({"ok":reply}).to_string())
+        }));
+        let open = json!({"op":"open","url":"http://localhost:3000/"});
+        assert!(!worker.browser(Some(&json!({"op":"open","url":"https://example.com","profile":null}))).ok);
+        assert!(worker.browser(Some(&open)).ok);
+        assert!(worker.browser(Some(&json!({"op":"snapshot","block":42}))).ok);
+        assert_eq!(worker.browser(Some(&json!({"op":"screenshot","block":42}))).text.as_deref(), Some("AQID"));
+        let act = json!({"op":"act","block":42,"action":"fill","ref":"r1","text":"private"});
+        assert_eq!(file(&mut worker, "br1", json!({"kind":"browser","browser":act}))["ok"], true);
+        assert!(!fs::read_to_string(&worker.log).unwrap().contains("private"));
+        let close = json!({"op":"close","block":42});
+        assert!(worker.browser(Some(&close)).ok);
+        assert!(!worker.browser(Some(&close)).ok);
+        assert!(worker.browser(Some(&open)).ok);
+        let count = std::cell::Cell::new(0);
+        worker.tern = Some(Box::new(move |args| {
+            assert!(args[1].contains("blocks"));
+            count.set(count.get() + 1);
+            let owner = if count.get() == 1 { 7 } else { 9 };
+            Ok(json!({"ok":{"blocks":[{"block":42,"owner":owner,"url":"https://example.com/"}]}}).to_string())
+        }));
+        assert!(!worker.browser(Some(&act)).ok);
     }
 
     #[test]
