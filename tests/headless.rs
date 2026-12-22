@@ -250,3 +250,38 @@ fn every_panel_opens_inside_the_window_and_closes_with_escape() {
         tern.gone(&panel);
     }
 }
+
+#[test]
+#[ignore = "needs Tern (SAND_E2E_TERN)"]
+fn checkpoint_review_restores_only_after_confirmation() {
+    let env = Env::new();
+    assert!(Command::new("git").args(["init", "-q"]).arg(&env.proj).status().unwrap().success());
+    let file = env.proj.join("draft.txt");
+    fs::write(&file, "draft").unwrap();
+    let (claude, _codex) = agents(&env);
+    let mut tern = Tern::start(&env, "checkpoints");
+    let panel = "[data-role='sand.checkpoints']";
+    tern.say("/checkpoints");
+    tern.see(panel, "Start recording");
+    tern.shot("start");
+    tern.click("[data-role='sand.checkpoints'] [title='Start recording']");
+    tern.see("[data-role='sand.checkpoints'] [title='Pause recording']", "");
+    tern.ctl("key Escape");
+    tern.gone(panel);
+    claude.hold();
+    tern.say("edit the draft");
+    claude.wait_for_prompt("edit the draft");
+    fs::write(&file, "after").unwrap();
+    claude.release();
+    tern.see("[data-role='omp.assistant']", "heard: edit the draft");
+    tern.gone("[data-role='omp.working']");
+    tern.say("/checkpoints");
+    tern.see("[data-role='sand.checkpoints'] .sf-text", "draft.txt");
+    tern.shot("review");
+    tern.click("[data-role='sand.checkpoints'] [title='Restore file…']");
+    tern.see("[data-role='sand.checkpoints'] [title='Confirm restore']", "");
+    assert_eq!(fs::read_to_string(&file).unwrap(), "after");
+    tern.click("[data-role='sand.checkpoints'] [title='Confirm restore']");
+    tern.see("[data-role='sand.checkpoints'] .sf-text", "Restored the working copy");
+    assert_eq!(fs::read_to_string(&file).unwrap(), "draft");
+}

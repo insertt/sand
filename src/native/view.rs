@@ -4509,7 +4509,11 @@ fn bar(t: &Transcript, info: &Info) -> Node<Msg> {
 fn checkpoint_sheet(history: &super::checkpoints::History) -> Node<Msg> {
     use super::checkpoints::Action;
     let button = |key: &str, title: &str, action: Action| {
-        ui::button(title.to_owned()).key(key.to_owned()).size("sm").on_click(Msg::Checkpoint(action))
+        ui::button(title.to_owned())
+            .title(title.to_owned())
+            .key(key.to_owned())
+            .size("sm")
+            .on_click(Msg::Checkpoint(action))
     };
     let actions = ui::row()
         .key("actions")
