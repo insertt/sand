@@ -204,8 +204,8 @@ pub const STYLE: &str = r#"
 	text-overflow: ellipsis;
 }
 .sf-overlay.sf[data-role='sand.models'] > .sf-ov-card {
-	width: min(650px, calc(100vw - 32px));
-	border-radius: 18px;
+	width: min(520px, calc(100vw - 32px));
+	border-radius: 14px;
 	padding: 0;
 	overflow: hidden;
 }
@@ -213,11 +213,11 @@ pub const STYLE: &str = r#"
 .sf-row.sf[data-role='sand.models.search'],
 .sf-row.sf[data-role='sand.models.reasoning'] {
 	flex: none;
-	gap: 12px;
-	padding: 0 16px;
-	height: 44px;
+	gap: 10px;
+	padding: 0 14px;
+	height: 36px;
 	color: var(--t2);
-	font: 500 15px/1.3 var(--sans);
+	font: 500 13px/1.3 var(--sans);
 }
 .sf-row.sf[data-role='sand.models.search'] { border-bottom: 1px solid var(--l2); }
 .sf-row.sf[data-role='sand.models.search'] > .sf-text {
@@ -230,12 +230,12 @@ pub const STYLE: &str = r#"
 	border-left: 1px solid var(--t2);
 	padding-left: 1px;
 }
-.sf[data-role='sand.models.list'] { padding: 4px 10px 10px; min-height: 0; overflow-y: auto; }
+.sf[data-role='sand.models.list'] { padding: 4px 8px 6px; min-height: 0; overflow-y: auto; }
 .sf[data-role='sand.models.choice'] {
-	min-height: 34px;
-	padding: 0 12px;
-	border-radius: 9px;
-	font: 500 15px/1.3 var(--sans);
+	min-height: 28px;
+	padding: 0 10px;
+	border-radius: 7px;
+	font: 500 13px/1.3 var(--sans);
 }
 .sf[data-role='sand.models.choice']:hover { background: var(--fill-2); }
 .sf[data-role='sand.models.choice'] > .sf-item-detail {
@@ -243,7 +243,7 @@ pub const STYLE: &str = r#"
 	overflow: hidden;
 	text-overflow: ellipsis;
 	white-space: nowrap;
-	font: 400 14px/1.3 var(--sans);
+	font: 400 12px/1.3 var(--sans);
 	color: var(--t2);
 }
 .sf-row.sf[data-role='sand.models.reasoning'] { position: relative; border-top: 1px solid var(--l2); }
@@ -251,6 +251,7 @@ pub const STYLE: &str = r#"
 .sf[data-role='sand.models.slider'] .sf-slider-value,
 .sf[data-role='sand.models.slider'] .sf-slider-bubble { display: none; }
 .sf[data-role='sand.models.slider'] .sf-slider-track {
+	padding: 6px 8px 12px;
 	border-radius: 999px;
 	background: var(--fill-2);
 	box-shadow: inset 0 0 0 1px var(--l2);
@@ -259,7 +260,7 @@ pub const STYLE: &str = r#"
 .sf[data-role='sand.models.slider'] .sf-slider-fill {
 	top: calc(50% + 3px);
 	transform: translateY(-50%);
-	height: 26px;
+	height: 22px;
 	margin-left: -8px;
 	padding-right: 16px;
 	box-sizing: content-box;
@@ -275,13 +276,13 @@ pub const STYLE: &str = r#"
 	pointer-events: none;
 	background: var(--bg-6);
 	gap: 6px;
-	padding: 4px 9px;
+	padding: 3px 8px;
 	border-radius: 999px;
 	box-shadow: inset 0 0 0 1px var(--l3);
-	font: 500 12px/1 var(--sans);
+	font: 500 11px/1 var(--sans);
 	color: var(--t1);
 }
-.sf-row.sf[data-role='sand.models.level'] > .sf-effort { width: 12px; height: 12px; }
+.sf-row.sf[data-role='sand.models.level'] > .sf-effort { width: 11px; height: 11px; }
 /* The effort: Tern's ring, 13px, leading the model's pill; a click on it
    opens the efforts' panel. Hovered or open, a --l2 halo as omp's. */
 .sf-row.sf[data-role='sand.composer.effort'] {
