@@ -570,6 +570,19 @@ pub const STYLE: &str = r#"
 	text-overflow: ellipsis;
 	font: inherit;
 }
+.sf-row.sf[data-role='sand.composer.pull'] {
+	flex: 0 1 auto;
+	cursor: pointer;
+	gap: 4px;
+	height: 28px;
+	padding: 0 5px;
+	border-radius: 6px;
+	font: 12px/1 var(--sans);
+	white-space: pre;
+	color: var(--t2);
+}
+.sf-row.sf[data-role='sand.composer.pull']:hover { background: var(--fill-2); }
+.sf-row.sf[data-role='sand.composer.pull'] > .sf-icon.sf .ico { width: 12px; height: 12px; }
 /* The branch: a button, as Tern's own git chip, that opens the changes: its
    icon in --t4, its name in --t2, the count of changes in the warning's ink. */
 .sf-row.sf[data-role='sand.composer.branch'] {
@@ -824,6 +837,7 @@ pub enum Msg {
     /// The branch chip: the workspace's changes in a sheet (again, from its
     /// Refresh), and that closed.
     ShowChanges,
+    ReadPull,
     CloseChanges,
     Settings(super::settings::Action),
     /// The cost in the bar: the usage panel, and that closed.
@@ -3780,14 +3794,34 @@ fn branch_chip(git: &Git, tern_review: Option<&str>) -> Node<Msg> {
             ui::text(format!("●{}", git.changes.len())).key("n").role("sand.composer.branch.count").tone("warning"),
         );
     }
+    let check = ui::MenuItem::new("check-pr", "Check GitHub pull request").icon("git-pull-request");
+    let chip = chip.on_menu("check-pr", Msg::ReadPull);
     let Some(link) = tern_review else {
-        return chip.on_click(Msg::ShowChanges).into();
+        return chip.actions(ui::Actions::new().menu(check)).on_click(Msg::ShowChanges).into();
     };
     let here = ui::MenuItem::new("diff-here", "Show the diff in sand").icon("files");
     chip.prop("href", link)
-        .actions(ui::Actions::new().click("open").menu(here))
+        .actions(ui::Actions::new().click("open").menu(here).menu(check))
         .on_menu("diff-here", Msg::ShowChanges)
         .into()
+}
+
+/// Only shown after the user asks GitHub about this checkout.
+fn pull_chip(git: &Git) -> Option<Node<Msg>> {
+    let chip = ui::row().key("pull").role("sand.composer.pull").align("center");
+    Some(match &git.pull {
+        super::pull::State::Idle => return None,
+        super::pull::State::Reading(_) => chip.title("Checking GitHub…").child(ui::spinner().key("loading")).into(),
+        super::pull::State::Ready(pull) => chip
+            .title(pull.title.clone())
+            .prop("href", pull.url.clone())
+            .actions(ui::Actions::new().click("open").menu(ui::MenuItem::new("check-pr", "Refresh pull request")))
+            .on_menu("check-pr", Msg::ReadPull)
+            .child(ui::icon("git-pull-request").key("i"))
+            .child(ui::text(format!("#{}", pull.number)).key("number"))
+            .child(ui::text(pull.ci).key("checks").tone(pull.tone))
+            .into(),
+    })
 }
 
 /// The workspace's changes against `HEAD` in a sheet at the right, a card a
@@ -4676,6 +4710,11 @@ fn bar(t: &Transcript, info: &Info) -> Node<Msg> {
     {
         extras = extras.child(branch_chip(git, info.tern_review.as_deref()));
     }
+    if !(info.tern_chips && info.checkout_shown)
+        && let Some(chip) = info.git.as_ref().and_then(pull_chip)
+    {
+        extras = extras.child(chip);
+    }
     extras = extras.child(sandbox_menu(t, info));
     row = row.child(extras).child(
         ui::button("")
@@ -5091,6 +5130,27 @@ mod tests {
             foot.child_nodes()[0].props()["spans"][0]["t"],
             "$4.32 · 130 requests · 2 active days · longest streak 1 day"
         );
+    }
+
+    #[test]
+    fn the_pull_chip_links_to_github_and_leaves_the_branch_click_alone() {
+        let mut info = info();
+        let git = info.git.as_mut().unwrap();
+        let branch = branch_chip(git, None);
+        assert_eq!(branch.props()["actions"]["menu"][0]["id"], "check-pr");
+        assert!(pull_chip(git).is_none());
+        git.pull = super::super::pull::State::Ready(super::super::pull::Pull {
+            number: 87,
+            title: "Test CI".to_owned(),
+            ci: "CI passed",
+            tone: "success",
+            url: "https://github.com/o/r/pull/87".into(),
+        });
+        let v = view(&Transcript::default(), &Composer::default(), &info);
+        let pr = find(region(&v, 1), "sand.composer.pull").unwrap();
+        assert_eq!(pr.props()["href"], "https://github.com/o/r/pull/87");
+        assert_eq!(pr.props()["actions"]["click"], "open");
+        assert_eq!(pr.child_nodes()[2].props()["text"], "CI passed");
     }
 
     #[test]

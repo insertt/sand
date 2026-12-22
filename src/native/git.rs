@@ -14,6 +14,8 @@ const MAX_FILES: usize = 200;
 pub struct Git {
     /// The branch checked out, or the commit when detached.
     pub branch: String,
+    pub head: String,
+    pub pull: super::pull::State,
     pub upstream: Option<String>,
     pub ahead: u32,
     pub behind: u32,
@@ -184,6 +186,7 @@ fn parse_status(out: &str) -> Git {
             git.changes.push(Change { path: path.to_string(), from: from.map(str::to_string), kind });
         }
     }
+    git.head = oid.clone();
     if git.branch == "(detached)" || git.branch.is_empty() {
         git.branch = oid.chars().take(7).collect();
     }

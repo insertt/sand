@@ -579,7 +579,29 @@ impl Driver {
                 self.t.activity_updated_at = Some(crate::state::now());
             }
             Update::Mcp(mcp) => self.info.mcp = mcp,
-            Update::Git(git) => self.info.git = git,
+            Update::Git(mut git) => {
+                if let (Some(new), Some(old)) = (&mut git, &mut self.info.git)
+                    && old.branch == new.branch
+                    && old.head == new.head
+                    && old.upstream == new.upstream
+                {
+                    new.pull = std::mem::take(&mut old.pull);
+                }
+                self.info.git = git;
+            }
+            Update::Pull(request, result) => {
+                if let Some(git) = &mut self.info.git
+                    && matches!(&git.pull, super::pull::State::Reading(id) if Arc::ptr_eq(id, &request))
+                {
+                    git.pull = match result {
+                        Ok(pull) => super::pull::State::Ready(pull),
+                        Err(message) => {
+                            self.composer.refuse(message, "warning");
+                            super::pull::State::Idle
+                        }
+                    };
+                }
+            }
             // Not of a session left since.
             Update::Context(session, breakdown) if self.session.as_ref() == Some(&session) => {
                 self.t.breakdown_read = if breakdown.is_some() { Reading::Idle } else { Reading::Failed };
@@ -2520,6 +2542,15 @@ impl Driver {
             Msg::RemoveImage(id) => self.composer.images.retain(|i| i.id != id),
             Msg::PreviewImage(image) => self.t.preview = Some(image),
             Msg::ClosePreview => self.t.preview = None,
+            Msg::ReadPull => {
+                let (Some(dir), Some(git)) = (self.workspace.clone(), &mut self.info.git) else { return };
+                if matches!(git.pull, super::pull::State::Reading(_)) {
+                    return;
+                }
+                let request = Arc::new(());
+                git.pull = super::pull::State::Reading(request.clone());
+                self.background(move || Command::Update(Update::Pull(request, super::pull::read(&dir))));
+            }
             Msg::ShowChanges => self.show_changes(),
             Msg::CloseChanges => self.t.changes = None,
             Msg::AccessMenu(open) => self.t.access = open,
@@ -3136,6 +3167,27 @@ mod tests {
         d.session = Some("S".into());
         d.t.turn = Turn::Idle;
         d
+    }
+
+    #[test]
+    fn pull_requests_survive_git_probes_but_never_a_new_commit_or_checkout() {
+        use super::super::pull::State;
+        let mut d = working();
+        let request = Arc::new(());
+        let mut git = git::Git { branch: "main".into(), head: "old".into(), ..Default::default() };
+        d.update(Update::Git(Some(git.clone())));
+        d.info.git.as_mut().unwrap().pull = State::Reading(request.clone());
+        d.update(Update::Git(Some(git.clone())));
+        assert!(matches!(d.info.git.as_ref().unwrap().pull, State::Reading(_)));
+        git.head = "new".into();
+        d.update(Update::Git(Some(git.clone())));
+        assert_eq!(d.info.git.as_ref().unwrap().pull, State::Idle);
+        d.info.git.as_mut().unwrap().pull = State::Reading(Arc::new(()));
+        d.update(Update::Pull(request, Err("stale")));
+        assert!(matches!(d.info.git.as_ref().unwrap().pull, State::Reading(_)));
+        git.branch = "other".into();
+        d.update(Update::Git(Some(git)));
+        assert_eq!(d.info.git.as_ref().unwrap().pull, State::Idle);
     }
 
     fn type_and_send(d: &mut Driver, text: &str) {
