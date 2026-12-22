@@ -2083,16 +2083,16 @@ impl Driver {
                 let sent = self.client().map(|c| c.cancel(&id));
                 self.check(sent);
             }
-            Msg::Answer(approval) => self.answer(approval),
-            Msg::AnswerTool { serial, index } => {
-                // A click can already be in the input queue when the request
-                // is withdrawn or answered in the pane.
+            // A notification or another click may have advanced the queue.
+            Msg::Answer { serial, approval } => {
                 if self.t.permission.as_ref().is_some_and(|p| p.serial == serial) {
-                    self.msg(Msg::AnswerOption(index));
+                    self.answer(approval);
                 }
             }
-            Msg::AnswerOption(index) => {
-                if let Some((id, option)) = self.t.answer_option(index) {
+            Msg::AnswerTool { serial, index } => {
+                if self.t.permission.as_ref().is_some_and(|p| p.serial == serial)
+                    && let Some((id, option)) = self.t.answer_option(index)
+                {
                     let sent = self.client().map(|c| c.permit(id, option.as_deref()));
                     self.check(sent);
                 }
@@ -2381,7 +2381,8 @@ impl Driver {
                     0 => self.answer(Approval::Once),
                     _ => {
                         let index = permission.selected.min(count - 1);
-                        self.msg(Msg::AnswerOption(index))
+                        let serial = permission.serial;
+                        self.msg(Msg::AnswerTool { serial, index })
                     }
                 };
             }
@@ -2567,6 +2568,8 @@ mod tests {
         assert_eq!(d.t.tool("t").unwrap().approval, Some(Approval::Once));
         let next = ask(&mut d, &params);
         d.msg(Msg::AnswerTool { serial, index: 2 });
+        d.msg(Msg::Answer { serial, approval: Approval::Denied });
+        d.msg(Msg::AnswerTool { serial: next, index: usize::MAX });
         assert_eq!(d.t.permission.as_ref().unwrap().serial, next);
         d.msg(Msg::AnswerTool { serial: next, index: 1 });
         assert_eq!(d.t.tool("t").unwrap().approval, Some(Approval::Denied));

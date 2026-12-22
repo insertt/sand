@@ -784,10 +784,12 @@ mod tests {
 
     #[test]
     fn a_native_session_shows_setup_asks_then_chats() {
-        chat_with_approval(after(
-            r#""role":"sand.approval""#,
-            event(json!({"ev": "action", "sf": "s1", "id": "dock.composer.approval.actions.approve", "act": "click"})),
-        ));
+        chat_with_approval(Box::new(|frame| {
+            let suffix = frame.split_once(r#""id":"dock.composer.approval"#)?.1;
+            let serial = suffix.split_once('"')?.0.parse::<u64>().ok()?;
+            let id = format!("dock.composer.approval{serial}.actions.approve0");
+            Some(event(json!({"ev":"action","sf":"s1","id":id,"act":"click"})))
+        }));
     }
 
     #[test]

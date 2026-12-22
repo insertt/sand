@@ -747,11 +747,12 @@ pub enum Msg {
     StopAgent(String),
     /// A click asked for the keys.
     Focus,
-    /// An approval button of the tool waiting for permission.
-    Answer(Approval),
-    /// An option of the waiting permission, by index, from the approval's list.
-    AnswerOption(usize),
-    /// A Tern notification or an action on the asking tool itself.
+    /// Approval buttons on the composer. Never apply them to the next request.
+    Answer {
+        serial: u64,
+        approval: Approval,
+    },
+    /// A specific ACP option from a Tern notification, tool or composer.
     AnswerTool {
         serial: u64,
         index: usize,
@@ -1394,12 +1395,12 @@ enum Block {
 }
 
 /// Whether `entry` is a read that can join a group of reads: not one waiting for permission.
-fn groupable_read<'a>(entry: &'a Entry, permission: Option<&Permission>) -> Option<&'a ToolCall> {
+fn groupable_read<'a>(entry: &'a Entry, asking: Option<&ToolCall>) -> Option<&'a ToolCall> {
     match entry {
         Entry::Tool(tool)
             if tool.kind == "read"
                 && !tool.content.iter().any(|c| matches!(c, ToolContent::Image(_)))
-                && permission.is_none_or(|p| p.tool != tool.id) =>
+                && asking.is_none_or(|p| !std::ptr::eq(p, tool)) =>
         {
             Some(tool)
         }
@@ -1450,6 +1451,9 @@ fn tail() -> Node<Msg> {
 /// is written. Their keys start with `prefix`.
 fn blocks(entries: &[Entry], prefix: &str, live: bool, t: &Transcript) -> Vec<Node<Msg>> {
     let pending = t.permission.as_ref().filter(|p| p.agent == t.viewing);
+    // Switching harnesses keeps the old tool cards. Only the current
+    // provider's indexed tool may ask, even if its id has been used before.
+    let asking = pending.and_then(|p| t.permission_tool(p));
     let mut blocks: Vec<Block> = Vec::new();
     // A reply is being written: until a tool, a message or a notice comes between.
     let mut open = false;
@@ -1472,13 +1476,13 @@ fn blocks(entries: &[Entry], prefix: &str, live: bool, t: &Transcript) -> Vec<No
             Entry::Tool(tool) => {
                 open = false;
                 // Reads in a row share one line, as omp groups them.
-                let reads: Vec<&ToolCall> = entries[i..].iter().map_while(|e| groupable_read(e, pending)).collect();
+                let reads: Vec<&ToolCall> = entries[i..].iter().map_while(|e| groupable_read(e, asking)).collect();
                 if reads.len() > 1 {
                     blocks.push(Block::Node(read_group(key, &reads)));
                     i += reads.len();
                     continue;
                 }
-                let permission = pending.filter(|p| p.tool == tool.id);
+                let permission = pending.filter(|_| asking.is_some_and(|p| std::ptr::eq(p, tool)));
                 blocks.push(Block::Node(tool_node(key, tool, permission, t)));
             }
             Entry::Notice(text) => {
@@ -3115,8 +3119,10 @@ fn approval(t: &Transcript, permission: &Permission) -> Option<Node<Msg>> {
         asked.extend([(" for ", ""), (agent.name.as_str(), "strong")]);
     }
     asked.push(("?", ""));
+    let serial = permission.serial;
+    let key = format!("approval{serial}");
     let mut node = ui::col()
-        .key("approval")
+        .key(key.clone())
         .role("sand.approval")
         .gap("md")
         .child(ui::text(spans(&asked)).key("title").role("omp.approval.title").tone("accent"));
@@ -3133,16 +3139,25 @@ fn approval(t: &Transcript, permission: &Permission) -> Option<Node<Msg>> {
             let label = if option.name.is_empty() { option.kind.replace('_', " ") } else { option.name.clone() };
             ui::item(label).key(format!("o{i}")).role("omp.approval.choice").tone(if deny { "error" } else { "accent" })
         });
+        let prefix = format!("{COMPOSER}.{key}.choices.o");
         node = node.child(
             ui::list()
                 .key("choices")
                 .role("omp.approval.choices")
-                .selected(format!("{COMPOSER}.approval.choices.o{selected}"))
+                .selected(format!("{prefix}{selected}"))
                 .children(items)
-                .on_activate(|item| Msg::AnswerOption(item_index(item))),
+                .on_activate(move |item| {
+                    // Ignore a stale or malformed item instead of picking option zero.
+                    let index = item.strip_prefix(&prefix).and_then(|n| n.parse().ok()).unwrap_or(usize::MAX);
+                    Msg::AnswerTool { serial, index }
+                }),
         );
     }
-    let approve = if permission.options.is_empty() { Msg::Answer(Approval::Once) } else { Msg::AnswerOption(selected) };
+    let approve = if permission.options.is_empty() {
+        Msg::Answer { serial, approval: Approval::Once }
+    } else {
+        Msg::AnswerTool { serial, index: selected }
+    };
     let actions = ui::row()
         .key("actions")
         .role("omp.actions")
@@ -3156,9 +3171,16 @@ fn approval(t: &Transcript, permission: &Permission) -> Option<Node<Msg>> {
                 .variant("danger")
                 .size("sm")
                 .keys(["esc"])
-                .on_click(Msg::Answer(Approval::Denied)),
+                .on_click(Msg::Answer { serial, approval: Approval::Denied }),
         )
-        .child(ui::button("Approve").key("approve").variant("primary").size("sm").keys(["enter"]).on_click(approve));
+        .child(
+            ui::button("Approve")
+                .key(format!("approve{selected}"))
+                .variant("primary")
+                .size("sm")
+                .keys(["enter"])
+                .on_click(approve),
+        );
     Some(node.child(actions).into())
 }
 
@@ -5496,6 +5518,25 @@ mod tests {
     }
 
     #[test]
+    fn only_the_current_providers_tool_can_ask_when_ids_repeat() {
+        let (mut t, now) = (Transcript::default(), Instant::now());
+        let params = |title: &str| {
+            json!({"toolCall": {"toolCallId": "same", "title": title, "kind": "other"},
+            "options": [{"optionId": "y", "kind": "allow_once"}, {"optionId": "n", "kind": "reject_once"}]})
+        };
+        t.ask(json!(1), &params("Old tool"), now);
+        t.answer(Approval::Denied);
+        t.reset_provider();
+        t.ask(json!(1), &params("Current tool"), now);
+        let v = view(&t, &Composer::default(), &info());
+        let tools: Vec<_> = region(&v, 0).iter().filter(|n| n.kind() == "tool").collect();
+        assert_eq!(tools.len(), 2);
+        assert_ne!(tools[0].props()["status"], "ask");
+        assert_eq!(tools[1].props()["status"], "ask");
+        assert_eq!(tools[1].props()["title"], "Current tool");
+    }
+
+    #[test]
     fn a_tool_waiting_for_permission_asks_with_the_agents_labels() {
         let (mut t, now) = (Transcript::default(), Instant::now());
         t.turn = Turn::Working;
@@ -5517,7 +5558,8 @@ mod tests {
         let labels: Vec<&str> = choices.child_nodes().iter().map(|i| i.props()["label"].as_str().unwrap()).collect();
         assert_eq!(labels, ["Allow", "Reject"]);
         assert_eq!(choices.child_nodes()[1].props()["tone"], "error");
-        assert_eq!(choices.props()["selected"], "dock.composer.approval.choices.o0");
+        let serial = t.permission.as_ref().unwrap().serial;
+        assert_eq!(choices.props()["selected"], format!("dock.composer.approval{serial}.choices.o0"));
         let editor = composer.child_nodes().iter().find(|n| n.kind() == "editor").unwrap();
         assert_eq!(editor.props()["placeholder"], "Enter allows · Esc denies");
 
@@ -5525,7 +5567,7 @@ mod tests {
         t.permission.as_mut().unwrap().selected = 1;
         let v = view(&t, &Composer::default(), &info());
         let choices = find(region(&v, 1), "omp.approval.choices").unwrap();
-        assert_eq!(choices.props()["selected"], "dock.composer.approval.choices.o1");
+        assert_eq!(choices.props()["selected"], format!("dock.composer.approval{serial}.choices.o1"));
         assert_eq!(t.answer_option(1), Some((json!(1), Some("n".to_string()))));
         assert!(t.permission.is_none());
     }
