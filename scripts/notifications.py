@@ -30,8 +30,14 @@ def check(path, scene):
         left, _, size, _ = row["rect"]
         if abs(left - x) > 1 or abs(left + size - x - width) > 1:
             raise ValueError(f"{path}: row {left, size} differs from composer {x, width}")
+    # The queue scene also has a context meter across the top edge of
+    # the composer. Its labels need the extra 10px of composer margin.
     for above, below in zip(rows, rows[1:]):
-        check_gap(path, above, below, 10)
+        meter = scene == "queue" and below is rows[-1]
+        if meter and not any(e["visible"] and e["path"].startswith(below["path"] + ">div.sf.sf-meter")
+                             for e in elements):
+            raise ValueError(f"{path}: missing composer context meter")
+        check_gap(path, above, below, 20 if meter else 10)
     if scene == "queue":
         items = [e for e in elements if e["visible"] and e["path"].rpartition(">")[0] == rows[-2]["path"]]
         check_gap(path, items[-2], items[-1], 8)
