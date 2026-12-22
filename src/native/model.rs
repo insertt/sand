@@ -660,6 +660,8 @@ pub struct Transcript {
     /// Follow-ups written while the agent works (or starts), sent in order
     /// as each turn ends; paused after a stop or a failure.
     pub queue: Vec<Prompt>,
+    /// Identifies the current arrangement of the queue and its controls.
+    pub queue_revision: u64,
     pub queue_paused: bool,
     /// Position from the end (a failed forced prompt can still be prepended)
     /// and the original draft, including undo history, pastes and attachments.
@@ -774,6 +776,7 @@ impl Default for Transcript {
             failure: None,
             question: None,
             queue: Vec::new(),
+            queue_revision: 0,
             queue_paused: false,
             queue_edit: None,
             hidden: false,
@@ -1082,6 +1085,12 @@ impl ToolCall {
 }
 
 impl Transcript {
+    /// A row index means something different after an insert, move or removal.
+    pub fn queue_mut(&mut self) -> &mut Vec<Prompt> {
+        self.queue_revision += 1;
+        &mut self.queue
+    }
+
     /// Tool identifiers and pending permissions belong to a single connection.
     pub fn reset_provider(&mut self) {
         self.stop_agents(Instant::now());

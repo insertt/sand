@@ -735,6 +735,18 @@ const EFFORT: &str = "dock.composer.bar.model.effort";
 const CONTEXT: usize = 3;
 
 #[derive(Clone, Debug, PartialEq)]
+pub enum QueueAction {
+    Edit(usize),
+    Move(usize, isize),
+    Save,
+    Cancel,
+    Remove(usize),
+    Force(usize),
+    Continue,
+    Discard,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub enum Msg {
     /// Tern (or Carly) submits text through the composer.
     Send(String),
@@ -789,15 +801,8 @@ pub enum Msg {
         len: usize,
     },
     Undo,
-    /// A queued follow-up taken back, or sent at once (stopping the turn).
-    EditQueued(usize),
-    MoveQueued(usize, isize),
-    SaveQueued,
-    CancelQueued,
-    Unqueue(usize),
-    ForceQueued(usize),
-    QueueContinue,
-    QueueDiscard,
+    /// Action against the queue revision visible when the button was drawn.
+    Queue(u64, QueueAction),
     DismissNotes,
     /// Dismiss the alert above the composer.
     DismissAlert,
@@ -2492,7 +2497,7 @@ fn dock(t: &Transcript, composer: &Composer, info: &Info) -> Vec<Node<Msg>> {
         let number = t.queue.len().saturating_sub(*from_end) + 1;
         nodes.push(
             ui::row()
-                .key("editing")
+                .key(format!("editing{}", t.queue_revision))
                 .role("sand.queue.editing")
                 .gap("sm")
                 .align("center")
@@ -2503,7 +2508,7 @@ fn dock(t: &Transcript, composer: &Composer, info: &Info) -> Vec<Node<Msg>> {
                         .variant("quiet")
                         .size("sm")
                         .title("Restore the original message (Esc)")
-                        .on_click(Msg::CancelQueued),
+                        .on_click(Msg::Queue(t.queue_revision, QueueAction::Cancel)),
                 )
                 .child(
                     ui::button("Save")
@@ -2511,7 +2516,7 @@ fn dock(t: &Transcript, composer: &Composer, info: &Info) -> Vec<Node<Msg>> {
                         .variant("primary")
                         .size("sm")
                         .title("Update the queued message (Enter)")
-                        .on_click(Msg::SaveQueued),
+                        .on_click(Msg::Queue(t.queue_revision, QueueAction::Save)),
                 )
                 .into(),
         );
@@ -2720,7 +2725,7 @@ fn queue(t: &Transcript) -> Node<Msg> {
         // As omp's queue: an arrow into the composer, the line cut to fit, and
         // on the first row how many wait.
         let mut row = ui::row()
-            .key(i)
+            .key(format!("q{}-{i}", t.queue_revision))
             .role("omp.queue.item")
             .gap("sm")
             .align("center")
@@ -2735,7 +2740,7 @@ fn queue(t: &Transcript) -> Node<Msg> {
                 .variant("quiet")
                 .size("sm")
                 .title(title.to_owned())
-                .on_click(Msg::MoveQueued(i, step))
+                .on_click(Msg::Queue(t.queue_revision, QueueAction::Move(i, step)))
         };
         if i > 0 {
             row = row.child(move_button("↑", "Move earlier", -1));
@@ -2750,7 +2755,7 @@ fn queue(t: &Transcript) -> Node<Msg> {
                 .title("Edit follow-up")
                 .variant("quiet")
                 .size("sm")
-                .on_click(Msg::EditQueued(i)),
+                .on_click(Msg::Queue(t.queue_revision, QueueAction::Edit(i))),
         );
         col = col.child(
             row.child(
@@ -2760,25 +2765,40 @@ fn queue(t: &Transcript) -> Node<Msg> {
                     .size("sm")
                     .icon("send")
                     .title("Stop the current turn and send this now (Ctrl+Enter sends the draft now)")
-                    .on_click(Msg::ForceQueued(i)),
+                    .on_click(Msg::Queue(t.queue_revision, QueueAction::Force(i))),
             )
             .child(
-                ui::button("✕").key("drop").variant("quiet").size("sm").title("Take back").on_click(Msg::Unqueue(i)),
+                ui::button("✕")
+                    .key("drop")
+                    .variant("quiet")
+                    .size("sm")
+                    .title("Take back")
+                    .on_click(Msg::Queue(t.queue_revision, QueueAction::Remove(i))),
             ),
         );
     }
     if t.queue_paused {
         col = col.child(
             ui::row()
-                .key("paused")
+                .key(format!("paused{}", t.queue_revision))
                 .role("sand.queue.paused")
                 .gap("sm")
                 .align("center")
                 .child(ui::text(spans(&[("Queue paused after the turn stopped", "warning")])).key("t").grow(1.0))
                 .child(
-                    ui::button("Continue queue").key("go").variant("primary").size("sm").on_click(Msg::QueueContinue),
+                    ui::button("Continue queue")
+                        .key("go")
+                        .variant("primary")
+                        .size("sm")
+                        .on_click(Msg::Queue(t.queue_revision, QueueAction::Continue)),
                 )
-                .child(ui::button("Discard").key("drop").variant("quiet").size("sm").on_click(Msg::QueueDiscard)),
+                .child(
+                    ui::button("Discard")
+                        .key("drop")
+                        .variant("quiet")
+                        .size("sm")
+                        .on_click(Msg::Queue(t.queue_revision, QueueAction::Discard)),
+                ),
         );
     }
     col.into()

@@ -33,7 +33,7 @@ use super::models::{Model, Preferences, Row, Tab};
 use super::prompts;
 use super::servers;
 use super::settings::{Action, Dialog};
-use super::view::{Completion, EDITOR, Info, Msg, STYLE, completions, view};
+use super::view::{Completion, EDITOR, Info, Msg, QueueAction, STYLE, completions, view};
 use super::{ChatSpec, Command, ConfirmAnswer, Mounts, Update};
 use crate::log::Line;
 use crate::network::{Answered, Asked, Outcome};
@@ -122,6 +122,8 @@ pub struct Driver {
     mounts: Vec<PathBuf>,
     /// Images pasted so far, for their ids.
     pasted_count: u64,
+    /// An asynchronous clipboard read belongs to the draft that requested it.
+    clipboard_target: Arc<()>,
     images: super::images::Loader,
     /// A message forced past the running turn: sent once its stop is confirmed.
     forced: Option<Prompt>,
@@ -228,6 +230,7 @@ impl Driver {
             sandbox_files: None,
             mounts: Vec::new(),
             pasted_count: 0,
+            clipboard_target: Arc::new(()),
             images: Default::default(),
             forced: None,
             can_resume: false,
@@ -1107,7 +1110,7 @@ impl Driver {
                 self.t.turn_ended(None, &Value::Null, now);
                 // A forced message waits at the head of the paused queue.
                 if let Some(prompt) = self.forced.take() {
-                    self.t.queue.insert(0, prompt);
+                    self.t.queue_mut().insert(0, prompt);
                 }
                 self.pause_queue();
                 if self.t.next_model.is_some() {
@@ -1148,7 +1151,7 @@ impl Driver {
             Turn::Working => {
                 // A second force while the first waits: the first goes back to the queue's head.
                 if let Some(earlier) = self.forced.replace(prompt) {
-                    self.t.queue.insert(0, earlier);
+                    self.t.queue_mut().insert(0, earlier);
                 }
                 if let Some(session) = self.session.clone() {
                     self.cancel_own_asks();
@@ -1157,7 +1160,7 @@ impl Driver {
                 }
             }
             // Nothing runs to stop: it waits at the head of the queue.
-            Turn::Setup | Turn::Starting => self.t.queue.insert(0, prompt),
+            Turn::Setup | Turn::Starting => self.t.queue_mut().insert(0, prompt),
             Turn::Exited => {}
         }
     }
@@ -1299,11 +1302,56 @@ impl Driver {
         self.flush_queue();
     }
 
+    /// Don't redirect a queued click after the previous turn finished and
+    /// changed the order, or after a different edit was opened.
+    fn queue_action(&mut self, revision: u64, action: QueueAction) {
+        if revision != self.t.queue_revision
+            || matches!(action, QueueAction::Save | QueueAction::Cancel) != self.t.queue_edit.is_some()
+        {
+            return;
+        }
+        match action {
+            QueueAction::Edit(index) => self.edit_queued(index),
+            QueueAction::Save => self.finish_queue_edit(true),
+            QueueAction::Cancel => self.finish_queue_edit(false),
+            QueueAction::Move(index, step) => {
+                let len = self.t.queue.len();
+                if index < len
+                    && let Some(to) = index.checked_add_signed(step).filter(|to| *to < len)
+                {
+                    self.t.queue_mut().swap(index, to);
+                }
+            }
+            QueueAction::Remove(index) => {
+                if index < self.t.queue.len() {
+                    self.t.queue_mut().remove(index);
+                }
+                self.t.queue_paused &= !self.t.queue.is_empty();
+            }
+            QueueAction::Force(index) => {
+                if index < self.t.queue.len() {
+                    let prompt = self.t.queue_mut().remove(index);
+                    self.force(prompt);
+                }
+            }
+            QueueAction::Continue => {
+                self.t.queue_paused = false;
+                self.flush_queue();
+            }
+            QueueAction::Discard => {
+                self.t.queue_mut().clear();
+                self.t.queue_paused = false;
+            }
+        }
+    }
+
     /// Park the entire composer while editing. Keep the original in the queue
     /// until Save so that Escape never has to reconstruct it.
     fn edit_queued(&mut self, index: usize) {
         let Some(prompt) = self.t.queue.get(index) else { return };
         let draft = std::mem::take(&mut self.composer);
+        self.clipboard_target = Arc::new(());
+        self.t.queue_revision += 1;
         self.t.queue_edit = Some((self.t.queue.len() - index, Box::new(draft)));
         self.composer.set(&prompt.text);
         self.composer.images.clone_from(&prompt.images);
@@ -1329,6 +1377,8 @@ impl Driver {
             prompt.images = std::mem::take(&mut self.composer.images);
         }
         if let Some((_, draft)) = self.t.queue_edit.take() {
+            self.clipboard_target = Arc::new(());
+            self.t.queue_revision += 1;
             self.composer = *draft;
         }
         self.flush_queue();
@@ -1339,7 +1389,7 @@ impl Driver {
         if self.t.turn != Turn::Idle || self.t.queue_paused || self.t.queue.is_empty() || self.t.queue_edit.is_some() {
             return;
         }
-        let prompt = self.t.queue.remove(0);
+        let prompt = self.t.queue_mut().remove(0);
         self.prompt(prompt);
     }
 
@@ -1744,7 +1794,7 @@ impl Driver {
                 true
             }
             Turn::Idle | Turn::Setup | Turn::Starting | Turn::Working if self.t.queue.len() < QUEUE => {
-                self.t.queue.push(prompt);
+                self.t.queue_mut().push(prompt);
                 self.flush_queue();
                 true
             }
@@ -1817,6 +1867,7 @@ impl Driver {
 
     /// Keeps a draft sent for ↑, here and in the sandbox's file of them.
     fn keep_sent(&mut self, draft: &str) {
+        self.clipboard_target = Arc::new(());
         let sent = self.composer.sent_of(draft);
         if self.composer.record(sent.clone())
             && let Some(path) = &self.info.prompts
@@ -1831,8 +1882,10 @@ impl Driver {
     /// comes as a key.
     fn paste_clipboard(&mut self) {
         let (tx, waker) = (self.commands.clone(), self.waker.clone());
+        let target = Arc::downgrade(&self.clipboard_target);
         thread::spawn(move || {
-            let _ = tx.send(Command::Pasted(super::clipboard::read()));
+            let result = Command::Pasted(super::clipboard::read());
+            let _ = tx.send(Command::Scoped(target, Box::new(result)));
             if let Some(waker) = &waker {
                 waker.wake();
             }
@@ -2181,18 +2234,7 @@ impl Driver {
             }
             return;
         }
-        if self.t.queue_edit.is_some()
-            && matches!(
-                msg,
-                Msg::Send(_)
-                    | Msg::EditQueued(_)
-                    | Msg::Unqueue(_)
-                    | Msg::ForceQueued(_)
-                    | Msg::QueueContinue
-                    | Msg::QueueDiscard
-                    | Msg::MoveQueued(..)
-            )
-        {
+        if self.t.queue_edit.is_some() && matches!(msg, Msg::Send(_)) {
             return;
         }
         // Tern runs the panel's `outside` only for presses outside the
@@ -2276,37 +2318,7 @@ impl Driver {
             Msg::ClosePicker => self.t.picker = None,
             Msg::Edit { from, to, text, cursor, len } => self.composer.edit(from, to, &text, cursor, len),
             Msg::Undo => self.composer.undo(),
-            Msg::EditQueued(index) => self.edit_queued(index),
-            Msg::SaveQueued => self.finish_queue_edit(true),
-            Msg::CancelQueued => self.finish_queue_edit(false),
-            Msg::MoveQueued(index, step) => {
-                let len = self.t.queue.len();
-                if index < len
-                    && let Some(to) = index.checked_add_signed(step).filter(|to| *to < len)
-                {
-                    self.t.queue.swap(index, to);
-                }
-            }
-            Msg::Unqueue(index) => {
-                if index < self.t.queue.len() {
-                    self.t.queue.remove(index);
-                }
-                self.t.queue_paused &= !self.t.queue.is_empty();
-            }
-            Msg::ForceQueued(index) => {
-                if index < self.t.queue.len() {
-                    let prompt = self.t.queue.remove(index);
-                    self.force(prompt);
-                }
-            }
-            Msg::QueueContinue => {
-                self.t.queue_paused = false;
-                self.flush_queue();
-            }
-            Msg::QueueDiscard => {
-                self.t.queue.clear();
-                self.t.queue_paused = false;
-            }
+            Msg::Queue(revision, action) => self.queue_action(revision, action),
             Msg::DismissNotes => self.t.notes.clear(),
             Msg::DismissAlert => self.composer.dismiss_alert(),
             Msg::DismissFailure if self.t.turn == Turn::Exited => self.quit(),
@@ -2962,9 +2974,54 @@ mod tests {
         d.key(&paste);
         d.key(&Key::named("enter"));
         assert_eq!(d.composer.draft, "[Pasted text #2 +3 lines]");
-        d.msg(Msg::Unqueue(0));
+        d.msg(Msg::Queue(d.t.queue_revision, QueueAction::Remove(0)));
         d.msg(Msg::Send(d.composer.draft.clone()));
         assert_eq!(d.t.queue.last().map(|p| p.text.as_str()), Some("one\ntwo\nthree\nfour"));
+    }
+
+    #[test]
+    fn stale_queue_buttons_do_not_act_on_the_next_message() {
+        let mut d = working();
+        for message in ["start", "first", "second", "third"] {
+            type_and_send(&mut d, message);
+        }
+        let revision = d.t.queue_revision;
+        end_turn(&mut d, "end_turn");
+        for action in [QueueAction::Edit(0), QueueAction::Move(0, 1), QueueAction::Force(0), QueueAction::Remove(0)] {
+            d.msg(Msg::Queue(revision, action));
+        }
+        assert_eq!(d.t.queue, [Prompt::text("second"), Prompt::text("third")]);
+        assert!(d.t.queue_edit.is_none() && d.forced.is_none());
+        d.msg(Msg::Queue(d.t.queue_revision, QueueAction::Edit(0)));
+        let old_save = Msg::Queue(d.t.queue_revision, QueueAction::Save);
+        d.key(&Key::named("escape"));
+        d.msg(Msg::Queue(d.t.queue_revision, QueueAction::Edit(1)));
+        d.msg(old_save);
+        assert!(d.t.queue_edit.is_some());
+        assert_eq!(d.composer.draft, "third");
+    }
+
+    #[test]
+    fn a_delayed_clipboard_read_cannot_cross_between_draft_and_queue() {
+        let delayed = |d: &Driver| {
+            Command::Scoped(
+                Arc::downgrade(&d.clipboard_target),
+                Box::new(Command::Pasted(Ok(Clip::Image(vec![3], "image/png")))),
+            )
+        };
+        let mut d = working();
+        type_and_send(&mut d, "start");
+        type_and_send(&mut d, "queued");
+        let from_draft = delayed(&d);
+        d.msg(Msg::Queue(d.t.queue_revision, QueueAction::Edit(0)));
+        d.command(from_draft);
+        assert!(d.composer.images.is_empty());
+        let from_edit = delayed(&d);
+        d.key(&Key::named("escape"));
+        d.command(from_edit);
+        assert!(d.composer.images.is_empty());
+        d.command(delayed(&d));
+        assert_eq!(d.composer.images.len(), 1);
     }
 
     #[test]
@@ -2975,17 +3032,17 @@ mod tests {
         type_and_send(&mut d, "later");
         d.command(Command::Pasted(Ok(Clip::Image(vec![1], "image/png"))));
         type_and_send(&mut d, "check");
-        d.msg(Msg::MoveQueued(1, -1));
-        d.msg(Msg::MoveQueued(0, -1));
+        d.msg(Msg::Queue(d.t.queue_revision, QueueAction::Move(1, -1)));
+        d.msg(Msg::Queue(d.t.queue_revision, QueueAction::Move(0, -1)));
         assert_eq!(d.t.queue[0].text, "check");
         d.composer.paste("one\ntwo\nthree\nfour");
         d.command(Command::Pasted(Ok(Clip::Image(vec![2], "image/png"))));
-        d.msg(Msg::EditQueued(0));
+        d.msg(Msg::Queue(d.t.queue_revision, QueueAction::Edit(0)));
         assert_eq!(d.composer.images[0].id, 1);
         d.composer.insert(" again");
         end_turn(&mut d, "end_turn");
         assert_eq!(d.t.turn, Turn::Idle);
-        d.msg(Msg::QueueDiscard);
+        d.msg(Msg::Queue(d.t.queue_revision, QueueAction::Discard));
         d.msg(Msg::Send("accidental".into()));
         d.key(&Key::named("enter"));
         assert!(
@@ -3002,18 +3059,18 @@ mod tests {
         type_and_send(&mut d, "start");
         type_and_send(&mut d, "queued");
         d.composer.set("draft");
-        d.msg(Msg::EditQueued(0));
+        d.msg(Msg::Queue(d.t.queue_revision, QueueAction::Edit(0)));
         d.composer.take();
-        d.msg(Msg::SaveQueued);
+        d.msg(Msg::Queue(d.t.queue_revision, QueueAction::Save));
         assert!(d.composer.alert().is_some());
         end_turn(&mut d, "cancelled");
         d.key(&Key::named("escape"));
         assert_eq!(d.composer.draft, "draft");
         assert_eq!(d.t.queue, [Prompt::text("queued")]);
         assert!(d.t.queue_paused);
-        d.msg(Msg::EditQueued(0));
+        d.msg(Msg::Queue(d.t.queue_revision, QueueAction::Edit(0)));
         d.composer.insert(" edited");
-        d.msg(Msg::SaveQueued);
+        d.msg(Msg::Queue(d.t.queue_revision, QueueAction::Save));
         assert_eq!(d.t.queue, [Prompt::text("queued edited")]);
         assert!(d.t.queue_paused);
     }
@@ -3035,7 +3092,7 @@ mod tests {
         d.msg(Msg::Stop);
         end_turn(&mut d, "cancelled");
         assert!(d.t.queue_paused && d.t.turn == Turn::Idle && d.t.queue.len() == 1);
-        d.msg(Msg::QueueContinue);
+        d.msg(Msg::Queue(d.t.queue_revision, QueueAction::Continue));
         assert!(d.t.queue.is_empty() && d.t.turn == Turn::Working);
 
         // At most eight wait; the ninth stays in the composer.
@@ -3044,9 +3101,9 @@ mod tests {
         }
         type_and_send(&mut d, "one too many");
         assert_eq!((d.t.queue.len(), d.composer.draft.as_str()), (QUEUE, "one too many"));
-        d.msg(Msg::Unqueue(0));
+        d.msg(Msg::Queue(d.t.queue_revision, QueueAction::Remove(0)));
         assert_eq!(d.t.queue[0].text, "q1");
-        d.msg(Msg::QueueDiscard);
+        d.msg(Msg::Queue(d.t.queue_revision, QueueAction::Discard));
         assert!(d.t.queue.is_empty());
     }
 
@@ -3538,7 +3595,7 @@ mod tests {
         type_and_send(&mut d, "later");
         type_and_send(&mut d, "urgent");
         // The queued "urgent" is sent now: the turn stops, and it goes once the stop is confirmed.
-        d.msg(Msg::ForceQueued(1));
+        d.msg(Msg::Queue(d.t.queue_revision, QueueAction::Force(1)));
         assert_eq!(d.forced, Some(Prompt::text("urgent")));
         assert_eq!(d.t.queue, [Prompt::text("later")]);
         end_turn(&mut d, "cancelled");
