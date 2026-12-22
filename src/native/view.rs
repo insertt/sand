@@ -691,6 +691,8 @@ pub const STYLE: &str = r#"
 .sf[data-role='sand.header.wordmark'] { font: 700 36px/1.05 var(--sans); color: var(--t1); letter-spacing: -0.02em; }
 .sf[data-role='sand.header.version'] { font: 12px/1.4 var(--sans); color: var(--t3); }
 .sf-col[data-role='sand.header'] .sf[data-role='agent.where'] { font: 12.5px/1.4 var(--sans); }
+/* The keys under them: centered too, where Tern's omp sheet left-aligns the line in its box. */
+.sf[data-role='omp.welcome.tip'] { align-self: center; margin-inline: auto !important; text-align: center; }
 /* The welcome card's session buttons: centered as the header, roomier than a small button. */
 .sf[data-role='agent.starters'] { gap: 10px !important; justify-content: center; }
 .sf[data-role='agent.starters'] > .sf-button {
