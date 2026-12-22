@@ -1063,18 +1063,41 @@ pub fn run(args: RunArgs, dirs: &Dirs, config: &Config) -> Result<i32> {
 /// host's saved sandbox record supplies paths for the new process.
 pub fn open(id: Option<&str>, dirs: &Dirs, config: &Config) -> Result<i32> {
     let sessions = transcript::discover(dirs, config);
-    let found = match id {
-        Some(id) if !id.trim().is_empty() => transcript::pick(&sessions, id, None)?,
+    let (found, args) = match id {
+        Some(id) if !id.trim().is_empty() => {
+            let found = transcript::pick(&sessions, id, None)?;
+            (found, reopen_target(found, dirs)?)
+        }
         Some(_) => bail!("give a conversation id from `sand sessions`"),
         None => {
             let here = dunce::canonicalize(env::current_dir()?)?;
             let here = container_path(&here.to_string_lossy());
-            sessions
-                .iter()
-                .find(|s| s.sandbox.is_some() && s.cwd.as_deref() == Some(&here))
-                .context("no saved sandbox session in the current directory")?
+            // A sandbox removed outside sand can still have a saved record.
+            // If sbx needs sign-in, let normal setup handle it.
+            let live = Sbx::prepared(false).list().ok();
+            latest_reopen(&sessions, &here, dirs, live.as_deref())
+                .context("no conversation to reopen in this directory. Use --from to continue from saved history")?
         }
     };
+    run_inner(args, dirs, config, None, Some(found.clone()))
+}
+
+fn latest_reopen<'a>(
+    sessions: &'a [transcript::Session],
+    cwd: &str,
+    dirs: &Dirs,
+    live: Option<&[String]>,
+) -> Option<(&'a transcript::Session, RunArgs)> {
+    sessions.iter().find_map(|s| {
+        let sandbox = s.sandbox.as_ref()?;
+        if s.cwd.as_deref() != Some(cwd) || live.is_some_and(|names| !names.contains(sandbox)) {
+            return None;
+        }
+        Some((s, reopen_target(s, dirs).ok()?))
+    })
+}
+
+fn reopen_target(found: &transcript::Session, dirs: &Dirs) -> Result<RunArgs> {
     let name = found
         .sandbox
         .as_deref()
@@ -1082,11 +1105,13 @@ pub fn open(id: Option<&str>, dirs: &Dirs, config: &Config) -> Result<i32> {
     validate_name(name)?;
     let saved = state::load(dirs, name)?
         .with_context(|| format!("no sandbox record for '{name}'. Use --from to continue from its history"))?;
-    let args = reopen_args(found, &saved)?;
-    run_inner(args, dirs, config, None, Some(found.clone()))
+    reopen_args(found, &saved)
 }
 
 pub(crate) fn reopen_args(found: &transcript::Session, saved: &SandboxState) -> Result<RunArgs> {
+    if found.origin.is_some() {
+        bail!("this conversation used a terminal or legacy handoff. Use --from to continue from its history");
+    }
     let primary = saved.mounts.primary.as_ref().context("the sandbox has no primary workspace")?;
     let cwd = container_path(&primary.path.to_string_lossy());
     if found.sandbox.as_ref() != Some(&saved.name)
@@ -1218,7 +1243,10 @@ fn run_inner(
         None => sbx.exists(&req.name)?,
     };
     let mut current = state::load(dirs, &req.name)?;
-    if (exact || target.is_some()) && args.resume && !exists {
+    if exact && !exists {
+        bail!("sandbox '{}' no longer exists. Use --from to continue from its history", req.name);
+    }
+    if target.is_some() && args.resume && !exists {
         bail!("sandbox '{}' no longer exists. Retry to set it up", req.name);
     }
     if !exists && current.is_some() {
@@ -2431,6 +2459,19 @@ mod tests {
         assert_eq!(args.targets, ["codex", "/project one:ro"]);
         assert!(args.native && args.resume);
         assert_eq!(args.name.as_deref(), Some("project-one"));
+        let tmp = tempfile::tempdir().unwrap();
+        let dirs = Dirs { data: tmp.path().into(), home: tmp.path().into(), config_file: tmp.path().join("c.toml") };
+        state::save(&dirs, &saved).unwrap();
+        let mut stale = found.clone();
+        stale.sandbox = Some("deleted".into());
+        let mut handoff = found.clone();
+        handoff.origin = Some("terminal-handoff".into());
+        assert!(reopen_args(&handoff, &saved).unwrap_err().to_string().contains("--from"));
+        let sessions = [stale, handoff, found.clone()];
+        let (last, _) = latest_reopen(&sessions, "/project one", &dirs, None).unwrap();
+        assert_eq!(last, &found);
+        assert!(latest_reopen(&sessions, "/project one", &dirs, Some(&[])).is_none());
+        assert!(latest_reopen(&sessions, "/elsewhere", &dirs, None).is_none());
         found.cwd = Some("/another".into());
         assert!(reopen_args(&found, &saved).is_err());
         found.cwd = Some("/project one".into());
