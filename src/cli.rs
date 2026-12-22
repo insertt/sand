@@ -19,6 +19,7 @@ Examples:
   sand claude --shell                        set the sandbox up and open a shell in it
   sand claude --from codex                   continue this directory's last Codex session in Claude Code
   sand sessions                              sessions of this directory that --from can continue
+  sand open 0199a3f2                         reopen a conversation in its sandbox in Tern
   sand claude --worktree                     another session, in its own git worktree
   sand claude --worktree=fix-login           …on branch fix-login, or carrying on in its worktree
   sand worktree ls                           worktrees of this directory's sandbox
@@ -69,6 +70,15 @@ pub enum Command {
     Status(StatusArgs),
     /// List the sessions of a directory, of any harness, that `--from` can continue
     Sessions(SessionsArgs),
+    /// Reopen a saved conversation in its original sandbox in Tern
+    Open {
+        /// ID or HARNESS:ID from sand sessions (a unique prefix works)
+        #[arg(required_unless_present = "last")]
+        id: Option<String>,
+        /// The latest sandbox conversation in the current project
+        #[arg(long, conflicts_with = "id")]
+        last: bool,
+    },
     /// Allow a sandbox network access to hosts its policy blocked
     Allow(AllowArgs),
     /// Mount directories into an existing sandbox, also while a session runs
@@ -407,6 +417,10 @@ mod tests {
         let a = run(&["claude", ".", "--", "--continue", "fix it"]);
         assert_eq!(a.targets, ["claude", "."]);
         assert_eq!(a.agent_args, ["--continue", "fix it"]);
+        assert!(Cli::try_parse_from(["sand", "open"]).is_err());
+        assert!(Cli::try_parse_from(["sand", "open", "--last", "abc"]).is_err());
+        assert!(Cli::try_parse_from(["sand", "open", "--last"]).is_ok());
+        assert!(Cli::try_parse_from(["sand", "open", "claude:abc"]).is_ok());
         let a = run(&["claude", "--from", "codex:0199ab", "--native"]);
         assert_eq!(a.from.as_deref(), Some("codex:0199ab"));
         let cli = Cli::try_parse_from(["sand", "sessions", "codex", "--all"]).unwrap();

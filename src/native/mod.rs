@@ -161,6 +161,8 @@ pub struct ChatSpec {
     /// Start provider-specific services only once the connection is committed.
     pub activate: Box<dyn FnOnce() -> crate::session::Services + Send>,
     pub from: Option<crate::transcript::Session>,
+    /// `sand open` must resume this session or stop without creating a new one.
+    pub exact: bool,
     /// The sessions of the other harnesses, for the session picker.
     pub others: Option<Others>,
 }

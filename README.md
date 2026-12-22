@@ -158,6 +158,17 @@ removed; otherwise it is kept until you run `sand worktree rm NAME`. Open the
 sandbox on the repository's top directory. `--worktree` does not work with
 `--acp` or Tern's agent chat.
 
+### Reopening a conversation in Tern
+
+Run `sand open 0199a3f2` from any directory with a unique ID prefix from
+`sand sessions --all`. To reopen the latest eligible sandbox conversation in this
+directory, run `sand open --last`. Sand follows harness switches and asks
+the original agent to resume the conversation in its existing sandbox. This
+requires a native Tern pane, a saved primary workspace matching the session,
+and an agent that supports resuming. For legacy or terminal handoffs and
+conversations whose sandbox is gone, use `--from`
+to continue from the transcript.
+
 ### Continuing a session in another harness
 
 ```console
