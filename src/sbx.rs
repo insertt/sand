@@ -77,6 +77,11 @@ impl Sbx {
         Self { bin: OsString::from(bin), interactive: false }
     }
 
+    /// The CLI that owns the session, also used to attach in another terminal.
+    pub fn program(&self) -> &std::ffi::OsStr {
+        &self.bin
+    }
+
     /// Handle pending sbx restarts and expired logins before running a command.
     pub fn connect(interactive: bool) -> Result<Self> {
         Ok(Self::connect_listing(interactive)?.0)

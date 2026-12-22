@@ -64,6 +64,22 @@ fn run_tern(bin: &OsString, args: &[&str]) -> Result<String, String> {
     }
 }
 
+/// Tern quotes the words after `--` for the user's shell. The work directory
+/// is inside the sandbox (a worktree, for example), not Tern's host-side cwd.
+pub fn sandbox_shell(tern: &Tern, pane: &str, sbx: &crate::sbx::Sbx, sandbox: &str, cwd: &str) -> Result<(), String> {
+    let path = std::path::Path::new(sbx.program());
+    // Tern can start in a different host directory. Keep a relative SAND_SBX
+    // path pointing at the CLI we started with, and leave bare names on PATH.
+    let path = if path.components().count() > 1 {
+        std::path::absolute(path).map_err(|e| e.to_string())?
+    } else {
+        path.to_owned()
+    };
+    let bin = path.to_str().ok_or("Tern needs a UTF-8 path to sbx")?;
+    tern(&["split", pane, "right", "--", bin, "exec", "-it", "--workdir", cwd, sandbox, "bash", "-l"])?;
+    Ok(())
+}
+
 /// One block of the window, as `tern ls --json` lists it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Pane {
@@ -966,6 +982,33 @@ fn run_toggle(stop: &AtomicBool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sandbox_shell_passes_the_active_workspace_as_one_word() {
+        let sbx = crate::sbx::Sbx::with_bin("custom-sbx");
+        let tern: Tern = Box::new(|args| {
+            assert_eq!(
+                args,
+                [
+                    "split",
+                    "17",
+                    "right",
+                    "--",
+                    "custom-sbx",
+                    "exec",
+                    "-it",
+                    "--workdir",
+                    "/work/June's build $(touch x)",
+                    "codex-123",
+                    "bash",
+                    "-l"
+                ]
+            );
+            Err("dock the pane first".into())
+        });
+        let result = sandbox_shell(&tern, "17", &sbx, "codex-123", "/work/June's build $(touch x)");
+        assert_eq!(result, Err("dock the pane first".into()));
+    }
 
     #[test]
     fn plugins_from_1_4_open_the_changes_beside() {
