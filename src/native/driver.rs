@@ -1304,9 +1304,11 @@ impl Driver {
                     return;
                 };
                 self.t.picker = Some(SessionPicker { all: true, loading: true, ..SessionPicker::default() });
+                let open = self.open_key();
                 self.background(move || {
                     let sessions = others.finder.sessions();
-                    let eligible = eligible_splits(&sessions, &dirs, Sbx::prepared(false).list().ok().as_deref());
+                    let eligible =
+                        eligible_splits(&sessions, &dirs, open.as_deref(), Sbx::prepared(false).list().ok().as_deref());
                     let rows = sessions
                         .into_iter()
                         .filter(|s| eligible.contains(&s.key()))
@@ -1475,14 +1477,21 @@ impl Driver {
         self.check(sent);
     }
 
+    /// The session open here, as a transcript's key names it.
+    fn open_key(&self) -> Option<String> {
+        Some(format!("{}:{}", self.info.harness, self.session.as_deref()?))
+    }
+
     /// Looks for the other harnesses' sessions, off the surface's thread.
     fn discover(&self, rows: Vec<SessionEntry>) {
         let Some(others) = self.others.clone() else { return };
-        let dirs = self.info.dirs.clone();
+        let (dirs, open) = (self.info.dirs.clone(), self.open_key());
         self.background(move || {
             let sessions = others.finder.sessions();
             let eligible = dirs
-                .map(|dirs| eligible_splits(&sessions, &dirs, Sbx::prepared(false).list().ok().as_deref()))
+                .map(|dirs| {
+                    eligible_splits(&sessions, &dirs, open.as_deref(), Sbx::prepared(false).list().ok().as_deref())
+                })
                 .unwrap_or_default();
             Command::Discovered(rows, sessions, eligible)
         });
@@ -2586,10 +2595,12 @@ fn stage_before(
 }
 
 /// Both pickers only offer a split when `sand open` can use the original
-/// workspace. Read one host record per sandbox, off the rendering thread.
+/// workspace, and never for the session `open` here: two agents would write to
+/// it. Read one host record per sandbox, off the rendering thread.
 fn eligible_splits(
     sessions: &[History],
     dirs: &crate::paths::Dirs,
+    open: Option<&str>,
     live: Option<&[String]>,
 ) -> std::collections::HashSet<String> {
     let mut records = std::collections::HashMap::new();
@@ -2597,7 +2608,7 @@ fn eligible_splits(
         .iter()
         .filter_map(|s| {
             let name = s.sandbox.as_ref()?;
-            if live.is_some_and(|names| !names.contains(name)) {
+            if open == Some(s.key().as_str()) || live.is_some_and(|names| !names.contains(name)) {
                 return None;
             }
             let record = records.entry(name).or_insert_with(|| crate::state::load(dirs, name).ok().flatten());
@@ -3561,13 +3572,17 @@ mod tests {
         handoff.id = "legacy".into();
         handoff.origin = Some("terminal-handoff".into());
         let sessions = [one, handoff];
-        assert!(eligible_splits(&sessions, &dirs, None).is_empty());
+        assert!(eligible_splits(&sessions, &dirs, None, None).is_empty());
         crate::state::save(&dirs, &saved).unwrap();
-        assert!(eligible_splits(&sessions, &dirs, Some(&[])).is_empty());
+        assert!(eligible_splits(&sessions, &dirs, None, Some(&[])).is_empty());
         assert_eq!(
-            eligible_splits(&sessions, &dirs, Some(&["codex-w".into()])),
+            eligible_splits(&sessions, &dirs, Some("claude:0199-codex"), Some(&["codex-w".into()])),
             ["codex:0199-codex".to_owned()].into()
         );
+        // The conversation on screen does not open a second time beside itself.
+        let mut d = with_others(dir.path());
+        (d.info.harness, d.session) = ("codex".into(), Some("0199-codex".into()));
+        assert!(eligible_splits(&sessions, &dirs, d.open_key().as_deref(), None).is_empty());
     }
 
     #[test]
