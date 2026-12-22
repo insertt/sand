@@ -130,6 +130,8 @@ fn a_conversation_goes_on_in_another_agent_and_back() {
     session.send("and a test");
     session.see("omp.assistant", "claude-proj heard: and a test");
     assert_eq!(codex.prompts(), ["now the logout"]);
+    let told = session.screen().find("omp.notice.warning", "Host actions").is_some();
+    assert!(!told, "they asked first all along");
 }
 
 #[test]
@@ -142,6 +144,7 @@ fn allow_all_does_not_follow_the_conversation_to_another_agent() {
 
     switch(&session, "OpenAI", "gpt-large");
     session.see("agent.where", "sandbox codex-proj");
+    session.see("omp.notice.warning", "Host actions ask first again");
     let asked = session.host_run(&env, CODEX, "touch codex");
     session.answer("touch codex", "Deny");
     assert_eq!(asked.result()["allowed"], false);
