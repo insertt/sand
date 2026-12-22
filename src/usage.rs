@@ -2,7 +2,7 @@
 //!
 //! sbx keeps each login on the host and its proxy adds it to the agent's
 //! requests; the sandbox itself holds a placeholder. So the quotas are asked
-//! from inside a running sandbox of the provider's agent, with that
+//! from inside a sandbox of the provider's agent, with that
 //! placeholder: they are those of the login the agents use, which need not be
 //! the one the person's own Claude Code or Codex has on the host, and sand
 //! never touches a token.
@@ -70,14 +70,16 @@ impl Source {
         Some(Self { provider, sandbox: None })
     }
 
-    /// Asks for the quotas from inside `sandbox`, which has to be running
-    /// (`sbx exec` would start it).
-    pub fn fetch(&self, sbx: &Sbx, sandbox: &str) -> Fetched {
+    /// Asks for the quotas from inside `sandbox`. `sbx exec` starts a stopped
+    /// one, so whether it may is the caller's to decide.
+    pub fn fetch(&self, sbx: &Sbx, sandbox: &str, managed: bool) -> Fetched {
         let (script, parse): (&str, fn(&Value) -> Quota) = match self.provider {
             Provider::Claude => (claude::SCRIPT, claude::parse),
             Provider::Codex => (codex::SCRIPT, codex::parse),
         };
-        match sbx.capture_bounded(args!["exec", sandbox, "sh", "-c", script], MAX_ANSWER, TIMEOUT) {
+        let login = if managed { "sbx" } else { "local" };
+        let args = args!["exec", sandbox, "sh", "-c", script, "sand", login];
+        match sbx.capture_bounded(args, MAX_ANSWER, TIMEOUT) {
             Ok(out) => fetched(&String::from_utf8_lossy(&out), parse),
             Err(err) => Fetched::Failed(err.context(format!("asking from '{sandbox}'"))),
         }
@@ -213,6 +215,11 @@ mod tests {
     /// Runs a provider's script with a stand-in for curl that prints its arguments.
     #[cfg(unix)]
     fn script(script: &str, home: &std::path::Path, mode: Option<&str>) -> String {
+        run_script(script, home, mode, "local")
+    }
+
+    #[cfg(unix)]
+    fn run_script(script: &str, home: &std::path::Path, mode: Option<&str>, login: &str) -> String {
         use std::os::unix::fs::PermissionsExt;
         let bin = home.join(".local/bin");
         std::fs::create_dir_all(&bin).unwrap();
@@ -221,7 +228,11 @@ mod tests {
             std::fs::set_permissions(bin.join(name), PermissionsExt::from_mode(0o755)).unwrap();
         }
         let mut command = std::process::Command::new("sh");
-        command.args(["-c", script]).env("HOME", home).env_remove("CLAUDE_CONFIG_DIR").env_remove("CODEX_HOME");
+        command
+            .args(["-c", script, "sand", login])
+            .env("HOME", home)
+            .env_remove("CLAUDE_CONFIG_DIR")
+            .env_remove("CODEX_HOME");
         match mode {
             Some(mode) => command.env("SBX_CRED_OPENAI_MODE", mode),
             None => command.env_remove("SBX_CRED_OPENAI_MODE"),
@@ -244,6 +255,8 @@ mod tests {
         .unwrap();
         let asked = script(claude::SCRIPT, tmp.path(), None);
         assert!(asked.contains("|Authorization: Bearer placeholder|"), "{asked}");
+        let managed = run_script(claude::SCRIPT, tmp.path(), None, "sbx");
+        assert!(managed.contains("|Authorization: Bearer sk-ant-oat01-proxy-managed|"), "{managed}");
         assert!(asked.contains("|claude-cli/2.1.348 (external, cli)|"), "{asked}");
         assert!(asked.contains("/api/oauth/usage?cedar_ember=1&skip_spend=1|"), "{asked}");
     }
@@ -261,5 +274,7 @@ mod tests {
         std::fs::write(tmp.path().join(".codex/auth.json"), r#"{"tokens": {"access_token": "inside"}}"#).unwrap();
         let asked = script(codex::SCRIPT, tmp.path(), Some("none"));
         assert!(asked.contains("|Authorization: Bearer inside|"), "{asked}");
+        let managed = run_script(codex::SCRIPT, tmp.path(), None, "sbx");
+        assert!(managed.contains("|Authorization: Bearer proxy-managed|"), "{managed}");
     }
 }

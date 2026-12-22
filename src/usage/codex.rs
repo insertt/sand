@@ -6,10 +6,14 @@ use super::{Banked, Quota, Window};
 /// The proxy swaps `proxy-managed` for the ChatGPT login; an API key has no
 /// quotas. Someone may also have signed in inside the sandbox.
 pub(super) const SCRIPT: &str = r#"PATH="$HOME/.local/bin:$PATH"
-token=$(tr -d '\n' 2>/dev/null < "${CODEX_HOME:-$HOME/.codex}/auth.json" |
-  sed -nE 's/.*"access_token" *: *"([^"]+)".*/\1/p')
-if [ -z "$token" ]; then
-  case "${SBX_CRED_OPENAI_MODE:-oauth}" in oauth) token=proxy-managed ;; *) echo no-login; exit 0 ;; esac
+if [ "$1" = sbx ]; then
+  token=proxy-managed
+else
+  token=$(tr -d '\n' 2>/dev/null < "${CODEX_HOME:-$HOME/.codex}/auth.json" |
+    sed -nE 's/.*"access_token" *: *"([^"]+)".*/\1/p')
+  if [ -z "$token" ]; then
+    case "${SBX_CRED_OPENAI_MODE:-oauth}" in oauth) token=proxy-managed ;; *) echo no-login; exit 0 ;; esac
+  fi
 fi
 curl -s -m 10 -w '\n%{http_code} %header{retry-after}\n' \
   -H "Authorization: Bearer $token" -H 'Accept: application/json' \

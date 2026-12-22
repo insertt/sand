@@ -873,13 +873,16 @@ Vertex AI when a harness is set up for it.
 - **API keys and other services** are listed as connected.
 
 [sandd](#host-daemon) asks for the quotas from inside a running sandbox of that
-agent, with the placeholder login it holds, which the `sbx` proxy swaps for the
-real one. So they are those of the login your agents use, even when Claude Code
-or Codex on this computer is signed in to another account, and sand reads no
-token. It never starts a sandbox for this: while none of an agent's runs, its
-row keeps the last figures and says how old they are. Claude's quotas are asked
-for as Claude Code does, under its name, because Anthropic shows banked resets
-to no other client.
+agent. For OAuth subscriptions listed by `sbx secret ls`, sandd sends the
+provider's placeholder so the sandbox proxy supplies the configured login.
+A sandbox-specific login takes precedence over the shared one, and sandd never
+reads host CLI credentials. Claude's quotas are asked for as Claude Code does,
+under its name, because Anthropic shows banked resets to no other client.
+
+When no sandbox with a login runs, opening Quotas or clicking **Refresh**
+starts a stopped one just to ask, without starting its agent, and leaves it for
+`sbx` to stop. This can take a minute; the last reading and its age stay
+visible meanwhile. Background checks never start a sandbox.
 
 sandd checks the session's own login on first use and every five minutes, and
 the others when the panel opens. **Refresh** rereads activity and requests a

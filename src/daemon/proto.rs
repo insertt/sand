@@ -97,8 +97,14 @@ pub enum ToDaemon {
     UsagePoke,
     /// Send the agents' activity of the past year, read afresh.
     Activity,
-    /// The usage panel opened: send every account, now and as their limits are read.
-    Accounts,
+    /// Send every account, now and as their limits are read.
+    Accounts {
+        /// The person opened or refreshed the usage panel, so a stopped
+        /// sandbox may be started to ask from. Not so when a session that
+        /// reconnects asks again, or an older one.
+        #[serde(default)]
+        refresh: bool,
+    },
     /// `Control`: who is attached, and how the daemon is.
     Status,
     /// `Control` (or a newer client): the daemon ends; sessions reconnect to the next one.
@@ -306,6 +312,8 @@ mod tests {
         assert_ne!(claude, codex);
         let old: ToDaemon = serde_json::from_str(r#"{"op":"usage","config_dir":"shared"}"#).unwrap();
         assert_eq!(old, ToDaemon::Usage { source: claude });
+        let old: ToDaemon = serde_json::from_str(r#"{"op":"accounts"}"#).unwrap();
+        assert_eq!(old, ToDaemon::Accounts { refresh: false });
         let request = ToDaemon::Usage { source: codex };
         let json = serde_json::to_value(&request).unwrap();
         assert_eq!(json["provider"], "codex");

@@ -325,9 +325,10 @@ impl Sbx {
         Ok(self.capture(args!["ls", "--json"])?.and_then(|json| parse_ls_state(&json, name)))
     }
 
-    /// The running sandboxes of sbx agent `agent`.
-    pub fn running(&self, agent: &str) -> Result<Vec<String>> {
-        Ok(self.capture(args!["ls", "--json"])?.map(|json| parse_running(&json, agent)).unwrap_or_default())
+    /// The running and the stopped sandboxes of sbx agent `agent`.
+    pub fn of_agent(&self, agent: &str) -> Result<(Vec<String>, Vec<String>)> {
+        let listed = self.capture(args!["ls", "--json"])?.unwrap_or_default();
+        Ok((parse_in_state(&listed, agent, "running"), parse_in_state(&listed, agent, "stopped")))
     }
 
     pub fn exists(&self, name: &str) -> Result<bool> {
@@ -500,16 +501,16 @@ fn parse_ls_state(json: &str, name: &str) -> Option<String> {
         .filter(|state| !state.is_empty())
 }
 
-/// The names of the running sandboxes of `agent` in `sbx ls --json`: a list,
-/// or an object that holds one.
-fn parse_running(json: &str, agent: &str) -> Vec<String> {
+/// The names of the sandboxes of `agent` in `state` in `sbx ls --json`: a
+/// list, or an object that holds one.
+fn parse_in_state(json: &str, agent: &str, state: &str) -> Vec<String> {
     let parsed: Value = serde_json::from_str(json).unwrap_or_default();
     let list = parsed.as_array().or_else(|| parsed.as_object()?.values().find_map(Value::as_array));
-    let running = list.into_iter().flatten().filter(|s| {
-        let state = s["status"].as_str().or(s["state"].as_str()).unwrap_or_default();
-        s["agent"] == agent && state.eq_ignore_ascii_case("running")
+    let found = list.into_iter().flatten().filter(|s| {
+        let is = s["status"].as_str().or(s["state"].as_str()).unwrap_or_default();
+        s["agent"] == agent && is.eq_ignore_ascii_case(state)
     });
-    running.filter_map(|s| s["name"].as_str()).map(str::to_string).collect()
+    found.filter_map(|s| s["name"].as_str()).map(str::to_string).collect()
 }
 
 /// Runs an arbitrary host command (docker, …), streaming its output to stderr.
@@ -592,9 +593,10 @@ mod tests {
         assert_eq!(parse_ls_state("not json", "x"), None);
         let list = r#"[{"name": "a", "agent": "claude", "status": "running"}, {"name": "b", "agent": "claude",
             "status": "stopped"}, {"name": "c", "agent": "codex", "status": "running"}]"#;
-        assert_eq!(parse_running(list, "claude"), ["a"]);
-        assert_eq!(parse_running(&format!("{{\"sandboxes\": {list}}}"), "codex"), ["c"]);
-        assert!(parse_running("not json", "claude").is_empty());
+        assert_eq!(parse_in_state(list, "claude", "running"), ["a"]);
+        assert_eq!(parse_in_state(list, "claude", "stopped"), ["b"]);
+        assert_eq!(parse_in_state(&format!("{{\"sandboxes\": {list}}}"), "codex", "running"), ["c"]);
+        assert!(parse_in_state("not json", "claude", "running").is_empty());
     }
 
     #[test]

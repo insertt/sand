@@ -10,10 +10,14 @@ use super::{Banked, Quota, Window, Windows};
 /// they are not eligible for banked resets (`cedar_ember`). The version is
 /// the sandbox's own Claude Code's.
 pub(super) const SCRIPT: &str = r#"PATH="$HOME/.local/bin:$PATH"
-login="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/.credentials.json"
-token=$(tr -d '\n' 2>/dev/null < "$login" |
-  sed -nE 's/.*"claudeAiOauth" *: *\{[^}]*"accessToken" *: *"([^"]+)".*/\1/p')
-[ -n "$token" ] || { echo no-login; exit 0; }
+if [ "$1" = sbx ]; then
+  token=sk-ant-oat01-proxy-managed
+else
+  login="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/.credentials.json"
+  token=$(tr -d '\n' 2>/dev/null < "$login" |
+    sed -nE 's/.*"claudeAiOauth" *: *\{[^}]*"accessToken" *: *"([^"]+)".*/\1/p')
+  [ -n "$token" ] || { echo no-login; exit 0; }
+fi
 version=$(claude --version 2>/dev/null | sed -nE 's/^([0-9]+\.[0-9]+\.[0-9]+).*/\1/p' | head -n 1)
 curl -s -m 10 -w '\n%{http_code} %header{retry-after}\n' \
   -A "claude-cli/${version:-2.1.336} (external, cli)" \

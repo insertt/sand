@@ -90,6 +90,10 @@ impl Secrets {
         Some(Self(secrets.collect()))
     }
 
+    pub fn has_oauth(&self, source: &Source) -> bool {
+        self.0.iter().any(|s| s.service == source.provider.service() && s.sandbox == source.sandbox && s.oauth)
+    }
+
     /// The login sandboxes of `provider` named `sandbox` use: their own, or the shared one.
     pub fn source(&self, provider: Provider, sandbox: &str) -> Source {
         let own = self.0.iter().any(|s| s.service == provider.service() && s.sandbox.as_deref() == Some(sandbox));
@@ -183,6 +187,8 @@ mod tests {
                 ("vertex", "Vertex AI", Some("acme"), Kind::Vertex, false),
             ]
         );
+        assert!(secrets.has_oauth(&secrets.source(Provider::Claude, "claude-work")));
+        assert!(secrets.has_oauth(&secrets.source(Provider::Claude, "claude-proj")));
         assert_eq!(secrets.source(Provider::Claude, "claude-work").sandbox.as_deref(), Some("claude-work"));
         assert_eq!(secrets.source(Provider::Claude, "claude-proj").sandbox, None);
         assert_eq!(secrets.source(Provider::Codex, "claude-work").sandbox, None);

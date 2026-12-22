@@ -79,6 +79,8 @@ const USAGE_EVERY: Duration = Duration::from_secs(5 * 60);
 const USAGE_IDLE: Duration = Duration::from_secs(20);
 /// How many sandboxes are tried for one that is signed in.
 const USAGE_TRIES: usize = 3;
+/// How long a stopped sandbox may take to start before its quotas are given up.
+const USAGE_START: Duration = Duration::from_secs(60);
 const USAGE_STALE: Duration = Duration::from_secs(10 * 60);
 const BACKOFF_MIN: Duration = USAGE_COOLDOWN;
 const BACKOFF_MAX: Duration = Duration::from_secs(15 * 60);
@@ -247,10 +249,16 @@ struct Usage {
     /// Why they are out of date, when the last ask did not get them.
     trouble: HashMap<Source, String>,
     poked: HashSet<Source>,
+    /// When the person last asked for them: a stopped sandbox may be started.
+    wanted: HashMap<Source, u64>,
+    /// Being asked from a sandbox that has to start first.
+    waking: HashSet<Source>,
     /// The logins and keys sbx has, once listed.
     secrets: Option<Secrets>,
     /// A usage panel opened: list the accounts anew and check them all.
     opened: bool,
+    /// The person did that, not a session that reconnected.
+    refresh: bool,
 }
 
 /// Persist unsuccessful attempts too, so restarting sandd respects Retry-After.
@@ -260,10 +268,20 @@ struct Attempt {
     backoff: Option<Duration>,
 }
 
+/// Those of one login.
+struct Sandboxes {
+    running: Vec<String>,
+    /// To start one of; empty while one runs or is about to.
+    stopped: Vec<String>,
+}
+
 impl Usage {
     /// A burst of turns and panel opens leaves one pending refresh. Consume
     /// it only when the request starts so a poke during the fetch is retained.
     fn take_due(&mut self, source: &Source, at: u64) -> bool {
+        if self.waking.contains(source) {
+            return false;
+        }
         if let Some(last) = self.attempts.get(source) {
             let elapsed = Duration::from_secs(at.saturating_sub(last.finished_at));
             let interval = if self.poked.contains(source) { USAGE_COOLDOWN } else { USAGE_EVERY };
@@ -273,6 +291,12 @@ impl Usage {
         }
         self.poked.remove(source);
         true
+    }
+
+    /// Whether the person asked for these limits, and not so long ago that
+    /// starting a sandbox would come as a surprise.
+    fn take_wanted(&mut self, source: &Source, at: u64) -> bool {
+        self.wanted.remove(source).is_some_and(|asked| at.saturating_sub(asked) <= USAGE_COOLDOWN.as_secs())
     }
 }
 
@@ -660,12 +684,14 @@ impl Daemon {
                     lock(&self.usage).poked.insert(source);
                 }
             }
-            ToDaemon::Accounts => {
+            ToDaemon::Accounts { refresh } => {
                 conn.accounts.store(true, Ordering::Relaxed);
                 if lock(&self.usage).secrets.is_some() {
                     self.send_accounts();
                 }
-                lock(&self.usage).opened = true;
+                let mut usage = lock(&self.usage);
+                usage.opened = true;
+                usage.refresh |= refresh;
             }
             ToDaemon::Activity => self.send_activity(conn),
         }
@@ -871,14 +897,13 @@ impl Daemon {
     }
 
     fn save_usage(&self) {
-        let saved = {
-            let usage = lock(&self.usage);
-            json!({
-                "format": USAGE_FORMAT,
-                "cached": usage.cached.iter().collect::<Vec<_>>(),
-                "attempts": usage.attempts.iter().collect::<Vec<_>>(),
-            })
-        };
+        // Held while writing: two logins may have been read at once.
+        let usage = lock(&self.usage);
+        let saved = json!({
+            "format": USAGE_FORMAT,
+            "cached": usage.cached.iter().collect::<Vec<_>>(),
+            "attempts": usage.attempts.iter().collect::<Vec<_>>(),
+        });
         let _ = network::write_json(&self.usage_file(), &saved);
     }
 
@@ -923,7 +948,10 @@ impl Daemon {
                 return;
             }
             let conns: Vec<Arc<Conn>> = lock(&self.conns).values().cloned().collect();
-            let opened = std::mem::take(&mut lock(&self.usage).opened);
+            let (opened, refresh) = {
+                let mut usage = lock(&self.usage);
+                (std::mem::take(&mut usage.opened), std::mem::take(&mut usage.refresh))
+            };
             let asked = conns.iter().any(|c| lock(&c.usage).is_some());
             if opened || (asked && lock(&self.usage).secrets.is_none()) {
                 self.list_secrets();
@@ -936,15 +964,31 @@ impl Daemon {
             }
             if opened {
                 let sources: Vec<Source> = self.accounts().into_iter().filter_map(|(_, source)| source).collect();
-                lock(&self.usage).poked.extend(sources);
+                {
+                    let mut usage = lock(&self.usage);
+                    if refresh {
+                        usage.wanted.extend(sources.iter().map(|source| (source.clone(), now())));
+                    }
+                    usage.poked.extend(sources);
+                }
                 self.send_accounts();
             }
             let mut wanted: HashSet<Source> = conns.iter().filter_map(|c| self.source_of(c)).collect();
             wanted.extend(lock(&self.usage).poked.iter().cloned());
             for source in wanted {
                 let due = lock(&self.usage).take_due(&source, now());
-                if due {
-                    self.ask_usage(&source);
+                if !due {
+                    continue;
+                }
+                let stopped = if lock(&self.usage).take_wanted(&source, now()) {
+                    self.sandboxes_of(&source).stopped
+                } else {
+                    vec![]
+                };
+                if stopped.is_empty() {
+                    self.note_usage(&source, self.fetch(&source));
+                } else {
+                    self.wake_usage(source, stopped);
                 }
             }
         }
@@ -994,31 +1038,86 @@ impl Daemon {
         }
     }
 
-    /// The running sandboxes that sign in with `source`, those with sessions
-    /// first: `sbx exec` would start a stopped one.
-    fn sandboxes_of(&self, source: &Source) -> Vec<String> {
+    /// The sandboxes that sign in with `source`, those with sessions first.
+    fn sandboxes_of(&self, source: &Source) -> Sandboxes {
         let conns: Vec<Arc<Conn>> = lock(&self.conns).values().cloned().collect();
         let attached = conns.iter().filter(|c| self.source_of(c).as_ref() == Some(source));
         let mut names: Vec<String> = attached.filter_map(|c| c.sandbox().map(str::to_string)).collect();
         names.sort();
-        let running = self.sbx.running(source.provider.agent()).unwrap_or_default();
+        let (running, mut stopped) = self.sbx.of_agent(source.provider.agent()).unwrap_or_default();
         {
             let usage = lock(&self.usage);
             let same =
                 |name: &String| usage.secrets.as_ref().is_some_and(|s| s.source(source.provider, name) == *source);
+            stopped.retain(same);
+            // One with a session is starting: it is asked once it runs.
+            if stopped.iter().any(|name| names.contains(name)) {
+                stopped.clear();
+            }
             names.extend(running.iter().filter(|name| same(name)).cloned());
         }
         let mut seen = HashSet::new();
         // An attached session's sandbox may still be starting, or run another agent than its harness's name says.
         names.retain(|name| seen.insert(name.clone()) && running.contains(name));
-        names
+        if !names.is_empty() {
+            stopped.clear();
+        }
+        Sandboxes { running: names, stopped }
     }
 
-    /// Asks from the first sandbox whose login is taken.
+    /// Asks from one of the `stopped` sandboxes, on a thread of its own: it
+    /// has to start first. sbx stops it again when nothing uses it.
+    fn wake_usage(self: &Arc<Self>, source: Source, stopped: Vec<String>) {
+        lock(&self.usage).waking.insert(source.clone());
+        let daemon = Arc::clone(self);
+        let asking = source.clone();
+        let spawned = thread::Builder::new().name("sandd-wake".into()).spawn(move || {
+            let fetched = daemon.fetch_stopped(&asking, &stopped);
+            {
+                // Asked for again meanwhile: this is the answer to that too.
+                let mut usage = lock(&daemon.usage);
+                usage.poked.remove(&asking);
+                usage.wanted.remove(&asking);
+            }
+            daemon.note_usage(&asking, fetched);
+            lock(&daemon.usage).waking.remove(&asking);
+        });
+        if spawned.is_err() {
+            lock(&self.usage).waking.remove(&source);
+        }
+    }
+
+    /// Starts the first of `stopped` that will, and asks from there.
+    fn fetch_stopped(&self, source: &Source, stopped: &[String]) -> Option<Fetched> {
+        let mut last = None;
+        for sandbox in stopped.iter().take(USAGE_TRIES) {
+            let ready = self.sbx.keep_alive(sandbox).and_then(|awake| {
+                self.sbx.capture_bounded(crate::args!["exec", sandbox, "true"], 1, USAGE_START)?;
+                Ok(awake)
+            });
+            let _awake = match ready {
+                Ok(awake) => awake,
+                Err(err) => {
+                    last = Some(Fetched::Failed(err.context(format!("starting '{sandbox}'"))));
+                    continue;
+                }
+            };
+            return Some(source.fetch(&self.sbx, sandbox, self.managed(source)));
+        }
+        last
+    }
+
+    /// Whether sbx has the login, and not the sandbox itself.
+    fn managed(&self, source: &Source) -> bool {
+        lock(&self.usage).secrets.as_ref().is_some_and(|s| s.has_oauth(source))
+    }
+
+    /// Asks from the first running sandbox whose login is taken.
     fn fetch(&self, source: &Source) -> Option<Fetched> {
         let mut last = None;
-        for sandbox in self.sandboxes_of(source).iter().take(USAGE_TRIES) {
-            let fetched = source.fetch(&self.sbx, sandbox);
+        let managed = self.managed(source);
+        for sandbox in self.sandboxes_of(source).running.iter().take(USAGE_TRIES) {
+            let fetched = source.fetch(&self.sbx, sandbox, managed);
             // One made before the sign-in stays signed out: another may not be.
             if !matches!(fetched, Fetched::Expired | Fetched::NoLogin | Fetched::Failed(_)) {
                 return Some(fetched);
@@ -1028,8 +1127,8 @@ impl Daemon {
         last
     }
 
-    fn ask_usage(&self, source: &Source) {
-        let fetched = self.fetch(source);
+    /// Takes in what asking for the limits of `source` came to.
+    fn note_usage(&self, source: &Source, fetched: Option<Fetched>) {
         let agent = crate::tern::product_name(source.provider.agent());
         let mut cleared = false;
         {
@@ -1047,7 +1146,7 @@ impl Daemon {
                         Some(_) => attempt.backoff = last,
                         None => attempt.finished_at -= (USAGE_EVERY - USAGE_IDLE).as_secs(),
                     }
-                    Some(format!("read while a {agent} sandbox runs"))
+                    Some(format!("no {agent} sandbox runs with this login"))
                 }
                 Some(Fetched::NoLogin) => {
                     // Clear a previous subscription after sign-out or a switch to an API key.
@@ -1556,13 +1655,19 @@ mod tests {
         usage.attempts.insert(source.clone(), Attempt { finished_at: 1120, backoff: None });
         assert!(!usage.take_due(&source, 1419));
         assert!(usage.take_due(&source, 1420));
+        // Nor is it asked twice at once, or a sandbox started long after the person looked.
+        usage.waking.insert(source.clone());
+        assert!(!usage.take_due(&source, 9000));
+        usage.wanted.extend([(source.clone(), 1000), (other.clone(), 1000)]);
+        assert!(usage.take_wanted(&source, 1120) && !usage.take_wanted(&source, 1120));
+        assert!(!usage.take_wanted(&other, 1121));
     }
 
     /// A daemon with a stand-in for sbx: OAuth logins for both providers, a
     /// running Claude sandbox signed out, one signed in, and a stopped Codex one.
     #[cfg(unix)]
     #[test]
-    fn quotas_are_asked_in_running_sandboxes_for_every_account() {
+    fn quotas_are_asked_for_every_account_and_a_stopped_sandbox_is_started_only_on_request() {
         use std::os::unix::fs::PermissionsExt;
         let tmp = tempfile::tempdir().unwrap();
         let root = dunce::canonicalize(tmp.path()).unwrap();
@@ -1581,6 +1686,9 @@ mod tests {
         fs::write(&list, sandboxes("stopped")).unwrap();
         let script = r#"#!/bin/sh
 echo "$1 $2" >> LOG
+[ "$1 $2 $3 $4" = "exec -i codex-proj sh" ] && { read _; exit 0; }
+[ "$1 $3" = "exec true" ] && exit 0
+if [ "$1" = exec ] && [ "$7" != sbx ]; then exit 1; fi
 case "$1 $2" in
   "secret ls") echo '{"secrets": [{"scope": "global", "type": "service", "name": "anthropic", "secret": "(oauth configured)"},
     {"scope": "global", "type": "service", "name": "openai", "secret": "(oauth configured)"}]}' ;;
@@ -1611,8 +1719,6 @@ esac"#;
         let asked = fs::read_to_string(&log).unwrap();
         assert!(!asked.contains("codex-proj") && !asked.contains("claude-off"), "{asked}");
 
-        // The panel opens: the other account is there, though no sandbox of it runs, and none is started.
-        link.handle().ask_accounts();
         let next = |ready: &dyn Fn(&Account) -> bool| loop {
             let list = accounts.recv_timeout(Duration::from_secs(10)).unwrap();
             assert_eq!(
@@ -1623,16 +1729,49 @@ esac"#;
                 return list;
             }
         };
+        let codex = Source::of("codex").unwrap();
+        let used = |account: &Account| account.limits.as_ref().map(|l| l.windows[0].used);
+        // Asked again, as for a session that reconnected: none is started.
+        let again = || {
+            let mut usage = lock(&daemon.usage);
+            usage.attempts.remove(&codex);
+            usage.opened = true;
+        };
+        for conn in lock(&daemon.conns).values() {
+            conn.accounts.store(true, Ordering::Relaxed);
+        }
+        again();
         let listed = next(&|codex| codex.why.is_some());
-        assert_eq!(listed[1].why.as_deref(), Some("read while a Codex sandbox runs"));
-        assert_eq!(listed[0].limits.as_ref().unwrap().windows[0].used, 70.0);
-        assert!(!fs::read_to_string(&log).unwrap().contains("exec codex-proj"));
+        assert_eq!(listed[1].why.as_deref(), Some("no Codex sandbox runs with this login"));
+        assert_eq!(used(&listed[0]), Some(70.0));
+        assert!(!fs::read_to_string(&log).unwrap().contains("exec -i"));
 
-        // Once one runs, opening the panel again reads it.
-        fs::write(&list, sandboxes("running")).unwrap();
+        // The person opens the panel: a stopped sandbox is started and asked.
+        lock(&daemon.usage).attempts.remove(&codex);
         link.handle().ask_accounts();
-        let listed = next(&|codex| codex.limits.is_some());
-        assert_eq!(listed[1].limits.as_ref().unwrap().windows[0].used, 5.0);
+        next(&|codex| used(codex) == Some(5.0));
+        let asked = fs::read_to_string(&log).unwrap();
+        assert!(!asked.contains("claude-off"), "a running one of its login answers: {asked}");
+        while lock(&daemon.usage).waking.contains(&codex) {
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        // Once one runs it is asked itself.
+        let started = || fs::read_to_string(&log).unwrap().matches("exec -i").count();
+        let before = started();
+        fs::write(&list, sandboxes("running")).unwrap();
+        lock(&daemon.usage).cached.remove(&codex);
+        lock(&daemon.usage).attempts.remove(&codex);
+        link.handle().ask_accounts();
+        next(&|codex| used(codex) == Some(5.0));
+        assert_eq!(started(), before);
+
+        // Stopped again, the last reading stays, marked stale.
+        fs::write(&list, sandboxes("stopped")).unwrap();
+        again();
+        let listed = next(&|codex| codex.limits.as_ref().is_some_and(|l| l.stale.is_some()));
+        assert_eq!(used(&listed[1]), Some(5.0));
+        assert_eq!(started(), before);
         daemon.stop("done");
         main.join().unwrap();
     }

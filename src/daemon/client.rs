@@ -207,7 +207,7 @@ impl Handle {
     /// Asks for every account and its limits, read afresh when they are due.
     pub fn ask_accounts(&self) {
         self.shared.accounts.store(true, Ordering::SeqCst);
-        self.shared.send(&ToDaemon::Accounts);
+        self.shared.send(&ToDaemon::Accounts { refresh: true });
     }
 
     /// Whether this session is its sandbox's primary.
@@ -293,7 +293,7 @@ fn serve(shared: &Arc<Shared>, conn: super::Connection) {
         shared.send(&ToDaemon::Activity);
     }
     if shared.accounts.load(Ordering::SeqCst) {
-        shared.send(&ToDaemon::Accounts);
+        shared.send(&ToDaemon::Accounts { refresh: false });
     }
     let questions: Vec<(String, String, String, String)> = lock(&shared.questions)
         .iter()

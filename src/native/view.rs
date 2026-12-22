@@ -4658,7 +4658,7 @@ mod tests {
                 ..account("anthropic", "Anthropic", Kind::Subscription)
             },
             Account {
-                why: Some("read while a Claude Code sandbox runs".into()),
+                why: Some("no Claude Code sandbox runs with this login".into()),
                 detail: Some("claude-work".into()),
                 ..account("anthropic:claude-work", "Anthropic", Kind::Subscription)
             },
@@ -4690,7 +4690,7 @@ mod tests {
             [
                 ("Anthropic", vec!["in use", "1 reset banked"], "30%"),
                 ("OpenAI", vec!["read 2h ago"], "~80%"),
-                ("Anthropic", vec!["claude-work"], "Quotas: read while a Claude Code sandbox runs"),
+                ("Anthropic", vec!["claude-work"], "Quotas: no Claude Code sandbox runs with this login"),
                 ("xAI", vec![], "Connected · sand reads no quotas of it"),
                 ("Vertex AI", vec!["acme"], "$12.50 at list prices · 40 requests in the last 30 days"),
             ]
