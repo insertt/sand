@@ -808,6 +808,7 @@ pub enum Msg {
     ShowChanges,
     CloseChanges,
     Settings(super::settings::Action),
+    Checkpoint(super::checkpoints::Action),
     /// The cost in the bar: the usage panel, and that closed.
     ShowUsage,
     CloseUsage,
@@ -965,6 +966,9 @@ fn floating(t: &Transcript, composer: &Composer, info: &Info) -> Vec<Node<Msg>> 
         let what = if t.turn == Turn::Setup { "stop setting up" } else { "exit" };
         // As long as the second press is awaited.
         return vec![ui::toast(format!("Press {key} again to {what}")).key("exit").ttl(2000u64).into()];
+    }
+    if t.checkpoints.open {
+        return vec![checkpoint_sheet(&t.checkpoints)];
     }
     if let Some(settings) = &t.settings {
         return vec![settings.view()];
@@ -4528,6 +4532,106 @@ fn bar(t: &Transcript, info: &Info) -> Node<Msg> {
             .on_click(Msg::Submit)
     };
     row.child(action).into()
+}
+
+fn checkpoint_sheet(history: &super::checkpoints::History) -> Node<Msg> {
+    use super::checkpoints::Action;
+    let button = |key: &str, title: &str, action: Action| {
+        ui::button(title.to_owned())
+            .title(title.to_owned())
+            .key(key.to_owned())
+            .size("sm")
+            .on_click(Msg::Checkpoint(action))
+    };
+    let actions = ui::row()
+        .key("actions")
+        .gap("xs")
+        .child(button("toggle", if history.enabled { "Pause recording" } else { "Start recording" }, Action::Toggle))
+        .child(button("close", "Close", Action::Close).keys(["esc"]));
+    let help = "Keep changes to small Git workspace text files in memory for up to 10 turns. \
+                Includes your own edits during a turn.";
+    let mut sheet = ui::overlay()
+        .key("checkpoints")
+        .role("sand.checkpoints")
+        .side(ui::OverlaySide::Right)
+        .size_fraction(0.65)
+        .modal(true)
+        .head("Turn checkpoints")
+        .end(actions)
+        .child(ui::text(help).key("help").wrap("word"));
+    let Some(point) = history.turns.get(history.selected) else {
+        return sheet
+            .child(
+                ui::text(if history.enabled { "Recording starts on the next prompt." } else { "Recording is off." })
+                    .key("empty"),
+            )
+            .into();
+    };
+    let mut bar = ui::row().key("nav").gap("sm").align("center");
+    if history.selected + 1 < history.turns.len() {
+        bar = bar.child(button("older", "Older", Action::Turn(history.selected + 1)));
+    }
+    bar = bar.child(ui::text(point.label.clone()).key("prompt").grow(1.0).truncate("end"));
+    if history.selected > 0 {
+        bar = bar.child(button("newer", "Newer", Action::Turn(history.selected - 1)));
+    }
+    sheet = sheet.child(bar).child(
+        ui::text(format!("{} changed · {} skipped", point.files.len(), point.skipped)).key("counts").tone("muted"),
+    );
+    let Some(file) = point.files.get(history.file) else { return sheet.into() };
+    let mut files = ui::row().key("files").gap("sm").align("center");
+    if history.file > 0 {
+        files = files.child(button("prev", "Previous file", Action::File(history.file - 1)));
+    }
+    files = files.child(ui::text(format!("{} / {}", history.file + 1, point.files.len())).key("n"));
+    if history.file + 1 < point.files.len() {
+        files = files.child(button("next", "Next file", Action::File(history.file + 1)));
+    }
+    let later = history.later_change();
+    if later.is_some() {
+        files = files.child(button(
+            "compare",
+            if history.compare { "Show turn" } else { "Compare to latest" },
+            Action::Compare,
+        ));
+    }
+    let (from, to) = match later.filter(|_| history.compare) {
+        Some(change) => (&file.after, &change.after),
+        None => (&file.before, &file.after),
+    };
+    let old = from.as_ref().map(|c| c.text.as_str());
+    let new = to.as_ref().map_or("", |c| c.text.as_str());
+    sheet = sheet
+        .child(files)
+        .child(ui::text(file.path.clone()).key("path").wrap("word"))
+        .child(ui::diff().key("diff").path(file.path.clone()).prop("hunks", hunks(old, new)));
+    if let Some(msg) = &history.message {
+        sheet = sheet.child(ui::text(msg.clone()).key("result").wrap("word"));
+    }
+    if history.compare {
+        sheet = sheet.child(
+            ui::text("Comparing the end of this turn with the last recorded edit of this file.")
+                .key("compare-note")
+                .wrap("word"),
+        );
+    } else if old.is_none() {
+        sheet = sheet.child(
+            ui::text("No earlier copy recorded. This file is available for review only.").key("new").wrap("word"),
+        );
+    } else if !file.restored {
+        if history.confirm {
+            sheet = sheet.child(ui::text("Restore this file to its contents before the turn?").key("question")).child(
+                ui::row()
+                    .key("confirm")
+                    .gap("sm")
+                    .child(button("restore", "Confirm restore", Action::Restore))
+                    .child(button("cancel", "Cancel", Action::Cancel)),
+            );
+        } else {
+            sheet = sheet.child(button("ask", "Restore file…", Action::Ask));
+        }
+    }
+    sheet.into()
 }
 
 #[cfg(test)]

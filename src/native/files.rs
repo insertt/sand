@@ -54,7 +54,7 @@ pub fn list(dir: &Path) -> Vec<String> {
     files
 }
 
-fn git_files(dir: &Path) -> Option<Vec<String>> {
+pub(super) fn git_files(dir: &Path) -> Option<Vec<String>> {
     let out = std::process::Command::new("git")
         .arg("--no-optional-locks")
         .arg("-C")

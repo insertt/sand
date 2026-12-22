@@ -12,6 +12,7 @@
 //! [`ask`], [`update`], [`chat`] and [`shutdown`], and sand's log reaches it
 //! through a log sink.
 
+mod checkpoints;
 mod client;
 mod clipboard;
 mod commands;
@@ -60,6 +61,8 @@ const OPT_OUT: &str = "SAND_TERN_NATIVE";
 pub enum Command {
     /// Discard late approvals and status reports after changing sandboxes.
     Scoped(std::sync::Weak<()>, Box<Command>),
+    BeforeTurn(Result<checkpoints::Snapshot>, Box<model::Prompt>),
+    AfterTurn(Result<checkpoints::Checkpoint>, Result<serde_json::Value, String>),
     Log(Line),
     Inspector(inspector::Snapshot),
     /// A question; the answer (`None`: abort) goes to `reply`.
