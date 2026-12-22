@@ -747,8 +747,11 @@ ACP server in the sandbox and becomes its client:
   asking. Stop agent appears when the adapter supports cancellation;
 - above the composer: the plan, and a working line with what the agent is
   doing and for how long;
-- the composer stays at the bottom of the pane, under a context bar (the share
-  used and the window size, on a hairline that fills), and shows what the
+- the composer stays at the bottom of the pane, with a context bar along its
+  top edge (the share used, the window size and, for Claude Code, a mark where
+  it compacts by itself). Hover over it for the figures, or click it to see
+  what fills the context: the system prompt, tools, memory files, skills and
+  messages. Codex only reports the total. The composer also shows what the
   status line shows: the model and its reasoning
   effort, the permission mode and the session's cost, all in one font with
   the editor; on a line under them the sandbox with its git branch, and on a

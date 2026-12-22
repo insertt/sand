@@ -1744,6 +1744,7 @@ fn native_spec(
     native::ChatSpec {
         sbx: sbx.clone(),
         launch: acp_launch(profile, state, workdir),
+        context: context_launch(profile, state, workdir),
         log: dirs.runtime_dir(&state.name).join("acp-agent.log"),
         paths: acp::PathMap::new(&state.mounts),
         cwd: workspace
@@ -1861,6 +1862,22 @@ fn acp_launch(profile: &Profile, state: &SandboxState, workdir: Option<&Path>) -
     let env: String = acp_env(profile, &state.name).iter().map(|pair| format!("{} ", shell_quote(pair))).collect();
     cmd.extend(args![&state.name, "bash", "-lc", format!("{}{env}exec {command}", npm_prefix_guard(profile))]);
     cmd
+}
+
+/// `sbx exec` of what reads a session's context usage, for Claude Code: the
+/// session's id goes last. It reports no status, as it is not the agent.
+fn context_launch(profile: &Profile, state: &SandboxState, workdir: Option<&Path>) -> Option<Vec<OsString>> {
+    if profile.name != "claude" {
+        return None;
+    }
+    let mut cmd = args!["exec"];
+    if let Some(dir) = start_dir(state, workdir) {
+        cmd.extend(args!["--workdir", dir]);
+    }
+    cmd.extend(args![&state.name, "env", format!("{}=0", attention::REPORT_ENV)]);
+    cmd.extend(vertex_env(profile, &state.name).map(OsString::from));
+    cmd.extend(args!["bash", "-lc", native::context::SCRIPT, "sand"]);
+    Some(cmd)
 }
 
 /// The ACP agent's environment. The mod loads over ACP too and its host tools

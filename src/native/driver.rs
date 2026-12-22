@@ -2,6 +2,7 @@
 //! end of the chat: it draws what setup reports and asks, then starts the
 //! agent and speaks ACP to it, while keys and Tern's events come in on the pty.
 
+use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{self, BufReader};
 use std::path::{Path, PathBuf};
@@ -25,7 +26,8 @@ use super::composer::Composer;
 use super::files;
 use super::git;
 use super::model::{
-    Approval, Choice, Entry, Image, ModelMenu, Prompt, Question, SessionEntry, SessionPicker, Setting, Transcript, Turn,
+    Approval, Choice, Entry, Image, ModelMenu, Prompt, Question, Reading, SessionEntry, SessionPicker, Setting,
+    Transcript, Turn,
 };
 use super::models::{Model, Preferences, Row, Tab};
 use super::prompts;
@@ -151,6 +153,8 @@ pub struct Driver {
     preview_agent: Option<(Box<Candidate>, super::model::ConfigOption)>,
     mount_mode: crate::mounts::Mode,
     usage_poke: Option<Box<dyn Fn() + Send>>,
+    /// How to read what fills the context (`ChatSpec::context`).
+    context_launch: Option<Vec<OsString>>,
     /// Asks sandd for the agents' activity, for the usage panel.
     activity_ask: Option<Box<dyn Fn() + Send>>,
     /// Where the answers to the person's questions go, oldest first.
@@ -239,6 +243,7 @@ impl Driver {
             preview_agent: None,
             mount_mode: crate::mounts::Mode::Rw,
             usage_poke: None,
+            context_launch: None,
             activity_ask: None,
             confirm_replies: Vec::new(),
             approvals: None,
@@ -535,6 +540,12 @@ impl Driver {
             }
             Update::Mcp(mcp) => self.info.mcp = mcp,
             Update::Git(git) => self.info.git = git,
+            // Not of a session left since.
+            Update::Context(session, breakdown) if self.session.as_ref() == Some(&session) => {
+                self.t.breakdown_read = if breakdown.is_some() { Reading::Idle } else { Reading::Failed };
+                self.t.breakdown = breakdown.or_else(|| self.t.breakdown.take());
+            }
+            Update::Context(..) => {}
             // Only while the sheet that asked is open.
             Update::Diffs(diffs) => {
                 if let Some(changes) = self.t.changes.as_mut() {
@@ -578,8 +589,11 @@ impl Driver {
     }
 
     fn activate(&mut self, spec: ChatSpec) {
-        let ChatSpec { sbx, cwd, profile, sandbox, mcp, workspace, mounts, activate, from, others, mode, .. } = spec;
+        let ChatSpec {
+            sbx, cwd, profile, sandbox, mcp, workspace, mounts, activate, from, others, mode, context, ..
+        } = spec;
         self.mount_mode = mode;
+        self.context_launch = context;
         if workspace.is_some() {
             self.t.other_harness = match profile.name.as_str() {
                 "codex" => Some("claude".into()),
@@ -692,6 +706,26 @@ impl Driver {
         thread::spawn(move || {
             let changes = git::status(&dir).map(|g| g.changes).unwrap_or_default();
             if tx.send(Command::Update(Update::Diffs(git::diffs(&dir, &changes)))).is_ok()
+                && let Some(waker) = &waker
+            {
+                waker.wake();
+            }
+        });
+    }
+
+    /// Reads what fills the session's context, off the surface's thread.
+    fn read_context(&mut self) {
+        let (Some(launch), Some((sbx, ..))) = (&self.context_launch, &self.sandbox_files) else {
+            self.t.breakdown_read = Reading::Unsupported;
+            return;
+        };
+        let Some(session) = self.session.clone().filter(|_| self.t.breakdown_read != Reading::Pending) else { return };
+        self.t.breakdown_read = Reading::Pending;
+        let (sbx, launch) = (sbx.clone(), launch.clone());
+        let (tx, waker) = (self.commands.clone(), self.waker.clone());
+        thread::spawn(move || {
+            let breakdown = super::context::read(&sbx, launch, &session).ok();
+            if tx.send(Command::Update(Update::Context(session, breakdown))).is_ok()
                 && let Some(waker) = &waker
             {
                 waker.wake();
@@ -930,6 +964,11 @@ impl Driver {
                 }
                 if let Some(poke) = &self.usage_poke {
                     poke();
+                }
+                // Once a session, for the context bar to mark where it compacts;
+                // after that, its window reads it again.
+                if self.t.context_open || (self.t.breakdown.is_none() && self.t.breakdown_read == Reading::Idle) {
+                    self.read_context();
                 }
                 if self.t.next_model.is_some() {
                     if !matches!(stop, Some("end_turn") | None) {
@@ -2195,6 +2234,11 @@ impl Driver {
             }
             Msg::Settings(_) => {}
             Msg::CloseUsage => self.t.usage = false,
+            Msg::ShowContext => {
+                self.t.context_open = true;
+                self.read_context();
+            }
+            Msg::CloseContext => self.t.context_open = false,
             Msg::Sessions => self.builtin(Builtin::Sessions),
             Msg::Focus => {}
         }
@@ -2247,6 +2291,13 @@ impl Driver {
         if self.t.usage && !is_interrupt(key) && !key.is("ctrl+d") {
             if key.is("escape") {
                 self.t.usage = false;
+            }
+            return;
+        }
+        // And the context's window.
+        if self.t.context_open && !is_interrupt(key) && !key.is("ctrl+d") {
+            if key.is("escape") {
+                self.t.context_open = false;
             }
             return;
         }
@@ -3080,6 +3131,32 @@ mod tests {
         assert!(d.t.settings.is_none());
         assert_eq!(fs::read_to_string(path).unwrap(), "nightly = true\n");
         assert_eq!(d.composer.draft, "unfinished");
+    }
+
+    #[test]
+    fn the_context_window_takes_the_keys_until_esc_and_keeps_to_its_session() {
+        use super::super::context::Breakdown;
+        let mut d = working();
+        d.composer.insert("x");
+        d.msg(Msg::ShowContext);
+        assert!(d.t.context_open);
+        assert_eq!(d.t.breakdown_read, Reading::Unsupported, "nothing here to read it with");
+        d.key(&Key::named("enter"));
+        assert_eq!((d.t.context_open, d.composer.draft.as_str()), (true, "x"));
+        d.key(&Key::named("escape"));
+        assert_eq!((d.t.context_open, d.composer.draft.as_str()), (false, "x"));
+
+        let read = Breakdown { window: 200_000, ..Breakdown::default() };
+        d.t.breakdown_read = Reading::Pending;
+        d.update(Update::Context("another".into(), Some(read.clone())));
+        assert_eq!((&d.t.breakdown, d.t.breakdown_read), (&None, Reading::Pending));
+        d.update(Update::Context("S".into(), Some(read.clone())));
+        assert_eq!((&d.t.breakdown, d.t.breakdown_read), (&Some(read.clone()), Reading::Idle));
+        // A failed read keeps what was read before.
+        d.update(Update::Context("S".into(), None));
+        assert_eq!((&d.t.breakdown, d.t.breakdown_read), (&Some(read), Reading::Failed));
+        d.t.reset_conversation();
+        assert_eq!((&d.t.breakdown, d.t.breakdown_read), (&None, Reading::Idle));
     }
 
     #[test]

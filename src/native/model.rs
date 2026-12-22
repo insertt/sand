@@ -275,6 +275,18 @@ pub struct ModelMenu {
     pub tab: super::models::Tab,
 }
 
+/// How reading what fills the context stands.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Reading {
+    #[default]
+    Idle,
+    /// Asked for, not answered yet.
+    Pending,
+    Failed,
+    /// The harness has no way to say.
+    Unsupported,
+}
+
 /// Subscription quota windows, in percent used.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Limits {
@@ -715,6 +727,8 @@ pub struct Transcript {
     pub changes: Option<Option<Vec<super::git::FileDiff>>>,
     /// The usage panel the cost in the bar opens, while open.
     pub usage: bool,
+    /// The window of what fills the context, which the context bar opens, while open.
+    pub context_open: bool,
     pub settings: Option<super::settings::Dialog>,
     /// The permissions' panel the shield opens, while open.
     pub access: bool,
@@ -730,6 +744,9 @@ pub struct Transcript {
     pub options: Vec<ConfigOption>,
     /// Context used and the window's size, in tokens.
     pub context: Option<(u64, u64)>,
+    /// What fills it, as last read, and how reading it stands.
+    pub breakdown: Option<super::context::Breakdown>,
+    pub breakdown_read: Reading,
     /// What the session has cost so far, in USD.
     pub cost: Option<f64>,
     /// The subscription limits; `None` for API keys and Vertex AI, which have none.
@@ -790,6 +807,7 @@ impl Default for Transcript {
             preview: None,
             changes: None,
             usage: false,
+            context_open: false,
             settings: None,
             access: false,
             effort_menu: false,
@@ -799,6 +817,8 @@ impl Default for Transcript {
             models: Vec::new(),
             options: Vec::new(),
             context: None,
+            breakdown: None,
+            breakdown_read: Reading::default(),
             cost: None,
             limits: None,
             accounts: Vec::new(),
@@ -1348,9 +1368,17 @@ impl Transcript {
         self.asks.clear();
         self.agents.clear();
         self.viewing = None;
-        self.context = None;
+        self.forget_context();
         self.cost = None;
         self.turn_start = None;
+    }
+
+    /// Another session or agent: its context is not this one's.
+    pub fn forget_context(&mut self) {
+        self.context = None;
+        self.breakdown = None;
+        self.breakdown_read = Reading::default();
+        self.context_open = false;
     }
 
     /// The tool running now, newest first, for the working line.

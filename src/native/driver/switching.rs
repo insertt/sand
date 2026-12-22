@@ -496,7 +496,7 @@ impl Driver {
         // Which of them is in use changes with the agent.
         self.t.accounts.clear();
         self.t.last_session = None;
-        self.t.context = None;
+        self.t.forget_context();
         self.t.cost = None;
         self.t.commands.clear();
         self.t.plan.clear();
@@ -581,6 +581,7 @@ mod tests {
         let spec = ChatSpec {
             sbx: Sbx::with_bin("unused"),
             launch: vec![],
+            context: None,
             log: dir.join("log"),
             paths: None,
             cwd: "/w".into(),
