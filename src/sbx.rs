@@ -367,35 +367,14 @@ impl Sbx {
     /// `limit` bytes of its stdout: the host's own bounds, for what a sandbox
     /// answers.
     pub fn capture_bounded(&self, args: Vec<OsString>, limit: usize, wait: Duration) -> Result<Vec<u8>> {
-        use std::io::Read;
-        let mut child = self
+        let child = self
             .command(&args)
             .stdin(Stdio::null())
             .stderr(Stdio::null())
             .stdout(Stdio::piped())
             .spawn()
             .map_err(|e| self.spawn_error(e))?;
-        let stdout = child.stdout.take().unwrap();
-        let reader = thread::spawn(move || {
-            let mut data = Vec::new();
-            stdout.take(limit as u64).read_to_end(&mut data)?;
-            Ok::<_, io::Error>(data)
-        });
-        let start = Instant::now();
-        loop {
-            if let Some(status) = child.try_wait()? {
-                if !status.success() {
-                    bail!("sandbox read failed");
-                }
-                return reader.join().map_err(|_| anyhow!("sandbox reader stopped"))?.map_err(Into::into);
-            }
-            if start.elapsed() >= wait {
-                let _ = child.kill();
-                let _ = child.wait();
-                bail!("sandbox read timed out");
-            }
-            thread::sleep(Duration::from_millis(20));
-        }
+        read_bounded(child, limit, wait, "sandbox")
     }
 
     /// Holds a session open so the sandbox keeps running while sand mounts
@@ -511,6 +490,32 @@ fn parse_in_state(json: &str, agent: &str, state: &str) -> Vec<String> {
         s["agent"] == agent && is.eq_ignore_ascii_case(state)
     });
     found.filter_map(|s| s["name"].as_str()).map(str::to_string).collect()
+}
+
+/// Collect piped stdout without allowing a background probe to run forever.
+pub(crate) fn read_bounded(mut child: Child, limit: usize, wait: Duration, program: &str) -> Result<Vec<u8>> {
+    use std::io::Read;
+    let stdout = child.stdout.take().unwrap();
+    let reader = thread::spawn(move || {
+        let mut data = Vec::new();
+        stdout.take(limit as u64).read_to_end(&mut data)?;
+        Ok::<_, io::Error>(data)
+    });
+    let start = Instant::now();
+    loop {
+        if let Some(status) = child.try_wait()? {
+            if !status.success() {
+                bail!("{program} read failed");
+            }
+            return reader.join().map_err(|_| anyhow!("{program} reader stopped"))?.map_err(Into::into);
+        }
+        if start.elapsed() >= wait {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!("{program} read timed out");
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
 }
 
 /// Runs an arbitrary host command (docker, …), streaming its output to stderr.

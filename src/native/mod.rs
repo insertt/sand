@@ -26,6 +26,7 @@ mod images;
 mod model;
 pub mod models;
 pub mod prompts;
+mod pull;
 mod servers;
 mod settings;
 mod view;
@@ -119,6 +120,7 @@ pub enum Update {
     Mcp(Vec<McpStatus>),
     /// The workspace's branch and changes, `None` outside a repository.
     Git(Option<git::Git>),
+    Pull(Arc<()>, Result<pull::Pull, &'static str>),
     /// What fills the context of a session (its id), `None` when that could not be read.
     Context(String, Option<context::Breakdown>),
     /// The changes' diffs the changes sheet asked for.

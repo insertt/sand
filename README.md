@@ -408,6 +408,10 @@ The basics:
   each still runs in its own sandbox.
 - The context bar shows how full the context window is. Click it for a
   breakdown (Claude Code only).
+- Right-click the branch and choose **Check GitHub pull request** to show
+  the PR number and CI status using the host's GitHub CLI (`gh`). Hover for
+  review details, click to open the PR, or right-click to refresh. The
+  result clears when the branch or checked-out commit changes.
 - Click the cost to see **Quotas** (subscription limits for your accounts) and
   past usage with its cost at API list prices. `usage_limits = false` disables
   the quota requests.
