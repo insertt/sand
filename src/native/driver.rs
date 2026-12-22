@@ -155,6 +155,10 @@ pub struct Driver {
     usage_poke: Option<Box<dyn Fn() + Send>>,
     /// How to read what fills the context (`ChatSpec::context`).
     context_launch: Option<Vec<OsString>>,
+    /// The model it was last read for, and whether to read it again once the
+    /// read under way is done.
+    context_model: Option<String>,
+    context_again: bool,
     /// Asks sandd for the agents' activity, for the usage panel.
     activity_ask: Option<Box<dyn Fn() + Send>>,
     /// Where the answers to the person's questions go, oldest first.
@@ -244,6 +248,8 @@ impl Driver {
             mount_mode: crate::mounts::Mode::Rw,
             usage_poke: None,
             context_launch: None,
+            context_model: None,
+            context_again: false,
             activity_ask: None,
             confirm_replies: Vec::new(),
             approvals: None,
@@ -544,6 +550,9 @@ impl Driver {
             Update::Context(session, breakdown) if self.session.as_ref() == Some(&session) => {
                 self.t.breakdown_read = if breakdown.is_some() { Reading::Idle } else { Reading::Failed };
                 self.t.breakdown = breakdown.or_else(|| self.t.breakdown.take());
+                if std::mem::take(&mut self.context_again) {
+                    self.read_context();
+                }
             }
             Update::Context(..) => {}
             // Only while the sheet that asked is open.
@@ -719,12 +728,19 @@ impl Driver {
             self.t.breakdown_read = Reading::Unsupported;
             return;
         };
-        let Some(session) = self.session.clone().filter(|_| self.t.breakdown_read != Reading::Pending) else { return };
+        if self.t.breakdown_read == Reading::Pending {
+            self.context_again = true;
+            return;
+        }
+        let Some(session) = self.session.clone() else { return };
+        let model = self.settings().model;
+        self.context_model = model.clone();
+        self.context_again = false;
         self.t.breakdown_read = Reading::Pending;
         let (sbx, launch) = (sbx.clone(), launch.clone());
         let (tx, waker) = (self.commands.clone(), self.waker.clone());
         thread::spawn(move || {
-            let breakdown = super::context::read(&sbx, launch, &session).ok();
+            let breakdown = super::context::read(&sbx, launch, &session, model.as_deref().unwrap_or_default()).ok();
             if tx.send(Command::Update(Update::Context(session, breakdown))).is_ok()
                 && let Some(waker) = &waker
             {
@@ -965,11 +981,7 @@ impl Driver {
                 if let Some(poke) = &self.usage_poke {
                     poke();
                 }
-                // Once a session, for the context bar to mark where it compacts;
-                // after that, its window reads it again.
-                if self.t.context_open || (self.t.breakdown.is_none() && self.t.breakdown_read == Reading::Idle) {
-                    self.read_context();
-                }
+                self.read_context();
                 if self.t.next_model.is_some() {
                     if !matches!(stop, Some("end_turn") | None) {
                         self.pause_queue();
@@ -1140,7 +1152,14 @@ impl Driver {
 
     /// A model or effort is set: the next one to restore, or one to remember.
     fn setting_changed(&mut self) {
-        if self.restoring { self.restore_settings() } else { self.remember() }
+        if self.restoring {
+            return self.restore_settings();
+        }
+        self.remember();
+        // Another model can have another window and compact elsewhere.
+        if self.settings().model != self.context_model {
+            self.read_context();
+        }
     }
 
     /// The model and effort in use, as the agent's own values.
@@ -1169,6 +1188,7 @@ impl Driver {
     /// The session begins: sends a prompt that waited for it.
     fn begin(&mut self) {
         self.t.turn = Turn::Idle;
+        self.read_context();
         // A new session's welcome offers to continue the one before.
         if self.t.entries.is_empty() && self.t.last_session.is_none() && self.source.is_none() {
             let cwd = self.cwd();
@@ -3152,6 +3172,14 @@ mod tests {
         assert_eq!((&d.t.breakdown, d.t.breakdown_read), (&None, Reading::Pending));
         d.update(Update::Context("S".into(), Some(read.clone())));
         assert_eq!((&d.t.breakdown, d.t.breakdown_read), (&Some(read.clone()), Reading::Idle));
+        // Asked again meanwhile, it is read once more after.
+        d.t.breakdown_read = Reading::Pending;
+        d.context_launch = Some(Vec::new());
+        d.sandbox_files = Some((Sbx::with_bin("unused"), String::new(), String::new(), Arc::new(Vec::new)));
+        d.read_context();
+        assert!(d.context_again);
+        d.update(Update::Context("S".into(), Some(read.clone())));
+        assert_eq!((d.t.breakdown_read, d.context_again), (Reading::Pending, false));
         // A failed read keeps what was read before.
         d.update(Update::Context("S".into(), None));
         assert_eq!((&d.t.breakdown, d.t.breakdown_read), (&Some(read), Reading::Failed));

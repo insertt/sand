@@ -13,14 +13,21 @@ use serde_json::Value;
 
 use crate::sbx::Sbx;
 
-/// Run by `bash -lc` in the session's directory, with the session as `$1`.
-pub const SCRIPT: &str = concat!(
-    r#"printf '%s\n' '{"type":"control_request","request_id":"sand","#,
-    r#""request":{"subtype":"get_context_usage","detail":"summary"}}' | "#,
-    r#"timeout 25 claude -p --input-format stream-json --output-format stream-json --verbose "#,
-    r#"--resume "$1" --fork-session --no-session-persistence --strict-mcp-config "#,
-    r#"--settings '{"disableAllHooks":true}' 2>/dev/null | grep -m1 '"control_response"'"#,
-);
+/// Run by `bash -lc` in the session's directory, with the session as `$1` and
+/// its model, if known, as `$2`. A session nothing was said in is not saved
+/// yet: a new one then stands in for it, as it starts with the same.
+pub const SCRIPT: &str = r#"
+model=$2
+errors=$(mktemp) || exit 1
+trap 'rm -f "$errors"' EXIT
+ask() {
+  printf '%s\n' '{"type":"control_request","request_id":"sand","request":{"subtype":"get_context_usage","detail":"summary"}}' |
+    timeout 14 claude -p --input-format stream-json --output-format stream-json --verbose \
+      --no-session-persistence --strict-mcp-config --settings '{"disableAllHooks":true}' \
+      ${model:+--model "$model"} "$@" 2>"$errors" | grep -m1 '"control_response"'
+}
+ask --resume "$1" --fork-session || { grep -q 'No conversation found' "$errors" && ask; }
+"#;
 
 const WAIT: Duration = Duration::from_secs(30);
 const MAX_BYTES: usize = 4 * 1024 * 1024;
@@ -44,6 +51,11 @@ pub struct Breakdown {
 }
 
 impl Breakdown {
+    /// The tokens it adds up to, by the estimate.
+    pub fn used(&self) -> u64 {
+        self.categories.iter().map(|c| c.tokens).sum()
+    }
+
     /// The compaction threshold in a window of `size` tokens. None for another
     /// model's window: the threshold came with the model the copy ran.
     pub fn threshold(&self, size: u64) -> Option<u64> {
@@ -73,10 +85,10 @@ impl Breakdown {
     }
 }
 
-/// Asks for the breakdown of `session` with `launch`, the `sbx exec` of
+/// Asks for the breakdown of `session`, running `model`, with `launch`, the `sbx exec` of
 /// [`SCRIPT`]. Blocks for a second or so.
-pub fn read(sbx: &Sbx, mut launch: Vec<OsString>, session: &str) -> Result<Breakdown> {
-    launch.push(session.into());
+pub fn read(sbx: &Sbx, mut launch: Vec<OsString>, session: &str, model: &str) -> Result<Breakdown> {
+    launch.extend([session.into(), model.into()]);
     let out = sbx.capture_bounded(launch, MAX_BYTES, WAIT)?;
     parse(&String::from_utf8_lossy(&out))
 }
@@ -128,6 +140,7 @@ mod tests {
         assert_eq!(ids, ["system_prompt", "messages"]);
         assert_eq!((b.window, b.threshold), (200_000, Some(167_000)));
         assert_eq!(parse(&answer(false)).unwrap().threshold, None, "no compaction, no threshold");
+        assert_eq!(b.used(), 10_000);
         assert!(parse("").is_err());
         assert!(parse(r#"{"response":{"subtype":"error","error":"unknown"}}"#).is_err());
     }

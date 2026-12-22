@@ -1373,6 +1373,13 @@ impl Transcript {
         self.turn_start = None;
     }
 
+    /// The context in use and the window's size: as the agent reports them, and
+    /// before it has, as estimated.
+    pub fn context_use(&self) -> Option<(u64, u64)> {
+        let estimate = || self.breakdown.as_ref().map(|b| (b.used(), b.window));
+        self.context.or_else(estimate).filter(|(_, size)| *size > 0)
+    }
+
     /// Another session or agent: its context is not this one's.
     pub fn forget_context(&mut self) {
         self.context = None;

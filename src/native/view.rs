@@ -2480,7 +2480,7 @@ fn dock(t: &Transcript, composer: &Composer, info: &Info) -> Vec<Node<Msg>> {
 /// window or 150k tokens and red from 90% or 500k, a mark where it compacts.
 /// Hovering says it in words and a click opens [`context_panel`].
 fn context_bar(t: &Transcript) -> Option<Node<Msg>> {
-    let (used, size) = t.context.filter(|(_, size)| *size > 0)?;
+    let (used, size) = t.context_use()?;
     let of = |tokens: u64| (tokens as f64 / size as f64).min(1.0);
     let mut title = vec![
         format!("Context {:.0}% used", of(used) * 100.0),
@@ -2536,7 +2536,7 @@ fn context_panel(t: &Transcript, info: &Info) -> Node<Msg> {
             .child(ui::text(share(tokens, size)).key("share").role("sand.context.share"))
     };
     let mut body = ui::col().key("body").role("omp.context");
-    if let Some((used, size)) = t.context.filter(|(_, size)| *size > 0) {
+    if let Some((used, size)) = t.context_use() {
         let of = |tokens: u64| (tokens as f64 / size as f64).min(1.0);
         let breakdown = t.breakdown.as_ref();
         let threshold = breakdown.and_then(|b| b.threshold(size));
@@ -2605,7 +2605,9 @@ fn context_panel(t: &Transcript, info: &Info) -> Node<Msg> {
             .child(ui::col().key("rows").role("sand.context.rows").children(rows));
     }
     let note = match t.breakdown_read {
-        _ if t.context.is_none() => format!("{} has not reported its context yet.", info.product),
+        _ if t.context_use().is_none() && t.breakdown_read != Reading::Pending => {
+            format!("{} has not reported its context yet.", info.product)
+        }
         Reading::Unsupported if t.breakdown.is_none() => {
             format!("{} does not say what fills its context.", info.product)
         }
@@ -4654,6 +4656,13 @@ mod tests {
         let expected =
             [("System prompt", "12.5k"), ("Messages", "37.5k"), ("Auto-compact buffer", "40k"), ("Free space", "110k")];
         assert_eq!(rows(&v), expected.map(|(a, b)| (a.to_string(), b.to_string())), "scaled to what is used");
+
+        // Before the agent reports its use, the estimate stands in.
+        t.context = None;
+        let v = view(&t, &Composer::default(), &info());
+        let bar = find(region(&v, 1), "omp.composer.context").unwrap();
+        assert_eq!(bar.props()["title"], "Context 20% used\n40k of 200k tokens\nAuto-compact at 80%");
+        t.context = Some((50_000, 200_000));
 
         // Without a breakdown (Codex), the total alone.
         t.breakdown = None;
