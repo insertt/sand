@@ -321,6 +321,7 @@ impl Driver {
             changed |= self.drain_agent();
             // The harness can change, and with it `info`; a client that attaches, the features.
             self.info.tern_tray = session.caps().has_feature("tray");
+            changed |= self.composer.poll_pastes(false).unwrap_or(true);
             changed |= self.upload_thumbnails(session);
             changed |= self.images.poll(
                 &mut self.t,
@@ -345,6 +346,11 @@ impl Driver {
                 break;
             }
             let timeout = poll.or_else(|| next_countdown.map(|at| Duration::from_secs(at - now)));
+            let timeout = if self.composer.editing_pastes() {
+                Some(timeout.unwrap_or(super::paste::POLL).min(super::paste::POLL))
+            } else {
+                timeout
+            };
             match session.next(timeout)? {
                 None => continue,
                 Some(Input::Key(key)) => {
@@ -1170,6 +1176,9 @@ impl Driver {
         if (self.composer.is_empty() && self.composer.images.is_empty()) || self.t.turn == Turn::Exited {
             return;
         }
+        if !self.pastes_ready() {
+            return;
+        }
         self.t.view_agent(None);
         if !self.composer.images.is_empty() && !self.can_image && self.session.is_some() {
             let product = &self.info.product;
@@ -1360,6 +1369,9 @@ impl Driver {
     fn finish_queue_edit(&mut self, save: bool) {
         let Some((from_end, _)) = self.t.queue_edit else { return };
         if save {
+            if !self.pastes_ready() {
+                return;
+            }
             let text = self.composer.expand(&self.composer.draft);
             if text.trim().is_empty() && self.composer.images.is_empty() {
                 self.composer.refuse("Enter a message or cancel to keep the original", "warning");
@@ -1386,6 +1398,12 @@ impl Driver {
             self.composer = *draft;
         }
         self.flush_queue();
+    }
+
+    /// Takes the last saves of the pastes open in a split. False holds the
+    /// message: a save could not be read, or edits there may not be saved yet.
+    fn pastes_ready(&mut self) -> bool {
+        self.composer.poll_pastes(true).is_ok() && !self.composer.warn_open_pastes()
     }
 
     /// Sends the next follow-up, when the agent is free and the queue runs.
@@ -1828,6 +1846,9 @@ impl Driver {
             return self.finish_queue_edit(true);
         }
         if (self.composer.is_empty() && self.composer.images.is_empty()) || self.t.turn == Turn::Exited {
+            return;
+        }
+        if !self.pastes_ready() {
             return;
         }
         // It goes to the conversation, not to the subagent on screen.
@@ -2408,6 +2429,7 @@ impl Driver {
                     self.resume(session);
                 }
             }
+            Msg::EditPaste(id) => self.composer.edit_paste(id),
             // By id, so a `remove` that comes twice takes out only its own image.
             Msg::RemoveImage(id) => self.composer.images.retain(|i| i.id != id),
             Msg::PreviewImage(image) => self.t.preview = Some(image),
@@ -2981,6 +3003,63 @@ mod tests {
         d.msg(Msg::Queue(d.t.queue_revision, QueueAction::Remove(0)));
         d.msg(Msg::Send(d.composer.draft.clone()));
         assert_eq!(d.t.queue.last().map(|p| p.text.as_str()), Some("one\ntwo\nthree\nfour"));
+    }
+
+    #[test]
+    fn saving_queued_pastes_expands_them_from_the_editing_composer() {
+        for mouse in [false, true] {
+            let mut d = working();
+            type_and_send(&mut d, "start");
+            type_and_send(&mut d, "queued");
+            d.composer.paste("draft\nb\nc\nd");
+            d.msg(Msg::Queue(d.t.queue_revision, QueueAction::Edit(0)));
+            d.composer.paste("edited\nb\nc\nd");
+            if mouse {
+                d.msg(Msg::Queue(d.t.queue_revision, QueueAction::Save));
+            } else {
+                d.key(&Key::named("enter"));
+            }
+            assert_eq!(d.t.queue[0].text, "queuededited\nb\nc\nd");
+            assert_eq!(d.composer.expand(&d.composer.draft), "draft\nb\nc\nd");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_paste_still_open_in_a_split_holds_the_message_once() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("tern");
+        fs::write(&bin, "#!/bin/sh\nexec sleep 30\n").unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+        let sends: [fn(&mut Driver); 4] = [
+            |d| d.key(&Key::named("enter")),
+            |d| d.key(&Key { ctrl: true, ..Key::named("enter") }),
+            |d| d.msg(Msg::Submit),
+            |d| d.msg(Msg::Send(d.composer.draft.clone())),
+        ];
+        for send in sends {
+            let mut d = working();
+            d.composer.paste("one\ntwo\nthree\nfour");
+            d.composer.edit_paste_with(1, bin.as_os_str());
+            let draft = d.composer.draft.clone();
+            send(&mut d);
+            assert_eq!((d.t.turn, &d.composer.draft), (Turn::Idle, &draft));
+            assert!(d.composer.alert().unwrap().text.contains("still open"));
+            send(&mut d);
+            assert!(matches!(d.t.entries.last(), Some(Entry::User(text, _)) if text == "one\ntwo\nthree\nfour"));
+        }
+        // Saving an edited follow-up asks too.
+        let mut d = working();
+        type_and_send(&mut d, "start");
+        type_and_send(&mut d, "queued");
+        d.msg(Msg::Queue(d.t.queue_revision, QueueAction::Edit(0)));
+        d.composer.paste("one\ntwo\nthree\nfour");
+        d.composer.edit_paste_with(1, bin.as_os_str());
+        d.key(&Key::named("enter"));
+        assert!(d.t.queue_edit.is_some());
+        d.key(&Key::named("enter"));
+        assert_eq!(d.t.queue, [Prompt::text("queuedone\ntwo\nthree\nfour")]);
     }
 
     #[test]

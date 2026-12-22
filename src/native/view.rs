@@ -809,6 +809,8 @@ pub enum Msg {
     DismissFailure,
     /// A pasted image taken out of the next message, by its id.
     RemoveImage(u64),
+    /// Edit a collapsed paste in an adjacent Tern file block.
+    EditPaste(usize),
     /// An image shown full size over the session, and that closed.
     PreviewImage(Preview),
     ClosePreview,
@@ -3158,6 +3160,28 @@ fn composer_node(t: &Transcript, composer: &Composer, info: &Info) -> Node<Msg> 
     if let Some(node) = t.permission.as_ref().and_then(|p| approval(t, p)) {
         col = col.child(node);
     }
+    let pastes = composer.paste_chips();
+    if !pastes.is_empty() {
+        let chips = pastes.into_iter().map(|(id, (size, editing))| {
+            let label = if editing { format!("Editing paste #{id}") } else { format!("Paste #{id}") };
+            let chip = ui::attachment(label).key(id).variant("chip").mime("text/plain").size(size as u64);
+            if editing {
+                chip
+            } else {
+                chip.actions(vec![IconAction::new("edit").icon("pencil").title("Edit in a split")])
+                    .on_action("edit", Msg::EditPaste(id))
+            }
+        });
+        col = col.child(
+            ui::row()
+                .key("pastes")
+                .role("sand.pastes")
+                .prop("composerPart", "attachments")
+                .wrap(true)
+                .gap("sm")
+                .children(chips),
+        );
+    }
     if !composer.images.is_empty() {
         col = col.child(attachments("images", &composer.images, true).prop("composerPart", "attachments"));
     }
@@ -5158,6 +5182,8 @@ mod tests {
         let toast = &region(&v, 2)[0];
         assert_eq!((toast.kind(), toast.props()["ttl"].as_u64()), ("toast", Some(8000)));
         assert!(format!("{:?}", toast.props()).contains("Paste again to expand"));
+        let chips = find(region(&v, 1), "sand.pastes").unwrap();
+        assert_eq!(chips.child_nodes()[0].props()["actions"][0]["act"], "edit");
         let editor = find(region(&v, 1), "sand.composer").unwrap().child_nodes().iter().find(|n| n.kind() == "editor");
         assert_eq!(editor.unwrap().props()["decor"], json!([{"from": 0, "to": 25, "s": "strong"}]), "in bold");
     }

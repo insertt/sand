@@ -91,6 +91,10 @@ pub struct Composer {
     /// Texts pasted as placeholders, `[Pasted text #N]` being `pastes[N - 1]`;
     /// kept so an undone or restored draft still expands.
     pastes: Vec<String>,
+    /// Editors belong to this draft, even if a different composer takes its place.
+    editors: BTreeMap<usize, super::paste::Editor>,
+    /// Said once that a paste is still open: the next Enter sends.
+    warned: bool,
     /// The paste last made a placeholder, which pasting again expands.
     last_paste: Option<usize>,
     /// When that paste was made, for the hint that says so.
@@ -441,6 +445,122 @@ impl Composer {
         out
     }
 
+    /// One edit control per distinct paste in this draft.
+    pub fn paste_chips(&self) -> BTreeMap<usize, (usize, bool)> {
+        placeholders(&self.draft)
+            .into_iter()
+            .filter_map(|(_, id)| {
+                let text = self.pastes.get(id.checked_sub(1)?)?;
+                Some((id, (text.len(), self.editors.contains_key(&id))))
+            })
+            .collect()
+    }
+
+    pub fn edit_paste(&mut self, id: usize) {
+        if self.paste_chips().get(&id).is_none_or(|(_, open)| *open) {
+            return;
+        }
+        match super::paste::Editor::open(&self.pastes[id - 1]) {
+            Ok(editor) => {
+                self.editors.insert(id, editor);
+                self.warned = false;
+            }
+            Err(err) => self.refuse(format!("Could not edit paste #{id}: {err}"), "error"),
+        }
+    }
+
+    /// [`Composer::edit_paste`] with a stand-in for `tern`.
+    #[cfg(all(test, unix))]
+    pub fn edit_paste_with(&mut self, id: usize, bin: &std::ffi::OsStr) {
+        // Another test's fork can hold the script just written open for a moment.
+        let editor = loop {
+            match super::paste::Editor::start(bin, &self.pastes[id - 1]) {
+                Err(err) if err.kind() == std::io::ErrorKind::ExecutableFileBusy => std::thread::yield_now(),
+                started => break started.unwrap(),
+            }
+        };
+        self.editors.insert(id, editor);
+        self.warned = false;
+    }
+
+    pub fn editing_pastes(&self) -> bool {
+        !self.editors.is_empty()
+    }
+
+    /// Whether to hold the message because a paste is still open in a split,
+    /// saying so. sand sees only what was saved there, and sending takes the
+    /// file away. Once per editor: the person may well mean to send.
+    pub fn warn_open_pastes(&mut self) -> bool {
+        let Some(id) = self.editors.keys().next().filter(|_| !self.warned) else { return false };
+        let text = format!("Paste #{id} is still open. Save it there first, then press Enter again to send");
+        self.refuse(text, "warning");
+        self.warned = true;
+        true
+    }
+
+    /// Retire the editor as soon as the placeholder leaves this draft. A
+    /// subsequent undo or recall must not pick up a later save.
+    /// On error, show the problem and hold a submission in progress so
+    /// the user can check the retained version before sending.
+    pub fn poll_pastes(&mut self, force: bool) -> std::io::Result<bool> {
+        if self.editors.is_empty() {
+            return Ok(false);
+        }
+        let chips = self.paste_chips();
+        let mut changed = false;
+        let mut failed = None;
+        for (id, mut editor) in std::mem::take(&mut self.editors) {
+            if !chips.contains_key(&id) {
+                continue;
+            }
+            match editor.poll(force) {
+                Ok((text, closed)) => {
+                    if let Some(text) = text {
+                        changed |= self.replace_paste(id, text);
+                    }
+                    if !closed {
+                        self.editors.insert(id, editor);
+                    }
+                    changed |= closed;
+                }
+                Err(err) => {
+                    self.refuse(format!("Paste #{id} kept its previous text: {err}"), "warning");
+                    failed = Some(err);
+                }
+            }
+        }
+        failed.map_or(Ok(changed), Err)
+    }
+
+    /// Adjust the displayed line count and keep the caret and selection on
+    /// the same side of each placeholder, including after non-ASCII text.
+    fn replace_paste(&mut self, id: usize, text: String) -> bool {
+        if self.pastes[id - 1] == text {
+            return false;
+        }
+        let label = placeholder(id, text.matches('\n').count());
+        for (span, n) in placeholders(&self.draft).into_iter().rev() {
+            if n != id {
+                continue;
+            }
+            let start = self.draft[..span.start].chars().count();
+            // The placeholder itself contains only ASCII.
+            let adjust = |cursor: usize| {
+                if cursor >= start + span.len() {
+                    cursor - span.len() + label.len()
+                } else {
+                    cursor.min(start + label.len())
+                }
+            };
+            self.anchor = self.anchor.map(adjust);
+            self.cursor = adjust(self.cursor);
+            self.draft.replace_range(span, &label);
+        }
+        self.pastes[id - 1] = text;
+        self.hint = None;
+        true
+    }
+
     /// Where the draft's placeholders of pastes are, in UTF-16 units, for the
     /// editor to mark them.
     pub fn placeholders_utf16(&self) -> Vec<(usize, usize)> {
@@ -720,6 +840,28 @@ mod tests {
         assert_eq!(c.draft, "one\ntwo");
         assert!(c.key(&Key { ctrl: true, ..key("u") }));
         assert!(c.is_empty());
+    }
+
+    #[test]
+    fn a_save_only_updates_its_paste_and_retains_the_selection() {
+        let mut c = Composer::default();
+        c.insert("🌏 ");
+        c.paste("a\nb\nc\nd");
+        c.paste("1\n2\n3\n4");
+        c.insert(" end");
+        let before = c.sent_of(&c.draft);
+        c.anchor = Some(1);
+        assert!(c.replace_paste(1, "changed".into()));
+        assert_eq!(c.draft, "🌏 [Pasted text #1][Pasted text #2 +3 lines] end");
+        assert_eq!(c.expand(&c.draft), "🌏 changed1\n2\n3\n4 end");
+        assert_eq!(c.cursor_utf16(), c.draft.encode_utf16().count());
+        assert_eq!(c.anchor_utf16(), Some(2));
+        assert_eq!(before.pastes[&1], "a\nb\nc\nd");
+        assert_eq!(c.paste_chips().len(), 2);
+        c.take();
+        assert!(c.paste_chips().is_empty());
+        c.edit_paste(1);
+        assert!(!c.editing_pastes());
     }
 
     #[test]
