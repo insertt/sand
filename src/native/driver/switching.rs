@@ -296,6 +296,9 @@ impl Driver {
         self.t.modes.clear();
         self.asked_mode = None;
         self.asked_model = None;
+        self.restore = None;
+        self.restoring = false;
+        self.remembered = None;
         // A worktree may have been opened in a parent repository's sandbox.
         // Only pin a sandbox name when its primary mount is this workspace.
         self.other_sandbox = (self.workspace == self.info.workspace_dir).then(|| self.info.sandbox.clone());

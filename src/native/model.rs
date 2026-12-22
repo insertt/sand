@@ -581,6 +581,24 @@ impl ConfigOption {
     }
 }
 
+/// The choice that stands for the model `model`: the choice's own value, or
+/// the name a transcript has for it (`claude-opus-5-6` for "Opus 5.6"), or
+/// else its family's (`opus`), once that version is no longer offered.
+pub fn model_choice<'a>(choices: &'a [Choice], model: &str) -> Option<&'a Choice> {
+    if let Some(exact) = choices.iter().find(|c| c.id == model) {
+        return Some(exact);
+    }
+    let plain = |name: &str| name.to_lowercase().replace(['-', '.'], " ");
+    let name = plain(model.strip_prefix("claude-")?);
+    // Some ids end in their date (`claude-haiku-4-5-20251001`).
+    let name = match name.rsplit_once(' ') {
+        Some((rest, date)) if date.len() == 8 && date.bytes().all(|b| b.is_ascii_digit()) => rest,
+        _ => &name,
+    };
+    let family = name.split(' ').next()?;
+    choices.iter().find(|c| plain(&c.name) == name).or_else(|| choices.iter().find(|c| c.id == family))
+}
+
 /// Which setting a chip changes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Setting {
@@ -1530,6 +1548,24 @@ mod tests {
             updated: Some(updated.into()),
             ..SessionEntry::default()
         }
+    }
+
+    #[test]
+    fn a_transcripts_model_finds_the_agents_choice() {
+        let choice = |id: &str, name: &str| Choice { id: id.into(), name: name.into(), description: None };
+        let choices = [
+            choice("opus[1m]", "Opus 5.6 (1M context)"),
+            choice("opus", "Opus 5.6"),
+            choice("haiku", "Haiku 4.5"),
+            choice("gpt-6.3-astra", "GPT-6.3 Astra"),
+        ];
+        let found = |model: &str| model_choice(&choices, model).map(|c| c.id.as_str());
+        assert_eq!(found("opus[1m]"), Some("opus[1m]"), "the agent's own value");
+        assert_eq!(found("claude-opus-5-6"), Some("opus"));
+        assert_eq!(found("claude-haiku-4-5-20251001"), Some("haiku"));
+        assert_eq!(found("claude-opus-5-5"), Some("opus"), "its family, once the version is gone");
+        assert_eq!(found("gpt-6.3-astra"), Some("gpt-6.3-astra"));
+        assert_eq!((found("claude-sonnet-5-6"), found("gpt-5")), (None, None));
     }
 
     #[test]

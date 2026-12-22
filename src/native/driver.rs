@@ -34,7 +34,7 @@ use super::{ChatSpec, Command, ConfirmAnswer, Mounts, Update};
 use crate::log::Line;
 use crate::network::{Answered, Asked, Outcome};
 use crate::sbx::Sbx;
-use crate::transcript::{self, Session as History};
+use crate::transcript::{self, Session as History, Settings};
 
 /// Said in the transcript when host actions start being approved without asking.
 const AUTO_ON: &str = "Host actions are approved without asking until you turn it off with the icon beside the mode, \
@@ -88,6 +88,12 @@ pub struct Driver {
     session: Option<String>,
     asked_mode: Option<String>,
     asked_model: Option<String>,
+    /// The model and effort the session being opened last ran with, until the
+    /// agent has them again; `restoring` once it is open and they are set.
+    restore: Option<Settings>,
+    restoring: bool,
+    /// The session's model and effort last written down, and its key.
+    remembered: Option<(String, Settings)>,
     /// What the agent said it can do with sessions and prompts (`initialize`).
     can_load: bool,
     can_image: bool,
@@ -181,6 +187,9 @@ impl Driver {
             session: None,
             asked_mode: None,
             asked_model: None,
+            restore: None,
+            restoring: false,
+            remembered: None,
             can_load: false,
             can_image: false,
             can_embed: false,
@@ -761,6 +770,7 @@ impl Driver {
             }
             (Call::LoadSession | Call::ResumeSession, Err(err)) => {
                 self.t.resuming = None;
+                self.restore = None;
                 self.session = self.previous.take();
                 if let Some(found) = self.source.take() {
                     self.carry(found);
@@ -778,6 +788,8 @@ impl Driver {
                 self.provider_title = None;
                 let original = self.previous.take().unwrap_or_default();
                 self.session = result["sessionId"].as_str().map(str::to_string);
+                // The copy goes on with what the original runs with.
+                self.restore = Some(self.settings());
                 self.t.entries.push(Entry::Notice(format!(
                     "Forked: this conversation goes on in a new session; /resume {original} returns to the original"
                 )));
@@ -832,6 +844,8 @@ impl Driver {
             (Call::Prompt, Ok(result)) => {
                 let stop = result["stopReason"].as_str();
                 self.t.turn_ended(stop, &result["usage"], now);
+                // The agent can change them during a turn (`/model` as a prompt).
+                self.remember();
                 // ACP can report a model failure as a successful response with a stop reason.
                 let failure = match stop {
                     Some("max_tokens") => Some("Token limit reached"),
@@ -885,11 +899,20 @@ impl Driver {
                 }
             }
             (Call::SetMode, Ok(_)) => self.t.mode = self.asked_mode.take().or(self.t.mode.take()),
-            (Call::SetModel, Ok(_)) => self.t.model = self.asked_model.take().or(self.t.model.take()),
-            (Call::SetConfig, Ok(result)) => self.t.set_options(&result["configOptions"]),
+            (Call::SetModel, Ok(_)) => {
+                self.t.model = self.asked_model.take().or(self.t.model.take());
+                self.setting_changed();
+            }
+            (Call::SetConfig, Ok(result)) => {
+                self.t.set_options(&result["configOptions"]);
+                self.setting_changed();
+            }
             (Call::SetModel | Call::SetConfig, Err(err)) => {
                 self.asked_model = None;
                 self.composer.refuse(format!("The setting could not be changed: {err}"), "error");
+                if self.restoring {
+                    self.restore_settings();
+                }
             }
             (Call::SetMode, Err(err)) => {
                 self.asked_mode = None;
@@ -954,8 +977,8 @@ impl Driver {
         self.t.queue_paused = !self.t.queue.is_empty();
     }
 
-    /// A session is ready (new or resumed): takes its modes, models and
-    /// settings, and sends a prompt that waited for it.
+    /// A session is open (new or resumed): takes its modes, models and
+    /// settings, and first goes back to the model and effort it last ran with.
     fn ready(&mut self, result: &Value) {
         let modes = &result["modes"];
         if let Some(available) = modes["availableModes"].as_array() {
@@ -966,6 +989,84 @@ impl Driver {
         }
         self.t.set_models(&result["models"]);
         self.t.set_options(&result["configOptions"]);
+        self.restore_settings();
+    }
+
+    /// Sets what is left of `restore`, one setting at a time (the efforts on
+    /// offer depend on the model), then lets the session begin. An agent can
+    /// open a session with the model and effort its settings file has.
+    fn restore_settings(&mut self) {
+        self.restoring = false;
+        while let Some(wanted) = &mut self.restore {
+            let (setting, value) = if let Some(model) = wanted.model.take() {
+                (Setting::Model, model)
+            } else if let Some(effort) = wanted.effort.take() {
+                (Setting::Effort, effort)
+            } else {
+                self.restore = None;
+                break;
+            };
+            let (choices, current) = self.t.choices(setting);
+            let choice = match setting {
+                Setting::Model => super::model::model_choice(choices, &value),
+                _ => choices.iter().find(|c| c.id == value),
+            };
+            match choice.map(|c| c.id.clone()) {
+                Some(id) if current != Some(&id) => {
+                    if self.set(setting, &id) {
+                        self.restoring = true;
+                        self.t.turn = Turn::Starting;
+                        return;
+                    }
+                }
+                None if setting == Setting::Model && !choices.is_empty() => {
+                    let now = self.t.model_name().unwrap_or("the default model").to_string();
+                    self.t
+                        .entries
+                        .push(Entry::Notice(format!("{value} is no longer offered; this session uses {now}")));
+                }
+                _ => {}
+            }
+        }
+        self.begin();
+    }
+
+    /// A model or effort is set: the next one to restore, or one to remember.
+    fn setting_changed(&mut self) {
+        if self.restoring { self.restore_settings() } else { self.remember() }
+    }
+
+    /// The model and effort in use, as the agent's own values.
+    fn settings(&self) -> Settings {
+        let current = |setting| self.t.choices(setting).1.filter(|v| !v.is_empty()).map(str::to_string);
+        Settings { model: current(Setting::Model), effort: current(Setting::Effort) }
+    }
+
+    /// Writes down the model and effort of this session, for when it is opened again.
+    fn remember(&mut self) {
+        // While one opens, what shows is not its own yet.
+        if self.t.turn == Turn::Starting {
+            return;
+        }
+        let (Some(session), Some(others)) = (&self.session, &self.others) else { return };
+        let now = (format!("{}:{session}", self.info.harness), self.settings());
+        if now.1 == Settings::default() || self.remembered.as_ref() == Some(&now) {
+            return;
+        }
+        if let Err(e) = others.finder.remember(&self.info.sandbox, &now.0, &now.1) {
+            self.t.note(format!("Could not remember the session's model: {e:#}"), "warning");
+        }
+        self.remembered = Some(now);
+    }
+
+    /// What a session last ran with: written down, or else as its transcript says.
+    fn last_settings(&self, session: &History) -> Settings {
+        let stored = || self.others.as_ref()?.finder.settings(session.sandbox.as_deref()?, &session.key());
+        stored().unwrap_or_else(|| session.settings())
+    }
+
+    /// The session begins: sends a prompt that waited for it.
+    fn begin(&mut self) {
         self.t.turn = Turn::Idle;
         // A new session's welcome offers to continue the one before.
         if self.t.entries.is_empty() && self.t.last_session.is_none() && self.source.is_none() {
@@ -1045,6 +1146,7 @@ impl Driver {
                 self.t.last_session = None;
                 self.session = None;
                 self.source = None;
+                self.restore = None;
                 if let Some(c) = self.client() {
                     c.history = None;
                 }
@@ -1131,6 +1233,12 @@ impl Driver {
             return;
         }
         self.sent_here = false;
+        self.restoring = false;
+        let opened = self.source.as_ref().filter(|s| s.id == session.id).map(|s| self.last_settings(s));
+        self.restore = opened.or_else(|| {
+            let key = format!("{}:{}", self.info.harness, session.id);
+            self.others.as_ref()?.finder.settings(&self.info.sandbox, &key)
+        });
         self.provider_title = session.title.clone();
         self.previous = self.session.replace(session.id.clone());
         self.t.reset_conversation();
@@ -1273,6 +1381,7 @@ impl Driver {
             return;
         }
         self.source = None;
+        self.restore = None;
         if let Some(c) = self.client() {
             c.history = None;
         }
@@ -1297,6 +1406,9 @@ impl Driver {
         if let Some(c) = self.client() {
             c.history = Some(note);
         }
+        // From this harness (another sandbox, or the host), it keeps its model.
+        let used = found.last_used();
+        self.restore = (used.kind.harness() == self.info.harness).then(|| self.last_settings(used));
         self.source = Some(found);
         self.t.picker = None;
         self.t.reset_conversation();
@@ -1384,6 +1496,7 @@ impl Driver {
                 link.text = files::contents(root, &self.mounts, link);
             }
         }
+        self.remember();
         self.t.notes.clear();
         self.sent_here = true;
         self.t.prompt(&prompt, Instant::now());
@@ -2065,14 +2178,19 @@ impl Driver {
 
     /// Switches `setting` to `value`, one of the agent's choices.
     fn pick(&mut self, setting: Setting, value: &str) {
-        let Some(session) = self.session.clone() else { return };
-        if self.t.turn == Turn::Starting {
+        if self.session.is_none() || self.t.turn == Turn::Starting {
             return;
         }
         if setting == Setting::Model {
             self.preview_agent = None;
             self.t.next_model = None;
         }
+        self.set(setting, value);
+    }
+
+    /// Asks the agent for `value`; false when it already has it.
+    fn set(&mut self, setting: Setting, value: &str) -> bool {
+        let Some(session) = self.session.clone() else { return false };
         let sent = match self.t.option(setting) {
             Some(option) if option.current != value => {
                 let id = option.id.clone();
@@ -2086,9 +2204,10 @@ impl Driver {
                 self.asked_mode = Some(value.to_string());
                 self.client().map(|c| c.set_mode(&session, value))
             }
-            _ => return,
+            _ => return false,
         };
         self.check(sent);
+        true
     }
 
     /// Shift+Tab: the next mode, as the mode chip would pick it.
@@ -2852,6 +2971,7 @@ mod tests {
             cwd: Some("/w".into()),
             title: Some("fix the login".into()),
             model: Some("astra".into()),
+            effort: Some("high".into()),
             updated: 1_797_851_710,
             path: file,
             sandbox: Some("codex-w".into()),
@@ -3052,6 +3172,101 @@ mod tests {
         assert_eq!((d.session.as_deref(), d.t.turn), (None, Turn::Starting));
         assert!(d.source.is_none() && d.client().unwrap().history.is_none(), "without the history");
         assert_eq!(sent.methods().last().map(String::as_str), Some("session/new"));
+    }
+
+    /// An agent that opens every session on Sonnet at medium, as its settings
+    /// file says; high effort comes with Opus only.
+    fn configured(model: &str, effort: &str) -> Value {
+        let efforts: &[&str] = if model == "opus" { &["medium", "high"] } else { &["medium"] };
+        let efforts: Vec<Value> = efforts.iter().map(|e| serde_json::json!({"value": e, "name": e})).collect();
+        serde_json::json!({"configOptions": [
+            {"id": "model", "category": "model", "currentValue": model, "options": [
+                {"value": "opus", "name": "Opus 5.6"}, {"value": "sonnet", "name": "Sonnet 5.6"}]},
+            {"id": "effort", "category": "thought_level", "currentValue": effort, "options": efforts}]})
+    }
+
+    /// A chat in the sandbox `one`, whose history is in `dir`.
+    fn with_history(dir: &Path) -> (Driver, Sent) {
+        let config = crate::config::Config::default();
+        let dirs = crate::paths::Dirs { data: dir.into(), home: dir.into(), config_file: dir.join("config.toml") };
+        fs::create_dir_all(dirs.history_dir("one")).unwrap();
+        let mut d = idle();
+        d.info.harness = "claude".into();
+        d.info.sandbox = "one".into();
+        d.others = Some(super::super::Others {
+            finder: transcript::Finder::new(&dirs, &config),
+            runtime: dirs.runtime_dir("one"),
+            sandbox_home: "/home/agent".into(),
+        });
+        let sent = Sent::default();
+        let (_tx, rx) = std::sync::mpsc::channel();
+        d.attach(Client::new(Box::new(sent.clone()), None), rx, None, None, "/w".into());
+        d.can_load = true;
+        d.session = Some("S".into());
+        d.t.turn = Turn::Idle;
+        (d, sent)
+    }
+
+    fn in_use(d: &Driver) -> (Option<&str>, Option<&str>) {
+        (d.t.choices(Setting::Model).1, d.t.choices(Setting::Effort).1)
+    }
+
+    #[test]
+    fn a_resumed_session_goes_back_to_its_model_and_effort_before_anything_is_sent() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut d, _) = with_history(dir.path());
+        d.t.set_options(&configured("sonnet", "medium")["configOptions"]);
+        d.msg(Msg::Pick(Setting::Model, "opus".into()));
+        d.response(Call::SetConfig, Ok(configured("opus", "medium")), Instant::now());
+        d.msg(Msg::Pick(Setting::Effort, "high".into()));
+        d.response(Call::SetConfig, Ok(configured("opus", "high")), Instant::now());
+
+        // Another run of sand: the agent opens it with its own defaults.
+        let (mut d, sent) = with_history(dir.path());
+        d.resume(SessionEntry { id: "S".into(), ..SessionEntry::default() });
+        d.send(Prompt::text("go on"));
+        d.response(Call::LoadSession, Ok(configured("sonnet", "medium")), Instant::now());
+        assert_eq!(d.t.turn, Turn::Starting, "the message waits");
+        d.response(Call::SetConfig, Ok(configured("opus", "medium")), Instant::now());
+        assert_eq!(d.t.turn, Turn::Starting, "the effort is offered with the model");
+        d.response(Call::SetConfig, Ok(configured("opus", "high")), Instant::now());
+        assert_eq!((in_use(&d), d.t.turn), ((Some("opus"), Some("high")), Turn::Working));
+        assert_eq!(
+            sent.methods(),
+            ["initialize", "session/load", "session/set_config_option", "session/set_config_option", "session/prompt"]
+        );
+
+        // Nothing carries over to a new session.
+        d.response(Call::Prompt, Ok(serde_json::json!({"stopReason": "end_turn"})), Instant::now());
+        d.builtin(Builtin::New);
+        let mut new = configured("sonnet", "medium");
+        new["sessionId"] = "N".into();
+        d.response(Call::NewSession, Ok(new), Instant::now());
+        assert_eq!((in_use(&d), d.t.turn), ((Some("sonnet"), Some("medium")), Turn::Idle));
+    }
+
+    #[test]
+    fn a_session_sand_has_no_settings_for_takes_them_from_its_transcript() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = |model: &str| {
+            let (mut d, _) = with_history(dir.path());
+            let mut found = codex_session(dir.path());
+            found.kind = crate::transcript::Kind::Claude;
+            found.sandbox = Some("one".into());
+            found.model = Some(model.into());
+            d.open_history(found);
+            d.response(Call::LoadSession, Ok(configured("sonnet", "medium")), Instant::now());
+            d
+        };
+        let mut d = open("claude-opus-5-6");
+        assert!(d.restoring);
+        // Refused, the session still begins.
+        d.response(Call::SetConfig, Err("no".into()), Instant::now());
+        assert!(d.t.turn == Turn::Idle && d.composer.alert().is_some());
+
+        let d = open("claude-fable-5");
+        assert_eq!((in_use(&d), d.t.turn), ((Some("sonnet"), Some("medium")), Turn::Idle));
+        assert!(d.t.entries.iter().any(|e| matches!(e, Entry::Notice(n) if n.contains("no longer offered"))));
     }
 
     #[test]

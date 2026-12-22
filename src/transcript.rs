@@ -92,6 +92,8 @@ pub struct Session {
     pub title: Option<String>,
     /// The model its last response came from (`claude-opus-5-5`, `astra`).
     pub model: Option<String>,
+    /// The reasoning effort of that response.
+    pub effort: Option<String>,
     /// Time of the last response, falling back to file modification time.
     pub updated: i64,
     pub path: PathBuf,
@@ -114,6 +116,11 @@ impl Session {
 
     pub fn key(&self) -> String {
         format!("{}:{}", self.kind.harness(), self.id)
+    }
+
+    /// The model and effort of its last response, as its transcript says.
+    pub fn settings(&self) -> Settings {
+        Settings { model: self.model.clone(), effort: self.effort.clone() }
     }
 
     pub fn parts(&self) -> impl Iterator<Item = &Session> {
@@ -175,6 +182,8 @@ struct Parsed {
     /// Only actual assistant text confirms a change in model and activity.
     answered: bool,
     response_model: Option<String>,
+    effort: Option<String>,
+    response_effort: Option<String>,
     responded_at: Option<i64>,
     items: Vec<Item>,
     /// Codex: messages read from the model's items, dropped when the rollout
@@ -213,6 +222,7 @@ impl Parsed {
         if self.items[start..].iter().any(|i| matches!(i, Item::Agent(_))) {
             self.answered = true;
             self.response_model.clone_from(&self.model);
+            self.response_effort.clone_from(&self.effort);
             self.responded_at = value["timestamp"].as_str().and_then(crate::activity::parse_timestamp);
         }
     }
@@ -263,6 +273,7 @@ impl Parsed {
                     return;
                 }
                 self.model = Some(model);
+                self.effort = text(&v["effort"]);
             }
             for block in content.as_array().into_iter().flatten() {
                 match block["type"].as_str() {
@@ -313,6 +324,10 @@ impl Parsed {
         }
         // A slash command the person typed, as `/name args`.
         if let Some(name) = between(text, "<command-name>", "</command-name>") {
+            // Changing a setting (which the adapter records too) says nothing in the conversation.
+            if matches!(name.trim(), "/model" | "/effort") {
+                return;
+            }
             let args = between(text, "<command-args>", "</command-args>").unwrap_or_default();
             let command = format!("{} {}", name.trim(), args.trim());
             self.user(command.trim().to_string());
@@ -347,6 +362,7 @@ impl Parsed {
                 self.cwd = self.cwd.take().or_else(|| text(&payload["cwd"]));
                 if let Some(model) = text(&payload["model"]) {
                     self.model = Some(model);
+                    self.effort = text(&payload["effort"]);
                 }
             }
             "compacted" => {
@@ -564,7 +580,10 @@ fn describe(kind: Kind, path: &Path, sandbox: Option<String>) -> Option<Session>
     }
     // The model last used is near the end of a long transcript.
     let mut answered = parsed.answered;
-    let mut model = parsed.response_model.or(parsed.model);
+    let (mut model, mut effort) = match parsed.response_model {
+        Some(model) => (Some(model), parsed.response_effort),
+        None => (parsed.model, parsed.effort),
+    };
     let mut responded_at = parsed.responded_at;
     let mut title = parsed.title;
     if len > HEAD {
@@ -575,7 +594,9 @@ fn describe(kind: Kind, path: &Path, sandbox: Option<String>) -> Option<Session>
         if read_into(kind, path, len.saturating_sub(TAIL), TAIL, &mut tail).is_ok() {
             if tail.answered {
                 answered = true;
-                model = tail.response_model.or(model);
+                if tail.response_model.is_some() {
+                    (model, effort) = (tail.response_model, tail.response_effort);
+                }
                 tail_replied_at = tail.responded_at;
             }
             if kind == Kind::Claude && tail.explicit_title {
@@ -605,6 +626,7 @@ fn describe(kind: Kind, path: &Path, sandbox: Option<String>) -> Option<Session>
         cwd: parsed.cwd,
         title,
         model,
+        effort,
         updated: responded_at.unwrap_or(updated),
         path: path.to_path_buf(),
         sandbox,
@@ -671,6 +693,48 @@ impl Finder {
         file.as_file().sync_all()?;
         file.persist(history.join("conversations.json"))?;
         Ok(())
+    }
+
+    /// The model and effort the session `key` (`claude:<id>`) of `sandbox` last
+    /// ran with, if sand's native chat ran it.
+    pub fn settings(&self, sandbox: &str, key: &str) -> Option<Settings> {
+        read_settings(&self.sandboxes.join(sandbox).join("history")).ok()?.remove(key)
+    }
+
+    /// Remembers the model and effort the session `key` of `sandbox` runs with:
+    /// an agent can open a session with its own defaults instead. Nothing is
+    /// kept for a sandbox without a history.
+    pub fn remember(&self, sandbox: &str, key: &str, settings: &Settings) -> Result<()> {
+        let history = self.sandboxes.join(sandbox).join("history");
+        if !history.is_dir() {
+            return Ok(());
+        }
+        let _lock = crate::lock::hold(&history.join("conversations.lock"))?;
+        let mut all = read_settings(&history)?;
+        all.insert(key.to_owned(), settings.clone());
+        let file = tempfile::NamedTempFile::new_in(&history)?;
+        serde_json::to_writer(&file, &all)?;
+        file.persist(history.join(SETTINGS))?;
+        Ok(())
+    }
+}
+
+/// Beside the links, where a sandbox cannot write either.
+const SETTINGS: &str = "session-settings.json";
+
+/// What a session runs with, as the values its agent offers (or, from a
+/// transcript, the names the provider gives them).
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Settings {
+    pub model: Option<String>,
+    pub effort: Option<String>,
+}
+
+fn read_settings(history: &Path) -> Result<HashMap<String, Settings>> {
+    match fs::File::open(history.join(SETTINGS)) {
+        Ok(file) => Ok(serde_json::from_reader(std::io::BufReader::new(file))?),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(HashMap::new()),
+        Err(e) => Err(e.into()),
     }
 }
 
@@ -1192,6 +1256,7 @@ mod tests {
             cwd: Some(cwd.into()),
             title: Some("t".into()),
             model: None,
+            effort: None,
             updated,
             earlier: Vec::new(),
             origin: None,
@@ -1410,6 +1475,48 @@ mod tests {
         let s = describe(Kind::Codex, &file, None).unwrap();
         assert_eq!((s.id.as_str(), s.model.as_deref()), ("big", Some("astra")));
         assert_eq!(iso(s.updated), "2026-12-21T11:15:10Z");
+    }
+
+    #[test]
+    fn a_sessions_model_and_effort_are_those_of_its_last_reply() {
+        let reply = |model: &str, effort: &str| {
+            json!({"type": "assistant", "effort": effort,
+                   "message": {"model": model, "content": [{"type": "text", "text": "ok"}]}})
+        };
+        let set = json!({"type": "user", "message": {"content":
+            "<command-name>/model</command-name><command-args>sonnet</command-args>"}});
+        let claude = parse(Kind::Claude, &[reply("claude-opus-5-6", "low"), reply("claude-opus-5-6", "high"), set]);
+        assert_eq!(claude.response_model.as_deref(), Some("claude-opus-5-6"));
+        assert_eq!(claude.response_effort.as_deref(), Some("high"));
+        assert_eq!(claude.items.len(), 2, "a setting changed is not a message");
+        let codex = parse(
+            Kind::Codex,
+            &[
+                rollout("turn_context", json!({"model": "astra", "effort": "medium"})),
+                rollout("event_msg", json!({"type": "agent_message", "message": "ok"})),
+                rollout("turn_context", json!({"model": "pending", "effort": "low"})),
+            ],
+        );
+        assert_eq!(
+            (codex.response_model.as_deref(), codex.response_effort.as_deref()),
+            (Some("astra"), Some("medium"))
+        );
+    }
+
+    #[test]
+    fn settings_are_kept_per_session_and_only_beside_a_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let finder = Finder { sandboxes: dir.path().into(), host: Vec::new() };
+        let settings = |model: &str| Settings { model: Some(model.into()), effort: Some("high".into()) };
+        finder.remember("one", "claude:a", &settings("opus")).unwrap();
+        assert!(!dir.path().join("one").exists(), "a disposable sandbox has no history");
+        fs::create_dir_all(dir.path().join("one/history")).unwrap();
+        finder.remember("one", "claude:a", &settings("opus")).unwrap();
+        finder.remember("one", "claude:b", &settings("haiku")).unwrap();
+        finder.remember("one", "claude:a", &settings("sonnet")).unwrap();
+        assert_eq!(finder.settings("one", "claude:a"), Some(settings("sonnet")));
+        assert_eq!(finder.settings("one", "claude:b"), Some(settings("haiku")));
+        assert_eq!(finder.settings("two", "claude:a"), None);
     }
 
     #[test]

@@ -772,8 +772,10 @@ The logo and Model column show the last model that responded. **Resume**
 (Enter) opens the conversation with that model: one from the other harness
 opens in that harness's sandbox, in the same pane. **Switch to Claude Code**
 or **Switch to Codex** (Tab) continues it in the current one instead.
-To change agents while keeping the current conversation open, use the
-composer's [model menu](#continuing-a-session-in-another-harness).
+sand remembers each session's model and reasoning effort and goes back to
+them when you open it again, whatever the harness's settings pick for new
+sessions. To change agents while keeping the current conversation open, use
+the composer's [model menu](#continuing-a-session-in-another-harness).
 
 Click the gear in the composer or type `/settings` to change sand’s defaults
 for future runs. Choose the default harness, start in a shell, toggle the
