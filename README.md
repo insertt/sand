@@ -409,7 +409,8 @@ The basics:
 - `/` completes commands (`/help` lists them, `/resume` picks a past session,
   `/settings` changes sand's defaults) and `@` completes file names.
 - Use the pencil on a long paste to edit it in a Tern split. Saving updates
-  the draft. Once you send the message or remove its placeholder, later
+  the draft. Enter asks you to save first while that split is open; press it
+  again to send what was last saved. Once you send the message or remove its placeholder, later
   edits in that split no longer update the message.
 - Pick the model, reasoning effort and permission mode under the input. You can
   switch between Claude Code and Codex there without losing the conversation;

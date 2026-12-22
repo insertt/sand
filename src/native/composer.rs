@@ -93,6 +93,8 @@ pub struct Composer {
     pastes: Vec<String>,
     /// Editors belong to this draft, even if a different composer takes its place.
     editors: BTreeMap<usize, super::paste::Editor>,
+    /// Said once that a paste is still open: the next Enter sends.
+    warned: bool,
     /// The paste last made a placeholder, which pasting again expands.
     last_paste: Option<usize>,
     /// When that paste was made, for the hint that says so.
@@ -461,13 +463,39 @@ impl Composer {
         match super::paste::Editor::open(&self.pastes[id - 1]) {
             Ok(editor) => {
                 self.editors.insert(id, editor);
+                self.warned = false;
             }
             Err(err) => self.refuse(format!("Could not edit paste #{id}: {err}"), "error"),
         }
     }
 
+    /// [`Composer::edit_paste`] with a stand-in for `tern`.
+    #[cfg(all(test, unix))]
+    pub fn edit_paste_with(&mut self, id: usize, bin: &std::ffi::OsStr) {
+        // Another test's fork can hold the script just written open for a moment.
+        let editor = loop {
+            match super::paste::Editor::start(bin, &self.pastes[id - 1]) {
+                Err(err) if err.kind() == std::io::ErrorKind::ExecutableFileBusy => std::thread::yield_now(),
+                started => break started.unwrap(),
+            }
+        };
+        self.editors.insert(id, editor);
+        self.warned = false;
+    }
+
     pub fn editing_pastes(&self) -> bool {
         !self.editors.is_empty()
+    }
+
+    /// Whether to hold the message because a paste is still open in a split,
+    /// saying so. sand sees only what was saved there, and sending takes the
+    /// file away. Once per editor: the person may well mean to send.
+    pub fn warn_open_pastes(&mut self) -> bool {
+        let Some(id) = self.editors.keys().next().filter(|_| !self.warned) else { return false };
+        let text = format!("Paste #{id} is still open. Save it there first, then press Enter again to send");
+        self.refuse(text, "warning");
+        self.warned = true;
+        true
     }
 
     /// Retire the editor as soon as the placeholder leaves this draft. A

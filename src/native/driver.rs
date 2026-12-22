@@ -1176,6 +1176,9 @@ impl Driver {
         if (self.composer.is_empty() && self.composer.images.is_empty()) || self.t.turn == Turn::Exited {
             return;
         }
+        if !self.pastes_ready() {
+            return;
+        }
         self.t.view_agent(None);
         if !self.composer.images.is_empty() && !self.can_image && self.session.is_some() {
             let product = &self.info.product;
@@ -1366,6 +1369,9 @@ impl Driver {
     fn finish_queue_edit(&mut self, save: bool) {
         let Some((from_end, _)) = self.t.queue_edit else { return };
         if save {
+            if !self.pastes_ready() {
+                return;
+            }
             let text = self.composer.expand(&self.composer.draft);
             if text.trim().is_empty() && self.composer.images.is_empty() {
                 self.composer.refuse("Enter a message or cancel to keep the original", "warning");
@@ -1392,6 +1398,12 @@ impl Driver {
             self.composer = *draft;
         }
         self.flush_queue();
+    }
+
+    /// Takes the last saves of the pastes open in a split. False holds the
+    /// message: a save could not be read, or edits there may not be saved yet.
+    fn pastes_ready(&mut self) -> bool {
+        self.composer.poll_pastes(true).is_ok() && !self.composer.warn_open_pastes()
     }
 
     /// Sends the next follow-up, when the agent is free and the queue runs.
@@ -1836,6 +1848,9 @@ impl Driver {
         if (self.composer.is_empty() && self.composer.images.is_empty()) || self.t.turn == Turn::Exited {
             return;
         }
+        if !self.pastes_ready() {
+            return;
+        }
         // It goes to the conversation, not to the subagent on screen.
         self.t.view_agent(None);
         if !self.composer.images.is_empty() && !self.can_image && self.session.is_some() {
@@ -2226,9 +2241,6 @@ impl Driver {
     }
 
     pub fn msg(&mut self, msg: Msg) {
-        if matches!(msg, Msg::Submit | Msg::Queue(_, QueueAction::Save)) && self.composer.poll_pastes(true).is_err() {
-            return;
-        }
         self.apply_msg(msg);
         // A refusal goes once what it was about changed.
         self.composer.settle_alert();
@@ -2459,10 +2471,6 @@ impl Driver {
     }
 
     pub fn key(&mut self, key: &Key) {
-        if (key.is("enter") || key.is("ctrl+enter") || key.is("meta+enter")) && self.composer.poll_pastes(true).is_err()
-        {
-            return;
-        }
         self.apply_key(key);
         // A refusal goes once what it was about changed.
         self.composer.settle_alert();
@@ -3014,6 +3022,44 @@ mod tests {
             assert_eq!(d.t.queue[0].text, "queuededited\nb\nc\nd");
             assert_eq!(d.composer.expand(&d.composer.draft), "draft\nb\nc\nd");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_paste_still_open_in_a_split_holds_the_message_once() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("tern");
+        fs::write(&bin, "#!/bin/sh\nexec sleep 30\n").unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+        let sends: [fn(&mut Driver); 4] = [
+            |d| d.key(&Key::named("enter")),
+            |d| d.key(&Key { ctrl: true, ..Key::named("enter") }),
+            |d| d.msg(Msg::Submit),
+            |d| d.msg(Msg::Send(d.composer.draft.clone())),
+        ];
+        for send in sends {
+            let mut d = working();
+            d.composer.paste("one\ntwo\nthree\nfour");
+            d.composer.edit_paste_with(1, bin.as_os_str());
+            let draft = d.composer.draft.clone();
+            send(&mut d);
+            assert_eq!((d.t.turn, &d.composer.draft), (Turn::Idle, &draft));
+            assert!(d.composer.alert().unwrap().text.contains("still open"));
+            send(&mut d);
+            assert!(matches!(d.t.entries.last(), Some(Entry::User(text, _)) if text == "one\ntwo\nthree\nfour"));
+        }
+        // Saving an edited follow-up asks too.
+        let mut d = working();
+        type_and_send(&mut d, "start");
+        type_and_send(&mut d, "queued");
+        d.msg(Msg::Queue(d.t.queue_revision, QueueAction::Edit(0)));
+        d.composer.paste("one\ntwo\nthree\nfour");
+        d.composer.edit_paste_with(1, bin.as_os_str());
+        d.key(&Key::named("enter"));
+        assert!(d.t.queue_edit.is_some());
+        d.key(&Key::named("enter"));
+        assert_eq!(d.t.queue, [Prompt::text("queuedone\ntwo\nthree\nfour")]);
     }
 
     #[test]

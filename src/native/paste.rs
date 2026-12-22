@@ -29,7 +29,7 @@ impl Editor {
         Self::start(&bin, text)
     }
 
-    fn start(bin: &OsStr, text: &str) -> io::Result<Self> {
+    pub(super) fn start(bin: &OsStr, text: &str) -> io::Result<Self> {
         if text.len() as u64 > MAX_BYTES {
             return Err(io::Error::other("paste larger than 16 MiB"));
         }
