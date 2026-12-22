@@ -1996,6 +1996,8 @@ fn tool_node(key: String, tool: &ToolCall, permission: Option<&Permission>, t: &
         let serial = p.serial;
         node = node
             .key(format!("ask{serial}"))
+            // Tern's card adds "Always" by default; lasting grants stay in the pane's list.
+            .prop("ask", json!({"always": false}))
             .on_action("allow", Msg::AnswerTool { serial, index: yes })
             .on_action("deny", Msg::AnswerTool { serial, index: no });
         "ask"
@@ -5548,6 +5550,7 @@ mod tests {
         let v = view(&t, &Composer::default(), &info());
         let tool = &region(&v, 0)[0];
         assert_eq!((tool.props()["status"].as_str(), tool.props()["frame"].as_str()), (Some("ask"), Some("card")));
+        assert_eq!(tool.props()["ask"]["always"], false, "no button that nothing answers");
         let dock = region(&v, 1);
         assert!(find(dock, "omp.working").is_none());
         let composer = find(dock, "sand.composer").unwrap();
