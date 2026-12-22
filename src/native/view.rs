@@ -751,6 +751,11 @@ pub enum Msg {
     Answer(Approval),
     /// An option of the waiting permission, by index, from the approval's list.
     AnswerOption(usize),
+    /// A Tern notification or an action on the asking tool itself.
+    AnswerTool {
+        serial: u64,
+        index: usize,
+    },
     /// The person folded (`true`) or opened a tool or thought, by node key.
     Toggle(String, bool),
     /// An option of setup's question.
@@ -1979,8 +1984,20 @@ fn tool_node(key: String, tool: &ToolCall, permission: Option<&Permission>, t: &
         node = node.intent(description.clone());
     }
     let failed = tool.status == ToolStatus::Failed;
-    // Waiting for permission, it rings as asking; the approval itself is above the composer.
-    let status = if permission.is_some() { "ask" } else { tool_status(tool.status) };
+    // Tern addresses the action by node id. Never reuse that id for another
+    // request, including a retry on this same tool.
+    let status = if let Some(p) = permission
+        && let Some((yes, no)) = p.notification_choices()
+    {
+        let serial = p.serial;
+        node = node
+            .key(format!("ask{serial}"))
+            .on_action("allow", Msg::AnswerTool { serial, index: yes })
+            .on_action("deny", Msg::AnswerTool { serial, index: no });
+        "ask"
+    } else {
+        tool_status(tool.status)
+    };
     node = node.status(status).frame(if inline_tool(&tool.kind) || tool.host.is_some() { "inline" } else { "card" });
     // Tern counts on from the first `age` it gets (an unchanged one sends
     // nothing); a call that has not started yet has no clock.

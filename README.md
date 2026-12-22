@@ -421,6 +421,9 @@ Sand reports to Tern when it is working, waiting for you or done, so you get
 Tern's notifications (`SAND_PROGRAM_STATUS=0` turns that off). Approval cards
 are answered by a small Tern plugin that sand installs when first needed; set
 `SAND_TERN_DIALOG=0` to use system dialogs instead.
+For an agent tool that offers a single one-time allow and deny choice, you can
+also answer directly from Tern's notification. For persistent permissions or
+other choices, use the list above the input.
 
 ## Host daemon
 

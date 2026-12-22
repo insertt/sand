@@ -2084,6 +2084,13 @@ impl Driver {
                 self.check(sent);
             }
             Msg::Answer(approval) => self.answer(approval),
+            Msg::AnswerTool { serial, index } => {
+                // A click can already be in the input queue when the request
+                // is withdrawn or answered in the pane.
+                if self.t.permission.as_ref().is_some_and(|p| p.serial == serial) {
+                    self.msg(Msg::AnswerOption(index));
+                }
+            }
             Msg::AnswerOption(index) => {
                 if let Some((id, option)) = self.t.answer_option(index) {
                     let sent = self.client().map(|c| c.permit(id, option.as_deref()));
@@ -2539,6 +2546,33 @@ mod tests {
     /// The models the picker lists, by id.
     fn listed(d: &Driver) -> Vec<String> {
         d.t.model_matches(&d.info.harness).into_iter().map(|r| r.choice.id).collect()
+    }
+
+    #[test]
+    fn permission_notifications_are_one_shot_and_never_grant_persistent_access() {
+        let mut d = idle();
+        let mut params = serde_json::json!({"toolCall": {"toolCallId": "t"},
+        "options": [
+            {"optionId":"always","kind":"allow_always"},
+            {"optionId":"reject","kind":"reject_once"},
+            {"optionId":"once","kind":"allow_once"}
+        ]});
+        let ask = |d: &mut Driver, params: &Value| {
+            d.t.ask(serde_json::json!(1), params, Instant::now());
+            d.t.permission.as_ref().unwrap().serial
+        };
+        let serial = ask(&mut d, &params);
+        assert_eq!(d.t.permission.as_ref().unwrap().notification_choices(), Some((2, 1)));
+        d.msg(Msg::AnswerTool { serial, index: 2 });
+        assert_eq!(d.t.tool("t").unwrap().approval, Some(Approval::Once));
+        let next = ask(&mut d, &params);
+        d.msg(Msg::AnswerTool { serial, index: 2 });
+        assert_eq!(d.t.permission.as_ref().unwrap().serial, next);
+        d.msg(Msg::AnswerTool { serial: next, index: 1 });
+        assert_eq!(d.t.tool("t").unwrap().approval, Some(Approval::Denied));
+        params["options"].as_array_mut().unwrap().pop();
+        ask(&mut d, &params);
+        assert_eq!(d.t.permission.as_ref().unwrap().notification_choices(), None);
     }
 
     #[test]
@@ -3727,6 +3761,7 @@ mod tests {
         // While the agent asks, ↑ in an empty composer picks among its options.
         let option = |id: &str| PermissionOption { id: id.into(), name: id.into(), kind: "allow_once".into() };
         d.t.permission = Some(Permission {
+            serial: 1,
             request: serde_json::json!(1),
             tool: "rm".into(),
             options: vec![option("a"), option("b")],
