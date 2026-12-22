@@ -250,7 +250,7 @@ pub const STYLE: &str = r#"
 .sf[data-role='sand.models.slider'] { min-width: 0; }
 .sf[data-role='sand.models.slider'] .sf-slider-value,
 .sf[data-role='sand.models.slider'] .sf-slider-bubble { display: none; }
-.sf[data-role='sand.models.slider'] .sf-slider-track {
+.sf.sf-slider.ticked[data-role='sand.models.slider'] .sf-slider-track {
 	padding: 6px 8px 12px;
 	border-radius: 999px;
 	background: var(--fill-2);
