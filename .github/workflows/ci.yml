@@ -134,3 +134,73 @@ jobs:
           TARGET: ${{ matrix.target }}
           CC_x86_64_unknown_linux_musl: musl-gcc
           CC_aarch64_unknown_linux_musl: musl-gcc
+
+  # The native UI in the real Tern, without a window. `ci` runs the same flows
+  # against a stand-in for Tern on every system; this shows that Tern draws them.
+  tern:
+    # Same gate as `ci`.
+    if: >-
+      (github.event_name != 'pull_request' && github.event_name != 'pull_request_review') ||
+      (github.event_name == 'pull_request' &&
+       contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'),
+                github.event.pull_request.author_association)) ||
+      (github.event_name == 'pull_request_review' &&
+       github.event.review.state == 'approved' &&
+       contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'),
+                github.event.review.author_association) &&
+       !contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'),
+                 github.event.pull_request.author_association))
+    name: native UI in Tern
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      TERN_VERSION: 1.0.2
+      # From the release's SHA256SUMS.txt.
+      TERN_SHA256: 3465df72e0d017aca41259e2958fde7649415c6b387c90d79b51dfbf92b405ba
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.review.commit_id || github.sha }}
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install software graphics
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            mesa-vulkan-drivers libvulkan1 libegl1 libegl-mesa0 libgl1-mesa-dri fonts-dejavu-core
+
+      - uses: actions/cache@v6
+        id: tern
+        with:
+          path: ~/tern.tar.gz
+          key: tern-${{ env.TERN_SHA256 }}
+
+      - name: Download Tern
+        if: steps.tern.outputs.cache-hit != 'true'
+        run: >-
+          curl -fsSL --retry 3 -o ~/tern.tar.gz
+          "https://github.com/stencil-hq/tern/releases/download/v$TERN_VERSION/Tern-$TERN_VERSION-linux-x86_64.tar.gz"
+
+      - name: Unpack Tern
+        run: |
+          echo "$TERN_SHA256  $HOME/tern.tar.gz" | sha256sum --check
+          mkdir "$RUNNER_TEMP/tern"
+          tar -xzf ~/tern.tar.gz -C "$RUNNER_TEMP/tern" --strip-components=1
+          "$RUNNER_TEMP/tern/tern" --version
+
+      - name: Test
+        run: |
+          export SAND_E2E_TERN="$RUNNER_TEMP/tern/tern" SAND_E2E_SHOTS="$RUNNER_TEMP/shots"
+          cargo test --locked --test headless -- --ignored
+
+      - name: Keep the screenshots
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: tern-screenshots
+          path: ${{ runner.temp }}/shots
+          if-no-files-found: ignore

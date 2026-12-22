@@ -522,9 +522,21 @@ $ cargo clippy --all-targets
 $ cargo fmt --all
 ```
 
-The end-to-end tests (`tests/e2e.rs`, Unix only) run `sand` against a fake
-`sbx`, so they need neither Docker nor a sign-in. CI runs format, clippy, build
-and test on Linux, macOS and Windows.
+The end-to-end tests (Unix only) run `sand` against a fake `sbx`, so they need
+neither Docker nor a sign-in:
+
+- `tests/e2e.rs`: the command line, and what `sand` asks of `sbx`.
+- `tests/native.rs`: `sand --native`, with a stand-in for Tern and agents the
+  test plays.
+- `tests/headless.rs`: the same in the real Tern, without a window. Linux only,
+  and only when asked for:
+
+  ```console
+  $ SAND_E2E_TERN="$(command -v tern)" cargo test --test headless -- --ignored
+  ```
+
+CI runs format, clippy, build and test on Linux, macOS and Windows, and the
+tests in Tern on Linux. Those keep their screenshots as `tern-screenshots`.
 
 These are compiled into the binary:
 

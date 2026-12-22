@@ -418,6 +418,7 @@ impl Driver {
                 return;
             }
         };
+        let access = self.host_access();
         let (answer, updates) = self.adopt(*candidate);
         self.reopening = false;
         self.session = None;
@@ -447,10 +448,12 @@ impl Driver {
         for (session, update) in updates {
             self.route(session.as_deref(), &update, Instant::now());
         }
-        match how {
-            Opened::Itself => self.response(Call::LoadSession, Ok(answer), Instant::now()),
-            Opened::Carried { .. } => self.ready(&answer),
+        if matches!(how, Opened::Itself) {
+            self.resumed();
         }
+        // Below the history, and above a queued message, which `ready` sends.
+        self.tell_host_access(access);
+        self.ready(&answer);
     }
 
     pub(super) fn switched(&mut self, result: Result<Box<Candidate>, String>) {
@@ -465,12 +468,14 @@ impl Driver {
                 return;
             }
         };
+        let access = self.host_access();
         let (session, updates) = self.adopt(*candidate);
         self.t.next_model = None;
         self.session = session["sessionId"].as_str().map(String::from);
         for (session, update) in updates {
             self.route(session.as_deref(), &update, Instant::now());
         }
+        self.tell_host_access(access);
         self.ready(&session);
     }
 
@@ -539,6 +544,7 @@ impl Driver {
 
 #[cfg(test)]
 mod tests {
+    use super::super::tests::HostAccess;
     use super::*;
     use crate::{config::Config, harness::Profile, native::Others, paths::Dirs, session::Services};
 
@@ -638,6 +644,7 @@ mod tests {
 
     #[test]
     fn a_queued_switch_waits_for_the_answer_then_sends_the_followup_to_the_new_agent() {
+        let _alone = HostAccess::alone();
         let dir = tempfile::tempdir().unwrap();
         let mut d = driver();
         let mut candidate = Box::new(candidate(dir.path(), "gpt"));
@@ -715,6 +722,7 @@ mod tests {
 
     #[test]
     fn a_session_opens_in_its_own_harness_behind_the_chat_and_replaces_it_at_once() {
+        let _alone = HostAccess::alone();
         let dir = tempfile::tempdir().unwrap();
         let (mut d, candidate, found, tx) = with_codex_session(dir.path());
         let chunk = |kind: &str, text: &str| {
@@ -758,6 +766,7 @@ mod tests {
 
     #[test]
     fn a_session_is_back_on_its_model_and_effort_before_it_shows() {
+        let _alone = HostAccess::alone();
         let dir = tempfile::tempdir().unwrap();
         let (mut d, candidate, found, tx) = with_codex_session(dir.path());
         for (id, result) in [
@@ -780,6 +789,7 @@ mod tests {
 
     #[test]
     fn a_session_whose_model_is_refused_or_gone_still_opens_and_says_so() {
+        let _alone = HostAccess::alone();
         let dir = tempfile::tempdir().unwrap();
         let (mut d, candidate, found, tx) = with_codex_session(dir.path());
         tx.send(Incoming::Response { id: 1, result: Ok(configured("mini", &["low"], "low")) }).unwrap();
@@ -818,6 +828,7 @@ mod tests {
 
     #[test]
     fn a_session_its_agent_refuses_goes_on_there_from_its_transcript() {
+        let _alone = HostAccess::alone();
         let dir = tempfile::tempdir().unwrap();
         let (mut d, candidate, found, tx) = with_codex_session(dir.path());
         tx.send(Incoming::Response { id: 1, result: Err("gone".into()) }).unwrap();
@@ -835,6 +846,7 @@ mod tests {
 
     #[test]
     fn a_session_from_elsewhere_goes_on_in_a_new_one_that_is_ready_when_it_shows() {
+        let _alone = HostAccess::alone();
         let dir = tempfile::tempdir().unwrap();
         let (mut d, candidate, mut found, tx) = with_codex_session(dir.path());
         found.sandbox = None;
@@ -864,6 +876,7 @@ mod tests {
 
     #[test]
     fn switching_preserves_visible_history_and_sends_only_real_messages() {
+        let _alone = HostAccess::alone();
         let dir = tempfile::tempdir().unwrap();
         let mut d = driver();
         let mut candidate = Box::new(candidate(dir.path(), "gpt"));
@@ -918,5 +931,86 @@ mod tests {
             json!({"sessionId":"second","prompt":[{"type":"text","text":"What changed?"}]})
         );
         assert!(dir.path().join("sandboxes/two/history/conversations.json").is_file());
+    }
+
+    /// What the transcript says of host actions, and where.
+    fn told(d: &Driver) -> Vec<(usize, &str)> {
+        let notices = d.t.entries.iter().enumerate().filter_map(|(i, e)| match e {
+            Entry::Notice(n) if n.starts_with("Host actions") => Some((i, n.as_str())),
+            _ => None,
+        });
+        notices.collect()
+    }
+
+    /// The chat's sandbox has host actions as `before`, and the candidate's as `after`, in its record.
+    fn host_access(d: &mut Driver, candidate: &mut Candidate, before: Option<bool>, after: Option<bool>) {
+        let services = |finish| Services { usage_poke: None, activity_ask: None, finish, release: None };
+        d.services = Some(services(Some(Box::new(crate::network::end_auto_approve))));
+        d.msg(Msg::HostAccess(before));
+        candidate.spec.activate = Box::new(move || {
+            if let Some(in_pane) = after {
+                crate::network::approve_all(in_pane);
+            }
+            services(None)
+        });
+    }
+
+    const CHANGES: [(Option<bool>, Option<bool>, Option<&str>); 7] = [
+        (Some(false), None, Some(AUTO_OFF)),
+        (Some(true), None, Some(AUTO_OFF)),
+        (None, Some(false), Some(AUTO_ON)),
+        (Some(false), Some(true), Some(AUTO_ON_PANE)),
+        (Some(true), Some(false), Some(AUTO_ON)),
+        (Some(true), Some(true), None),
+        (None, None, None),
+    ];
+
+    #[test]
+    fn a_switch_says_what_holds_for_host_actions_when_that_changes() {
+        let _alone = HostAccess::alone();
+        for (before, after, said) in CHANGES {
+            let dir = tempfile::tempdir().unwrap();
+            let mut d = driver();
+            let mut candidate = Box::new(candidate(dir.path(), "gpt"));
+            host_access(&mut d, &mut candidate, before, after);
+            let shown = d.t.entries.len();
+            d.t.queue.push(Prompt::text("Follow-up"));
+            let options = candidate.options().unwrap();
+            d.switched(candidate.open(options, "gpt", None).map_err(|e| e.to_string()));
+            d.stop_probes.store(true, Ordering::Relaxed);
+            assert_eq!(d.host_access(), after);
+            let new: Vec<_> = told(&d).into_iter().filter(|(i, _)| *i >= shown).collect();
+            assert_eq!(new, said.map(|s| (shown, s)).into_iter().collect::<Vec<_>>(), "{before:?} to {after:?}");
+            assert!(matches!(d.t.entries.last(), Some(Entry::User(t, _)) if t == "Follow-up"), "sent below it");
+        }
+    }
+
+    #[test]
+    fn a_session_opened_in_another_harness_says_it_below_its_history() {
+        let _alone = HostAccess::alone();
+        for (before, after, said) in CHANGES {
+            for refused in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let (mut d, mut candidate, found, tx) = with_codex_session(dir.path());
+                host_access(&mut d, &mut candidate, before, after);
+                let update = json!({"sessionUpdate": "user_message_chunk",
+                                    "content": {"type": "text", "text": "codex question"}});
+                let mut new = configured("gpt", &["high"], "high");
+                if refused {
+                    tx.send(Incoming::Response { id: 1, result: Err("gone".into()) }).unwrap();
+                    new["sessionId"] = "new".into();
+                } else {
+                    tx.send(Incoming::Update(Some("theirs".into()), update)).unwrap();
+                }
+                tx.send(Incoming::Response { id: 1 + u64::from(refused), result: Ok(new) }).unwrap();
+                d.command(Command::Reopened(candidate.reopen(found).map_err(|e| e.to_string())));
+                d.stop_probes.store(true, Ordering::Relaxed);
+                assert_eq!((d.t.turn, d.info.harness.as_str()), (Turn::Idle, "codex"));
+                assert!(matches!(&d.t.entries[0], Entry::User(t, _) if t == "codex question"));
+                let last = d.t.entries.len() - 1;
+                let expected: Vec<_> = said.map(|s| (last, s)).into_iter().collect();
+                assert_eq!(told(&d), expected, "{before:?} to {after:?}, refused: {refused}");
+            }
+        }
     }
 }
