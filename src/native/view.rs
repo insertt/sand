@@ -33,6 +33,8 @@ use crate::activity::{self, Activity};
 use crate::mcp::{McpState, McpStatus};
 use crate::runtime::ApiState;
 
+mod agents;
+
 /// sand's own sheet for its surface: the composer after Tern's omp composer,
 /// whose values (sizes, gaps, radii, icon sizes) are copied here from
 /// `omp-composer.css` and the surface sheets of Tern 0.9.59 (MIT, © Stencil
@@ -56,13 +58,24 @@ pub const STYLE: &str = r#"
 /* Tern flattens the dock's root column. Size each row like the composer. */
 .sf:is([data-role='sand.composer'], [data-role='sand.composer.alert'], [data-role='sand.notes'],
        [data-role='sand.queue'], [data-role='sand.context'], [data-role='agent.request'],
-       [data-role='omp.hud.todo'], [data-role='omp.working']) {
+       [data-role='omp.hud.todo'], [data-role='omp.working'], [data-role='omp.hud.activity'], [data-role='omp.tray']) {
 	width: calc(100% - 24px) !important;
 	max-width: var(--rd-composer, 736px) !important;
 	min-width: 0;
 	margin-inline: auto !important;
 	box-sizing: border-box;
 }
+/* The subagents' tray tucks behind the composer, a little narrower; the
+   working line then sits in the status row Tern folds the tray into. */
+.sf-col.sf[data-role='omp.tray'] {
+	width: calc(100% - 56px) !important;
+	max-width: calc(var(--rd-composer, 736px) - 32px) !important;
+}
+.sf-row[data-role='omp.hud.activity'] .sf[data-role='omp.hud.status'] { flex: 1 1 auto; min-width: 0; }
+.sf-row[data-role='omp.hud.activity'] .sf[data-role='omp.working'] { width: 100% !important; }
+/* A subagent's row and the line that says it ended open its conversation. */
+.sf[data-role='sand.agent'] > .sf-agent-row, .sf-row[data-role='sand.agent.ended'] { cursor: pointer; }
+.sf[data-role='sand.agent']:hover > .sf-agent-row { background: var(--fill-2); }
 /* The floating composer: a card at the bottom of the column, the editor over a
    bar of chips, measured as Tern measures omp's in the floating chat. */
 .sf-col[data-role='sand.composer'] {
@@ -715,6 +728,10 @@ pub enum Msg {
     Submit,
     /// The stop button.
     Stop,
+    /// Shows the conversation of the subagent called so, or the main one again.
+    ViewAgent(Option<String>),
+    /// Stops the subagent with this session id.
+    StopAgent(String),
     /// A click asked for the keys.
     Focus,
     /// An approval button of the tool waiting for permission.
@@ -839,6 +856,8 @@ pub struct Info {
     /// Tern draws the pane's checkout in the bar (its `checkout` event):
     /// sand's probes stop reading it.
     pub checkout_shown: bool,
+    /// Tern draws a tray of subagents over the composer (its `tray` feature).
+    pub tern_tray: bool,
     /// What the agent calls itself and its version (ACP's `agentInfo`), once it starts.
     pub agent: Option<(String, String)>,
     /// `--verbose`: setup's log stays in the transcript.
@@ -1354,12 +1373,12 @@ enum Block {
 }
 
 /// Whether `entry` is a read that can join a group of reads: not one waiting for permission.
-fn groupable_read<'a>(entry: &'a Entry, t: &Transcript) -> Option<&'a ToolCall> {
+fn groupable_read<'a>(entry: &'a Entry, permission: Option<&Permission>) -> Option<&'a ToolCall> {
     match entry {
         Entry::Tool(tool)
             if tool.kind == "read"
                 && !tool.content.iter().any(|c| matches!(c, ToolContent::Image(_)))
-                && t.permission.as_ref().is_none_or(|p| p.tool != tool.id) =>
+                && permission.is_none_or(|p| p.tool != tool.id) =>
         {
             Some(tool)
         }
@@ -1371,6 +1390,12 @@ fn groupable_read<'a>(entry: &'a Entry, t: &Transcript) -> Option<&'a ToolCall> 
 /// reply is a column of its own and tools sit between replies rather than in
 /// them, so that Tern spaces and settles each block as its own.
 fn transcript(t: &Transcript, info: &Info) -> Vec<Node<Msg>> {
+    if let Some(agent) = t.viewed() {
+        // Its keys are its own: folds, and Tern's nodes, go by them.
+        let mut nodes = blocks(&agent.talk.entries, &format!("{}-", agent.id), agent.state.live(), t);
+        nodes.push(tail());
+        return nodes;
+    }
     // Setup's log only with `--verbose`, or when it failed; otherwise the working line says how it goes.
     let log = !t.setup.steps.is_empty() && (info.verbose || (t.setup.failed() && t.failure.is_none()));
     let welcome = (t.entries.is_empty() && !matches!(t.turn, Turn::Setup | Turn::Exited)).then(|| welcome(t, info));
@@ -1387,15 +1412,30 @@ fn transcript(t: &Transcript, info: &Info) -> Vec<Node<Msg>> {
             nodes.extend(welcome);
         }
     }
+    nodes.extend(blocks(&t.entries, "", t.turn == Turn::Working, t));
+    nodes.push(tail());
+    nodes
+}
+
+/// Room under the last turn, so that its end and its tooltips clear the floating composer.
+/// (A spacer: Tern hides an empty row, whatever its size.)
+fn tail() -> Node<Msg> {
+    ui::node("spacer").key("tail").role("sand.tail").prop("size", "lg")
+}
+
+/// The blocks of a conversation, the main one or a subagent's, `live` while it
+/// is written. Their keys start with `prefix`.
+fn blocks(entries: &[Entry], prefix: &str, live: bool, t: &Transcript) -> Vec<Node<Msg>> {
+    let pending = t.permission.as_ref().filter(|p| p.agent == t.viewing);
     let mut blocks: Vec<Block> = Vec::new();
     // A reply is being written: until a tool, a message or a notice comes between.
     let mut open = false;
-    let last = t.entries.len().saturating_sub(1);
+    let last = entries.len().saturating_sub(1);
     let mut i = 0;
-    while i < t.entries.len() {
-        let entry = &t.entries[i];
-        let key = format!("e{i}");
-        let streaming = i == last && t.turn == Turn::Working;
+    while i < entries.len() {
+        let entry = &entries[i];
+        let key = format!("{prefix}e{i}");
+        let streaming = i == last && live;
         match entry {
             Entry::User(text, images) => {
                 open = false;
@@ -1409,25 +1449,45 @@ fn transcript(t: &Transcript, info: &Info) -> Vec<Node<Msg>> {
             Entry::Tool(tool) => {
                 open = false;
                 // Reads in a row share one line, as omp groups them.
-                let reads: Vec<&ToolCall> = t.entries[i..].iter().map_while(|e| groupable_read(e, t)).collect();
+                let reads: Vec<&ToolCall> = entries[i..].iter().map_while(|e| groupable_read(e, pending)).collect();
                 if reads.len() > 1 {
                     blocks.push(Block::Node(read_group(key, &reads)));
                     i += reads.len();
                     continue;
                 }
-                let permission = t.permission.as_ref().filter(|p| p.tool == tool.id);
+                let permission = pending.filter(|p| p.tool == tool.id);
                 blocks.push(Block::Node(tool_node(key, tool, permission, t)));
             }
             Entry::Notice(text) => {
                 open = false;
                 blocks.push(Block::Node(notice(key, text)));
             }
+            Entry::Subagent(_) => {
+                open = false;
+                // Those launched in a row share a card.
+                let ids = entries[i..].iter().map_while(|e| match e {
+                    Entry::Subagent(id) => Some(id),
+                    _ => None,
+                });
+                let launched: Vec<_> = ids.filter_map(|id| t.agent(id)).collect();
+                i += launched.len().max(1);
+                if !launched.is_empty() {
+                    blocks.push(Block::Node(agents::task_card(key, &launched, t)));
+                }
+                continue;
+            }
+            Entry::AgentEnded { id, state, took } => {
+                open = false;
+                if let Some(agent) = t.agent(id) {
+                    blocks.push(Block::Node(agents::ended(key, agent, *state, *took)));
+                }
+            }
             Entry::TurnEnd(usage) => {
                 // The turn's usage closes its last reply, or stands alone after a tool.
                 let footer = usage_footer(key, usage);
                 match blocks.last_mut() {
                     Some(Block::Reply(_, children)) if open => children.push(footer),
-                    _ => blocks.push(Block::Reply(format!("r{i}"), vec![footer])),
+                    _ => blocks.push(Block::Reply(format!("{prefix}r{i}"), vec![footer])),
                 }
                 open = false;
             }
@@ -1440,21 +1500,18 @@ fn transcript(t: &Transcript, info: &Info) -> Vec<Node<Msg>> {
                 };
                 match blocks.last_mut() {
                     Some(Block::Reply(_, children)) if open => children.push(child),
-                    _ => blocks.push(Block::Reply(format!("r{i}"), vec![child])),
+                    _ => blocks.push(Block::Reply(format!("{prefix}r{i}"), vec![child])),
                 }
                 open = true;
             }
         }
         i += 1;
     }
-    nodes.extend(blocks.into_iter().map(|block| match block {
+    let node = |block| match block {
         Block::Reply(key, children) => ui::col().key(key).role("omp.assistant").children(children).into(),
         Block::Node(node) => node,
-    }));
-    // Room under the last turn, so that its end and its tooltips clear the floating composer.
-    // (A spacer: Tern hides an empty row, whatever its size.)
-    nodes.push(ui::node("spacer").key("tail").role("sand.tail").prop("size", "lg"));
-    nodes
+    };
+    blocks.into_iter().map(node).collect()
 }
 
 /// How long a thought took, as omp says it: whole seconds, at least one, under a minute.
@@ -1947,7 +2004,7 @@ fn tool_node(key: String, tool: &ToolCall, permission: Option<&Permission>, t: &
     // Tern counts on from the first `age` it gets (an unchanged one sends
     // nothing); a call that has not started yet has no clock.
     node = match tool.finished {
-        None if tool.status == ToolStatus::Running => node.age(0i64),
+        None if tool.status == ToolStatus::Running => node.age(t.age(tool.started)),
         None => node,
         Some(end) => node.took(millis(end.saturating_duration_since(tool.started))),
     };
@@ -2420,8 +2477,15 @@ fn dock(t: &Transcript, composer: &Composer, info: &Info) -> Vec<Node<Msg>> {
     if !t.plan.is_empty() {
         nodes.push(plan(t));
     }
-    if let Some(working) = working(t, info) {
-        nodes.push(working);
+    let working = working(t, info);
+    match agents::tray(t, info) {
+        // Tern reads the status row right before its tray, empty too.
+        Some(tray) => {
+            let status = ui::col().key("hud").role("omp.hud.status").children(working);
+            let activity = ui::row().key("activity").role("omp.hud.activity").align("center").child(status);
+            nodes.extend([activity.into(), tray]);
+        }
+        None => nodes.extend(working),
     }
     if !t.queue.is_empty() {
         nodes.push(queue(t));
@@ -2788,6 +2852,9 @@ fn working(t: &Transcript, info: &Info) -> Option<Node<Msg>> {
                     None => tool.title.clone(),
                 },
                 (None, Some(Entry::Agent(_))) => "Writing…".to_string(),
+                (None, Some(Entry::Subagent(_) | Entry::AgentEnded { .. })) if let Some(who) = agents::waiting(t) => {
+                    who
+                }
                 _ => "Thinking…".to_string(),
             };
             // A new elapsed clock per turn.
@@ -2840,7 +2907,10 @@ fn composer_node(t: &Transcript, composer: &Composer, info: &Info) -> Node<Msg> 
         _ if t.question.is_some() => "Answer the question above".to_string(),
         _ if !t.queue.is_empty() && t.turn != Turn::Idle => "Another follow-up? It waits its turn".to_string(),
         Turn::Setup | Turn::Starting => format!("Ask {} anything — it is sent once the agent is ready", info.product),
-        Turn::Working if t.permission.is_some() => "Enter allows · Esc denies".to_string(),
+        _ if t.permission.is_some() => "Enter allows · Esc denies".to_string(),
+        Turn::Idle | Turn::Working if t.viewing.is_some() => {
+            format!("Message {} — goes to the main conversation", info.product)
+        }
         Turn::Working => format!("Esc stops {} · Enter queues · Ctrl+Enter sends now", info.product),
         Turn::Idle => format!("Ask {} anything — / for commands", info.product),
         Turn::Exited => "Enter closes".to_string(),
@@ -2891,6 +2961,9 @@ fn composer_node(t: &Transcript, composer: &Composer, info: &Info) -> Node<Msg> 
     // and answers as Tern's own. It stays open when the pane is not typed in.
     let mut col =
         ui::col().key("composer").role("sand.composer").prop("composerPart", "composer").prop("foldUnfocused", false);
+    if let Some(agent) = t.viewed() {
+        col = col.child(agents::viewing(agent));
+    }
     if let Some(node) = t.permission.as_ref().and_then(|p| approval(t, p)) {
         col = col.child(node);
     }
@@ -2919,21 +2992,22 @@ fn composer_alert(alert: &Alert) -> Node<Msg> {
 /// which keeps the typing, a list of the agent's options (↑↓ choose, Enter
 /// picks) and Deny and Approve.
 fn approval(t: &Transcript, permission: &Permission) -> Option<Node<Msg>> {
-    let tool = t.entries.iter().rev().find_map(|e| match e {
-        Entry::Tool(tool) if tool.id == permission.tool => Some(tool),
-        _ => None,
-    })?;
+    let tool = t.permission_tool(permission)?;
     let title = match &tool.target {
         Some((target, _)) => format!("{} {target}", tool_verb(tool)),
         None if tool.title.is_empty() => tool_verb(tool).to_string(),
         None => tool.title.clone(),
     };
-    let mut node = ui::col().key("approval").role("sand.approval").gap("md").child(
-        ui::text(spans(&[("Allow ", ""), (&title, "strong"), ("?", "")]))
-            .key("title")
-            .role("omp.approval.title")
-            .tone("accent"),
-    );
+    let mut asked = vec![("Allow ", ""), (title.as_str(), "strong")];
+    if let Some(agent) = permission.agent.as_ref().and_then(|id| t.agent(id)) {
+        asked.extend([(" for ", ""), (agent.name.as_str(), "strong")]);
+    }
+    asked.push(("?", ""));
+    let mut node = ui::col()
+        .key("approval")
+        .role("sand.approval")
+        .gap("md")
+        .child(ui::text(spans(&asked)).key("title").role("omp.approval.title").tone("accent"));
     let details = if tool.kind == "execute" { tool.summary().unwrap_or_default() } else { tool.title.as_str() };
     if !details.is_empty() && details != title {
         node = node.child(
@@ -4218,6 +4292,7 @@ mod tests {
             tern_review: None,
             tern_chips: false,
             checkout_shown: false,
+            tern_tray: false,
             agent: Some(("Claude Agent".into(), "0.116.0".into())),
             verbose: true,
             dirs: None,

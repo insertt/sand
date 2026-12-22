@@ -59,10 +59,63 @@ fn scene(number: &str) -> Driver {
                 "Allow",
                 "Deny",
             )),
+            "8" => subagents(&mut d, now),
             _ => {}
         }
     }
     d
+}
+
+/// Three subagents launched together: one done, one at work, one failed.
+fn subagents(d: &mut Driver, now: Instant) {
+    use serde_json::json;
+    let long_ago = now - Duration::from_secs(12);
+    d.t.prompt(&Prompt { text: "Look into this repository with three agents.".into(), ..Prompt::default() }, long_ago);
+    for (id, title, brief) in [
+        (
+            "a1",
+            "DependencyCheck",
+            "## Target\n`Cargo.toml`, `Cargo.lock`\n\n## Acceptance\nCrate name and commit hash.",
+        ),
+        ("a2", "NativeUiMap", "## Target\n`src/native/`\n\n## Acceptance\nOne line per main file."),
+        ("a3", "TernIntegration", "## Target\n`src/tern.rs`, `src/panes.rs`\n\n## Acceptance\nA short summary."),
+    ] {
+        let mut say = |session: Option<&str>, update| d.t.route(session, None, &update, long_ago);
+        say(
+            None,
+            json!({"sessionUpdate": "subagent_update", "sessionId": id, "title": title, "description": "Explore",
+                "capabilities": {"cancel": {}}, "state": {"state": "running"}}),
+        );
+        say(
+            Some(id),
+            json!({"sessionUpdate": "session_message", "messageId": id, "recipientSessionId": id,
+                "content": [{"type": "text", "text": brief}]}),
+        );
+        say(
+            Some(id),
+            json!({"sessionUpdate": "config_option_update", "configOptions": [{"id": "model", "category": "model",
+                "currentValue": "haiku", "options": [{"value": "haiku", "name": "Haiku 5.5"}]}]}),
+        );
+        say(
+            Some(id),
+            json!({"sessionUpdate": "tool_call", "toolCallId": format!("{id}-t"), "title": "Read", "kind": "read",
+                "status": "in_progress", "locations": [{"path": "src/native/composer.rs"}]}),
+        );
+    }
+    d.t.apply(
+        &json!({"sessionUpdate": "agent_message_chunk",
+            "content": {"type": "text", "text": "Three agents are at work. I'll report as each one finishes."}}),
+        now,
+    );
+    let report = json!({"sessionUpdate": "agent_message_chunk",
+        "content": {"type": "text", "text": "The crate is `sand`, and its Tern SDK is locked to `5803524`."}});
+    d.t.route(Some("a1"), None, &report, now);
+    for (id, state) in [
+        ("a1", json!({"state": "idle", "stopReason": "end_turn"})),
+        ("a3", json!({"state": "idle", "stopReason": "error", "error": {"message": "Usage limit exceeded"}})),
+    ] {
+        d.t.route(None, None, &json!({"sessionUpdate": "subagent_update", "sessionId": id, "state": state}), now);
+    }
 }
 
 /// Feed the same setup events as a native launch, with fictional paths and no
@@ -154,21 +207,27 @@ fn startup_scene(number: &str) -> Driver {
 
 pub fn run(startup: bool) -> Result<i32> {
     let scene = if startup { startup_scene } else { scene };
-    let keys = if startup { "1234567" } else { "01234567" };
+    let keys = if startup { "1234567" } else { "012345678" };
     let mut session = super::connect().ok_or_else(|| anyhow!("run sand demo inside Tern with TSP enabled"))?;
     let mut d = scene("1");
     let sf = driver::open(&mut session, &d.info)?;
     loop {
+        d.info.tern_tray = session.caps().has_feature("tray");
         session.render(sf, view(&d.t, &d.composer, &d.info))?;
         loop {
             match session.next(None)? {
+                Some(Input::Key(key)) if key.is("escape") && d.t.viewing.is_some() => d.key(&key),
                 Some(Input::Key(key)) if key.is("escape") || key.is("ctrl+c") || key.is("q") => {
                     session.close()?;
                     return Ok(0);
                 }
                 Some(Input::Key(key)) if key.name.len() == 1 && keys.contains(&key.name) => d = scene(&key.name),
                 Some(Input::Msg(
-                    msg @ (Msg::DismissAlert | Msg::DismissNotes | Msg::QueueDiscard | Msg::DismissHost(_)),
+                    msg @ (Msg::ViewAgent(_)
+                    | Msg::DismissAlert
+                    | Msg::DismissNotes
+                    | Msg::QueueDiscard
+                    | Msg::DismissHost(_)),
                     _,
                 )) => d.msg(msg),
                 Some(Input::Event(Event::Gone(gone))) if gone.ids.iter().any(|id| id == session.surface_id(sf)) => {

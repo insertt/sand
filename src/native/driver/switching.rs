@@ -5,6 +5,9 @@ use super::*;
 use anyhow::{Context, bail, ensure};
 use serde_json::json;
 
+/// An update that came during setup, and the session it is of.
+type Sent = (Option<String>, Value);
+
 impl Agent {
     pub(super) fn spawn(spec: &ChatSpec, waker: Option<Waker>) -> Result<Self> {
         if let Some(dir) = spec.log.parent() {
@@ -25,12 +28,12 @@ impl Agent {
     }
 
     /// The candidate is never allowed to run tools while it is being probed.
-    fn wait(&mut self, expected: Call, updates: &mut Vec<Value>) -> Result<Value> {
+    fn wait(&mut self, expected: Call, updates: &mut Vec<Sent>) -> Result<Value> {
         self.answer(expected, updates)?.map_err(anyhow::Error::msg)
     }
 
     /// The agent's answer, which can be an error; `Err` when it gave none.
-    fn answer(&mut self, expected: Call, updates: &mut Vec<Value>) -> Result<Result<Value, String>> {
+    fn answer(&mut self, expected: Call, updates: &mut Vec<Sent>) -> Result<Result<Value, String>> {
         let end = Instant::now() + Duration::from_secs(90);
         loop {
             let timeout = end.checked_duration_since(Instant::now()).context("adapter timed out")?;
@@ -38,7 +41,7 @@ impl Agent {
                 Incoming::Response { id, result } if self.client.call(id) == Some(expected) => {
                     return Ok(result);
                 }
-                Incoming::Update(_, update) => updates.push(update),
+                Incoming::Update(session, update) => updates.push((session, update)),
                 Incoming::Closed => bail!("adapter exited during setup"),
                 Incoming::Permission { id, .. } => self.client.permit(id, None)?,
                 Incoming::Unsupported { id, method } => self.client.respond_unsupported(id, &method)?,
@@ -63,7 +66,7 @@ pub struct Candidate {
     info: Info,
     init: Value,
     session: Value,
-    updates: Vec<Value>,
+    updates: Vec<Sent>,
 }
 
 /// A session opened in its own harness, to take the place of the chat.
@@ -439,8 +442,8 @@ impl Driver {
                 "{product} could not resume the session ({err}); it goes on from its transcript"
             )));
         }
-        for update in updates {
-            self.t.apply(&update, Instant::now());
+        for (session, update) in updates {
+            self.route(session.as_deref(), &update, Instant::now());
         }
         match how {
             Opened::Itself => self.response(Call::LoadSession, Ok(answer), Instant::now()),
@@ -463,15 +466,15 @@ impl Driver {
         let (session, updates) = self.adopt(*candidate);
         self.t.next_model = None;
         self.session = session["sessionId"].as_str().map(String::from);
-        for update in updates {
-            self.t.apply(&update, Instant::now());
+        for (session, update) in updates {
+            self.route(session.as_deref(), &update, Instant::now());
         }
         self.ready(&session);
     }
 
     /// Replaces the agent and its sandbox with the candidate's, keeping what
     /// is the person's: the conversation on screen, the draft and the queue.
-    fn adopt(&mut self, candidate: Candidate) -> (Value, Vec<Value>) {
+    fn adopt(&mut self, candidate: Candidate) -> (Value, Vec<Sent>) {
         let Candidate { agent, spec, mut info, init, session, updates } = candidate;
         self.moved = true;
         self.stop_probes.store(true, Ordering::Relaxed);

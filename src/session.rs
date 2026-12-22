@@ -1623,6 +1623,7 @@ fn native_info(req: &Request, dirs: &Dirs) -> native::Info {
         image: None,
         tern_review: None,
         tern_chips: false,
+        tern_tray: false,
         checkout_shown: false,
         agent: None,
         verbose: crate::log::verbose(),

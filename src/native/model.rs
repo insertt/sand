@@ -3,7 +3,7 @@
 //! permission waiting for an answer, usage and where the turn is. Pure state;
 //! `view` draws it.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
@@ -12,6 +12,9 @@ use super::commands::SlashCommand;
 use super::files::Link;
 use super::images::{Inline, Preview, Reply};
 use crate::log::Line;
+
+mod agents;
+pub use agents::{AgentState, Subagent};
 
 /// An image pasted into the composer, sent with a prompt.
 #[derive(Clone, Debug, PartialEq)]
@@ -63,6 +66,14 @@ pub enum Entry {
     TurnEnd(TurnUsage),
     /// Where a resumed session's earlier conversation ends.
     Resumed(String),
+    /// A subagent launched here, by its session's id.
+    Subagent(String),
+    /// A subagent ended after the conversation went on past its launch.
+    AgentEnded {
+        id: String,
+        state: AgentState,
+        took: Option<Duration>,
+    },
 }
 
 /// A note above the composer about something that happened while the pane was hidden.
@@ -509,6 +520,8 @@ pub struct Permission {
     pub options: Vec<PermissionOption>,
     /// The option ↑/↓ highlight in the approval above the composer, which Enter picks.
     pub selected: usize,
+    /// The subagent that asks, by its session's id.
+    pub agent: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -658,6 +671,14 @@ pub struct Transcript {
     tools: HashMap<String, usize>,
     pub plan: Vec<PlanEntry>,
     pub permission: Option<Permission>,
+    /// Requests that came while that one waits: subagents work side by side.
+    asks: VecDeque<Permission>,
+    /// The subagents, their own too, in the order they were launched.
+    pub agents: Vec<Subagent>,
+    /// The subagent whose conversation is on screen, by its session's id.
+    pub viewing: Option<String>,
+    /// Since when the conversation on screen is.
+    shown_since: Instant,
     pub turn: Turn,
     pub modes: Vec<Choice>,
     pub mode: Option<String>,
@@ -728,6 +749,10 @@ impl Default for Transcript {
             tools: HashMap::new(),
             plan: Vec::new(),
             permission: None,
+            asks: VecDeque::new(),
+            agents: Vec::new(),
+            viewing: None,
+            shown_since: Instant::now(),
             turn: Turn::Setup,
             modes: Vec::new(),
             mode: None,
@@ -1018,8 +1043,10 @@ impl ToolCall {
 impl Transcript {
     /// Tool identifiers and pending permissions belong to a single connection.
     pub fn reset_provider(&mut self) {
+        self.stop_agents(Instant::now());
         self.tools.clear();
         self.permission = None;
+        self.asks.clear();
         self.network.clear();
         self.blocked.clear();
         self.blocked_seen.clear();
@@ -1178,7 +1205,6 @@ impl Transcript {
         }
     }
 
-    #[cfg(test)]
     pub fn tool(&self, id: &str) -> Option<&ToolCall> {
         match self.entries.get(*self.tools.get(id)?) {
             Some(Entry::Tool(tool)) => Some(tool),
@@ -1199,6 +1225,9 @@ impl Transcript {
     pub fn prompt(&mut self, prompt: &Prompt, now: Instant) {
         self.settle_thought(now);
         self.entries.push(Entry::User(prompt.text.clone(), prompt.images.clone()));
+        for agent in &mut self.agents {
+            agent.put_away = !agent.state.live();
+        }
         self.turn = Turn::Working;
         self.turn_start = Some((now, self.cost));
     }
@@ -1260,16 +1289,21 @@ impl Transcript {
             if !self.blocked_seen.insert((id.to_string(), host.clone())) {
                 continue;
             }
-            if let Some(known) = self.blocked.iter_mut().find(|b| b.host == host) {
-                known.ruled |= ruled;
-                continue;
-            }
-            match self.checking.get_mut(&host) {
-                Some(known) => *known |= ruled,
-                None => {
-                    self.checking.insert(host.clone(), ruled);
-                    self.checks.push(host);
-                }
+            self.check_host(host, ruled);
+        }
+    }
+
+    /// Queues `host`, which a tool's output says was blocked, for a check.
+    fn check_host(&mut self, host: String, ruled: bool) {
+        if let Some(known) = self.blocked.iter_mut().find(|b| b.host == host) {
+            known.ruled |= ruled;
+            return;
+        }
+        match self.checking.get_mut(&host) {
+            Some(known) => *known |= ruled,
+            None => {
+                self.checking.insert(host.clone(), ruled);
+                self.checks.push(host);
             }
         }
     }
@@ -1296,6 +1330,9 @@ impl Transcript {
         self.folds.clear();
         self.plan.clear();
         self.permission = None;
+        self.asks.clear();
+        self.agents.clear();
+        self.viewing = None;
         self.context = None;
         self.cost = None;
         self.turn_start = None;
@@ -1328,7 +1365,17 @@ impl Transcript {
     pub fn ask(&mut self, request: Value, params: &Value, now: Instant) {
         let fields = &params["toolCall"];
         let Some(id) = fields["toolCallId"].as_str() else { return };
-        self.tool_mut(id, now).merge(fields, now);
+        let agent = params["sessionId"].as_str().and_then(|s| self.agents.iter_mut().find(|a| a.id == s));
+        let agent = match agent {
+            Some(agent) => {
+                agent.talk.tool_mut(id, now).merge(fields, now);
+                Some(agent.id.clone())
+            }
+            None => {
+                self.tool_mut(id, now).merge(fields, now);
+                None
+            }
+        };
         let options: Vec<PermissionOption> = params["options"]
             .as_array()
             .map(|options| {
@@ -1346,7 +1393,10 @@ impl Transcript {
             .unwrap_or_default();
         // As omp: the highlight starts on allowing once.
         let selected = options.iter().position(|o: &PermissionOption| o.kind == "allow_once").unwrap_or(0);
-        self.permission = Some(Permission { request, tool: id.to_string(), options, selected });
+        self.asks.push_back(Permission { request, tool: id.to_string(), options, selected, agent });
+        if self.permission.is_none() {
+            self.permission = self.asks.pop_front();
+        }
     }
 
     /// Records the answer to the waiting permission on its tool and hands the
@@ -1363,8 +1413,8 @@ impl Transcript {
             Some(index) => self.answer_option(index),
             // The agent offers no such option: the request is cancelled.
             None => {
-                let permission = self.permission.take()?;
-                self.record_approval(&permission.tool, approval);
+                let permission = std::mem::replace(&mut self.permission, self.asks.pop_front())?;
+                self.record_approval(&permission, approval);
                 Some((permission.request, None))
             }
         }
@@ -1373,19 +1423,26 @@ impl Transcript {
     /// Answers the waiting permission with its option at `index`.
     pub fn answer_option(&mut self, index: usize) -> Option<(Value, Option<String>)> {
         let option = self.permission.as_ref()?.options.get(index)?.clone();
-        let permission = self.permission.take()?;
+        let permission = std::mem::replace(&mut self.permission, self.asks.pop_front())?;
         let recorded = match option.kind.as_str() {
             "allow_always" => Approval::Always,
             kind if kind.starts_with("reject") => Approval::Denied,
             _ => Approval::Once,
         };
-        self.record_approval(&permission.tool, recorded);
+        self.record_approval(&permission, recorded);
         Some((permission.request, Some(option.id)))
     }
 
-    fn record_approval(&mut self, tool: &str, approval: Approval) {
-        if let Some(&index) = self.tools.get(tool)
-            && let Entry::Tool(tool) = &mut self.entries[index]
+    fn record_approval(&mut self, permission: &Permission, approval: Approval) {
+        let talk = match &permission.agent {
+            Some(id) => {
+                let Some(agent) = self.agents.iter_mut().find(|a| a.id == *id) else { return };
+                &mut agent.talk
+            }
+            None => self,
+        };
+        if let Some(&index) = talk.tools.get(&permission.tool)
+            && let Entry::Tool(tool) = &mut talk.entries[index]
         {
             tool.approval = Some(approval);
         }
@@ -1395,7 +1452,9 @@ impl Transcript {
     pub fn exited(&mut self, message: impl Into<String>, detail: Option<String>, now: Instant) {
         self.settle_thought(now);
         self.settle_tools(ToolStatus::Cancelled, now);
+        self.stop_agents(now);
         self.permission = None;
+        self.asks.clear();
         self.error(message, detail);
         self.turn = Turn::Exited;
     }

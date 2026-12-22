@@ -738,6 +738,13 @@ ACP server in the sandbox and becomes its client:
   how they ended, edits as diffs with a +/− count), and ends with its time,
   tokens and cost;
 - a call that needs permission asks in its card: Enter allows, Esc denies;
+- when Claude Code, Codex or another ACP adapter reports subagents, a Task
+  card shows each agent’s assignment, model when available, tool count and
+  elapsed time. Click a row, a completion line or a card in Tern’s tray to
+  read the transcript. Choose Back or press Esc to return. If the tray has
+  focus, the first Esc leaves the tray. Messages go to the main conversation.
+  The composer shows one permission request at a time and names the agent
+  asking. Stop agent appears when the adapter supports cancellation;
 - above the composer: the plan, and a working line with what the agent is
   doing and for how long;
 - the composer stays at the bottom of the pane, under a context bar (the share
@@ -1169,6 +1176,7 @@ buttons are inert, so the example command never runs.
 | 5 | Host command approval |
 | 6 | Usage limit with a paused queue |
 | 7 | Long model error that wraps |
+| 8 | Subagents at work, done and failed |
 
 Use `cargo run -- demo --startup` for startup questions. Press 1 for a mount
 conflict, 2 for an unmanaged sandbox, 3 for keeping history, 4 for sign-in,

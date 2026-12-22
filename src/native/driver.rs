@@ -302,9 +302,11 @@ impl Driver {
                 return Ok(());
             }
             changed |= self.drain_agent();
+            // The harness can change, and with it `info`; a client that attaches, the features.
+            self.info.tern_tray = session.caps().has_feature("tray");
             changed |= self.upload_thumbnails(session);
             changed |= self.images.poll(
-                &mut self.t.entries,
+                &mut self.t,
                 session,
                 self.sandbox_files.as_ref().map(|(sbx, sandbox, ..)| (sbx, sandbox.as_str())),
                 self.waker.as_ref(),
@@ -713,27 +715,27 @@ impl Driver {
         let now = Instant::now();
         match message {
             Incoming::Update(id, update) => {
-                if let (Some(id), Some(current)) = (&id, &self.session)
-                    && id != current
-                {
-                    return;
-                }
-                if update["sessionUpdate"] == "session_info_update"
+                self.route(id.as_deref(), &update, now);
+                let ours = id.as_ref().is_none_or(|id| self.session.as_ref().is_none_or(|s| s == id));
+                if ours
+                    && update["sessionUpdate"] == "session_info_update"
                     && let Some(title) = update["title"].as_str().filter(|s| !s.trim().is_empty())
                 {
                     self.provider_title = Some(title.to_owned());
                 }
-                self.t.apply(&update, now);
             }
             Incoming::Permission { id, params } => {
-                // A request for another session than ours cannot be answered by the person.
-                if self.session.as_deref().is_some_and(|s| params["sessionId"].as_str().is_some_and(|p| p != s)) {
+                // A request for a session neither ours nor a subagent's cannot be answered by the person.
+                let asks = params["sessionId"].as_str();
+                if !self.t.knows(asks, self.session.as_deref()) {
                     let sent = self.client().map(|c| c.permit(id, None));
                     self.check(sent);
                 } else {
                     self.t.ask(id, &params, now);
                     let title = params["toolCall"]["title"].as_str().unwrap_or("a tool").to_string();
-                    self.t.note(format!("{} asks to run {title}", self.info.product), "warning");
+                    let agent = asks.and_then(|s| self.t.agent(s));
+                    let who = agent.map_or_else(|| self.info.product.clone(), |a| a.name.clone());
+                    self.t.note(format!("{who} asks to run {title}"), "warning");
                 }
             }
             Incoming::Unsupported { id, method } => {
@@ -753,6 +755,29 @@ impl Driver {
                 }
             }
         }
+    }
+
+    /// Applies an update of `session`, this chat's or a subagent's.
+    pub(super) fn route(&mut self, session: Option<&str>, update: &Value, now: Instant) {
+        self.t.route(session, self.session.as_deref(), update, now);
+        if update["sessionUpdate"] == "subagent_update" {
+            let ended = self.t.withdraw_ended();
+            self.cancel_asks(ended);
+        }
+    }
+
+    /// Answers permission `requests` nobody waits for any more as cancelled.
+    fn cancel_asks(&mut self, requests: Vec<Value>) {
+        for request in requests {
+            let sent = self.client().map(|c| c.permit(request, None));
+            self.check(sent);
+        }
+    }
+
+    /// The conversation's own requests; its subagents' stand until those end.
+    fn cancel_own_asks(&mut self) {
+        let own = self.t.withdraw(|_, ask| ask.agent.is_none());
+        self.cancel_asks(own);
     }
 
     fn capabilities(&mut self, result: &Value) {
@@ -969,10 +994,7 @@ impl Driver {
                     self.t.queue.insert(0, earlier);
                 }
                 if let Some(session) = self.session.clone() {
-                    if let Some(permission) = self.t.permission.take() {
-                        let sent = self.client().map(|c| c.permit(permission.request, None));
-                        self.check(sent);
-                    }
+                    self.cancel_own_asks();
                     let sent = self.client().map(|c| c.cancel(&session));
                     self.check(sent);
                 }
@@ -988,6 +1010,7 @@ impl Driver {
         if (self.composer.is_empty() && self.composer.images.is_empty()) || self.t.turn == Turn::Exited {
             return;
         }
+        self.t.view_agent(None);
         if !self.composer.images.is_empty() && !self.can_image && self.session.is_some() {
             let product = &self.info.product;
             self.composer.refuse(format!("{product} does not take images over ACP; remove them to send"), "error");
@@ -1540,6 +1563,8 @@ impl Driver {
         if (self.composer.is_empty() && self.composer.images.is_empty()) || self.t.turn == Turn::Exited {
             return;
         }
+        // It goes to the conversation, not to the subagent on screen.
+        self.t.view_agent(None);
         if !self.composer.images.is_empty() && !self.can_image && self.session.is_some() {
             let product = &self.info.product;
             self.composer.refuse(format!("{product} does not take images over ACP; remove them to send"), "error");
@@ -1900,10 +1925,7 @@ impl Driver {
     /// Stops the turn; a permission still waiting is answered as cancelled.
     fn cancel(&mut self) {
         let Some(session) = self.session.clone() else { return };
-        if let Some(permission) = self.t.permission.take() {
-            let sent = self.client().map(|c| c.permit(permission.request, None));
-            self.check(sent);
-        }
+        self.cancel_own_asks();
         let sent = self.client().map(|c| c.cancel(&session));
         self.check(sent);
         self.pause_queue();
@@ -1982,6 +2004,11 @@ impl Driver {
             }
             Msg::Submit => self.submit(),
             Msg::Stop => self.cancel(),
+            Msg::ViewAgent(name) => self.t.view_agent(name.as_deref()),
+            Msg::StopAgent(id) => {
+                let sent = self.client().map(|c| c.cancel(&id));
+                self.check(sent);
+            }
             Msg::Answer(approval) => self.answer(approval),
             Msg::AnswerOption(index) => {
                 if let Some((id, option)) = self.t.answer_option(index) {
@@ -2273,7 +2300,9 @@ impl Driver {
             }
         }
         if key.is("escape") {
-            if working {
+            if self.t.viewing.is_some() {
+                self.t.view_agent(None);
+            } else if working {
                 self.cancel();
             }
         } else if is_interrupt(key) {
@@ -3556,6 +3585,7 @@ mod tests {
             tool: "rm".into(),
             options: vec![option("a"), option("b")],
             selected: 0,
+            agent: None,
         });
         d.key(&up);
         assert_eq!((d.composer.draft.as_str(), d.t.permission.as_ref().map(|p| p.selected)), ("", Some(1)));
