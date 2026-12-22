@@ -397,6 +397,9 @@ subagents, image previews and approval cards. This is the newest part of `sand`
 and changes the most. To use the agent's terminal UI instead, pass
 `--no-native` or set `tern_native = false`.
 
+Tern's chat style, work folding and thinking preferences apply to the
+conversation. Adjust them in Tern under **Settings › Agents › Chat**.
+
 The basics:
 
 - Enter sends, Shift+Enter adds a line, Esc stops a turn, and Ctrl+C twice
