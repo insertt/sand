@@ -16,12 +16,14 @@ use crate::acp::PathMap;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Call {
     Initialize,
+    Options,
     NewSession,
     Prompt,
     SetMode,
     SetModel,
     SetConfig,
     ListSessions,
+    RecentSessions,
     LoadSession,
     ResumeSession,
     ForkSession,
@@ -31,12 +33,13 @@ impl Call {
     fn method(self) -> &'static str {
         match self {
             Self::Initialize => "initialize",
+            Self::Options => "session/options",
             Self::NewSession => "session/new",
             Self::Prompt => "session/prompt",
             Self::SetMode => "session/set_mode",
             Self::SetModel => "session/set_model",
             Self::SetConfig => "session/set_config_option",
-            Self::ListSessions => "session/list",
+            Self::ListSessions | Self::RecentSessions => "session/list",
             Self::LoadSession => "session/load",
             Self::ResumeSession => "session/resume",
             Self::ForkSession => "session/fork",
@@ -48,7 +51,7 @@ impl Call {
 #[derive(Debug, PartialEq)]
 pub enum Incoming {
     /// `session/update`: its `update`.
-    Update(Value),
+    Update(Option<String>, Value),
     /// `session/request_permission`, to answer with [`Client::respond`].
     Permission { id: Value, params: Value },
     /// Any other request: sand answers that it has no such method.
@@ -76,7 +79,10 @@ pub fn parse(line: &str) -> Option<Incoming> {
     let method = message["method"].as_str();
     let id = message.get("id").filter(|id| !id.is_null());
     match (method, id) {
-        (Some("session/update"), None) => Some(Incoming::Update(message["params"]["update"].clone())),
+        (Some("session/update"), None) => Some(Incoming::Update(
+            message["params"]["sessionId"].as_str().map(String::from),
+            message["params"]["update"].clone(),
+        )),
         (Some(_), None) => None,
         (Some("session/request_permission"), Some(id)) => {
             Some(Incoming::Permission { id: id.clone(), params: message["params"].clone() })
@@ -130,6 +136,7 @@ pub struct Client {
     pub servers: Value,
     /// Whether the agent takes a `systemPrompt` to append sand's instructions with.
     pub system_prompt: bool,
+    pub history: Option<String>,
     /// Whether the agent's own sand mod registers sand's tools and their guidance,
     /// so that the `sand-acp` server would only repeat them.
     pub mod_tools: bool,
@@ -155,6 +162,7 @@ impl Client {
             calls: HashMap::new(),
             servers: json!([]),
             system_prompt: false,
+            history: None,
             mod_tools: false,
         }
     }
@@ -210,7 +218,11 @@ impl Client {
     fn session(&self, cwd: &str, fields: Value) -> Value {
         let mut params = json!({"cwd": cwd, "mcpServers": self.servers});
         if self.system_prompt {
-            let text = format!("{INSTRUCTIONS}\n\n{IMAGE_INSTRUCTIONS}");
+            let mut text = format!("{INSTRUCTIONS}\n\n{IMAGE_INSTRUCTIONS}");
+            if let Some(history) = &self.history {
+                text.push_str("\n\n");
+                text.push_str(history);
+            }
             params["systemPrompt"] = json!({"mode": "append", "content": [{"type": "text", "text": text}]});
             // The mod already gives the agent these tools and their guidance; a
             // second copy costs context on every turn. Without a system prompt
@@ -233,6 +245,11 @@ impl Client {
             params.extend(fields);
         }
         params
+    }
+
+    pub fn new_with_model(&mut self, cwd: &str, config: &str, value: &str) -> io::Result<()> {
+        let params = self.session(cwd, json!({"configOptions":[{"configId":config,"value":value}]}));
+        self.request(Call::NewSession, params)
     }
 
     pub fn new_session(&mut self, cwd: &str) -> io::Result<()> {
@@ -323,7 +340,7 @@ mod tests {
     #[test]
     fn messages_are_told_apart() {
         let update = r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"plan"}}}"#;
-        assert_eq!(parse(update), Some(Incoming::Update(json!({"sessionUpdate": "plan"}))));
+        assert_eq!(parse(update), Some(Incoming::Update(Some("s".into()), json!({"sessionUpdate": "plan"}))));
         let ask = r#"{"jsonrpc":"2.0","id":"a1","method":"session/request_permission","params":{"options":[]}}"#;
         assert_eq!(parse(ask), Some(Incoming::Permission { id: json!("a1"), params: json!({"options": []}) }));
         let read = r#"{"jsonrpc":"2.0","id":3,"method":"fs/read_text_file","params":{}}"#;

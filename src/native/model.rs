@@ -650,6 +650,10 @@ pub struct Transcript {
     pub picker: Option<SessionPicker>,
     /// The model picker's menu, while open.
     pub model_menu: Option<ModelMenu>,
+    pub other_harness: Option<String>,
+    pub other_models: Vec<Choice>,
+    pub loading_models: bool,
+    pub next_model: Option<Choice>,
     /// An image shown full size over the session.
     pub preview: Option<Preview>,
     /// The workspace's changes, in a sheet the branch chip opens; `None`
@@ -718,6 +722,10 @@ impl Default for Transcript {
             checking: HashMap::new(),
             picker: None,
             model_menu: None,
+            other_harness: None,
+            other_models: Vec::new(),
+            loading_models: false,
+            next_model: None,
             preview: None,
             changes: None,
             usage: false,
@@ -986,6 +994,39 @@ impl ToolCall {
 }
 
 impl Transcript {
+    /// Tool identifiers and pending permissions belong to a single connection.
+    pub fn reset_provider(&mut self) {
+        self.tools.clear();
+        self.permission = None;
+        self.network.clear();
+        self.blocked.clear();
+        self.blocked_seen.clear();
+        self.checks.clear();
+        self.checking.clear();
+    }
+
+    /// Replay stored history without running live tool side effects or scanning
+    /// historical output for network approval requests.
+    pub fn replay(&mut self, items: Vec<crate::transcript::Item>) {
+        use crate::transcript::Item;
+        for item in items {
+            self.entries.push(match item {
+                Item::User(text) => Entry::User(text, Vec::new()),
+                Item::Agent(text) => Entry::Agent(Reply { text, ..Reply::default() }),
+                Item::Summary(text) => Entry::Notice(text),
+                Item::Tool { name, input, output, .. } => {
+                    let now = Instant::now();
+                    let mut tool = ToolCall::new(&format!("history-{}", self.entries.len()), now);
+                    tool.title = name;
+                    tool.finished = Some(now);
+                    tool.status = if output.is_some() { ToolStatus::Done } else { ToolStatus::Cancelled };
+                    tool.content = std::iter::once(input).chain(output).map(ToolContent::Text).collect();
+                    Entry::Tool(tool)
+                }
+            });
+        }
+    }
+
     /// Applies one `session/update`.
     pub fn apply(&mut self, update: &Value, now: Instant) {
         match update["sessionUpdate"].as_str().unwrap_or_default() {
@@ -1385,14 +1426,17 @@ impl Transcript {
         }
     }
 
-    /// Every search word must occur in the model name or id, ignoring case.
-    pub fn model_matches(&self) -> Vec<&Choice> {
+    /// Keep the provider with the selection, even for identical model IDs.
+    pub fn model_matches(&self) -> Vec<(bool, &Choice)> {
         let (choices, _) = self.choices(Setting::Model);
         let query = self.model_menu.as_ref().map(|m| m.query.to_lowercase()).unwrap_or_default();
         choices
             .iter()
-            .filter(|choice| {
-                let hay = format!("{} {}", choice.name, choice.id).to_lowercase();
+            .map(|c| (false, c))
+            .chain(self.other_models.iter().map(|c| (true, c)))
+            .filter(|(other, choice)| {
+                let provider = if *other { self.other_harness.as_deref().unwrap_or_default() } else { "" };
+                let hay = format!("{provider} {} {}", choice.name, choice.id).to_lowercase();
                 query.split_whitespace().all(|word| hay.contains(word))
             })
             .collect()

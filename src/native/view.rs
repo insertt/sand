@@ -680,16 +680,18 @@ pub enum Msg {
     Pick(Setting, String),
     /// The model picker's menu opened (`true`) or closed.
     ModelMenu(bool),
+    OtherModel(String),
     /// A click on a completion of the draft.
     Complete(usize),
     /// A session picked in the session picker, or highlighted there (the
     /// picker's item: the session's id).
     Session(String),
     HoverSession(String),
-    /// The session picker's Resume: the highlighted session.
+    /// The session picker's Resume: the highlighted session, in the harness
+    /// (and with the model) it last used.
     ResumeChosen,
     /// The session picker's Switch: continue the highlighted session, another
-    /// harness's, in that harness.
+    /// harness's, in this one.
     SwitchChosen,
     ClosePicker,
     /// Native editing: UTF-16 `[from, to)` of the draft replaced with `text`.
@@ -947,7 +949,7 @@ fn model_chip(t: &Transcript, info: &Info) -> Node<Msg> {
         .align("center")
         .child(ui::icon(icon).key("i"))
         .child(ui::text(name.to_owned()).key("t").prop("wrap", "none"));
-    if models.len() > 1 {
+    if models.len() > 1 || t.other_harness.is_some() {
         model = model
             .title("Model · click to change")
             .child(ui::icon("chev").key("chev").role("sand.models.chevron"))
@@ -1146,11 +1148,9 @@ fn session_picker(picker: &SessionPicker, info: &Info) -> Node<Msg> {
         // Led by the logo of the model it last used, or else of its harness's maker.
         let harness = session.harness.as_deref().unwrap_or(&info.harness);
         let model = session.model.as_deref().unwrap_or_default();
-        let badges = session.harness.iter().map(|h| ui::BadgeSpec::new(crate::tern::product_name(h))).collect();
         ui::PickerItem {
             facts,
             icon: Some(ui::Icon::from(model_icon(harness, model, model))),
-            badges,
             ..ui::PickerItem::new(session.id.clone(), session.label())
         }
     });
@@ -1194,16 +1194,13 @@ fn session_picker(picker: &SessionPicker, info: &Info) -> Node<Msg> {
         disabled: (primary && matches.is_empty()).then(|| json!(true)),
         ..ui::PickerAction::default()
     };
-    // Another harness's session: continued here from its transcript, or in its own harness.
+    // Another harness's session resumes in that harness, with the model it last
+    // used, or switches to this one, which goes on from its transcript.
     let mut actions = vec![action("close", "Close", "esc", false)];
-    match picker.chosen().and_then(|s| s.harness.as_deref()) {
-        Some(harness) => {
-            let theirs = crate::tern::product_name(harness);
-            actions.push(action("switch", &format!("Switch to {theirs}"), "tab", false));
-            actions.push(action("resume", &format!("Continue in {}", info.product), "enter", true));
-        }
-        None => actions.push(action("resume", "Resume", "enter", true)),
+    if picker.chosen().is_some_and(|s| s.harness.is_some()) {
+        actions.push(action("switch", &format!("Switch to {}", info.product), "tab", false));
     }
+    actions.push(action("resume", "Resume", "enter", true));
     let project = info.workspace.as_deref().and_then(|w| w.rsplit('/').find(|p| !p.is_empty()));
     let (state, empty) = match (&picker.error, picker.loading) {
         (Some(_), _) => (ui::PickerState::Error, String::new()),
@@ -2719,6 +2716,9 @@ fn working(t: &Transcript, info: &Info) -> Option<Node<Msg>> {
             let step = t.setup.steps.iter().rev().find(|s| s.status == StepStatus::Running);
             ("setup".to_string(), step.map_or_else(|| "Setting up".to_string(), |s| s.title.clone()))
         }
+        Turn::Starting if t.next_model.is_some() => {
+            ("switch".into(), format!("Switching to {}", t.next_model.as_ref().unwrap().name))
+        }
         Turn::Starting => match &t.resuming {
             Some(title) => ("resuming".to_string(), format!("Resuming {title}")),
             None => ("starting".to_string(), format!("Starting {}", info.product)),
@@ -2735,6 +2735,10 @@ fn working(t: &Transcript, info: &Info) -> Option<Node<Msg>> {
             };
             // A new elapsed clock per turn.
             let turn = t.entries.iter().filter(|e| matches!(e, Entry::User(..))).count();
+            let label = match &t.next_model {
+                Some(model) => format!("{label} · {} next", model.name),
+                None => label,
+            };
             (format!("turn{turn}"), label)
         }
         _ => return None,
@@ -3090,9 +3094,10 @@ fn model_panel(t: &Transcript, info: &Info, menu: &super::model::ModelMenu) -> N
         let active = menu.active.min(matches.len() - 1);
         list = list.selected(format!("layer.models.body.list.m{active}"));
     }
-    let items = matches.into_iter().enumerate().map(|(i, model)| {
+    let items = matches.into_iter().enumerate().map(|(i, (other, model))| {
+        let harness = if other { t.other_harness.as_deref().unwrap_or_default() } else { &info.harness };
         let mut item = ui::item(model.name.clone()).key(format!("m{i}")).role("sand.models.choice").icon(model_icon(
-            &info.harness,
+            harness,
             &model.id,
             &model.name,
         ));
@@ -3102,11 +3107,14 @@ fn model_panel(t: &Transcript, info: &Info, menu: &super::model::ModelMenu) -> N
         if let Some(description) = description {
             item = item.detail(description.clone()).title(description.clone());
         }
-        if current == Some(&model.id) {
+        if other {
+            item = item.detail(crate::tern::product_name(harness).to_string());
+        } else if current == Some(&model.id) {
             item = item.value(vec![Span::new("✓").style("success")]);
         }
         let id = model.id.clone();
-        let pick = move |_: &str| Msg::Pick(Setting::Model, id.clone());
+        let pick =
+            move |_: &str| if other { Msg::OtherModel(id.clone()) } else { Msg::Pick(Setting::Model, id.clone()) };
         item.on_select(pick.clone()).on_activate(pick)
     });
     let query = if menu.query.is_empty() {
@@ -5017,7 +5025,7 @@ mod tests {
         assert_eq!(props["actions"][1]["disabled"], true, "nothing to resume");
 
         // Each session leads with its last model's logo; another harness's says whose
-        // it is, and can be continued here or in its own harness.
+        // it is, and resumes in its own harness or switches to this one.
         let mut theirs = entry("0199aaaa", "Fix the login", "/w", "2026-11-02T11:30:00Z");
         theirs.harness = Some("codex".into());
         theirs.model = Some("astra".into());
@@ -5029,7 +5037,7 @@ mod tests {
         let props = region(&v, 2)[0].props().clone();
         let items = props["items"].as_array().unwrap();
         assert_eq!(items[0]["icon"], "provider:openai");
-        assert_eq!(items[0]["badges"], json!([{"text": "Codex"}]));
+        assert!(items[0].get("badges").is_none());
         assert_eq!(items[0]["facts"]["model"], "astra");
         assert_eq!(items[1]["icon"], "provider:anthropic");
         assert!(items[1].get("badges").is_none());
@@ -5041,7 +5049,7 @@ mod tests {
             .iter()
             .map(|a| (a["id"].as_str().unwrap(), a["label"].as_str().unwrap()))
             .collect();
-        assert_eq!(labels, [("close", "Close"), ("switch", "Switch to Codex"), ("resume", "Continue in Claude Code")]);
+        assert_eq!(labels, [("close", "Close"), ("switch", "Switch to Claude Code"), ("resume", "Resume")]);
         t.picker.as_mut().unwrap().selected = 1;
         let v = view(&t, &Composer::default(), &info());
         let ids: Vec<String> = region(&v, 2)[0].props()["actions"]

@@ -289,27 +289,36 @@ $ sand claude --from codex:0199a3f2  # that one (the start of its id is enough)
 $ sand codex --from 1ec6ca16         # and the other way round
 ```
 
-sand reads Claude Code's and Codex's transcripts from the history it keeps for
-every sandbox, and from `~/.claude/projects` and `~/.codex/sessions` on the
-host, for sessions run outside sand. A session belongs to the directory it ran
-in, or one below it. The transcript is turned into Markdown (what you and the
-agent said, and the tools the agent called with their input and output
-shortened; its reasoning is left out) and written to
-`~/.sand/transcripts/` in the new sandbox, which the agent can read but not
-change. The agent then opens with a first prompt that has it read the
-transcript and carry on: it continues the last request if that was unfinished,
-or else sums up where things stand and waits.
+sand shows a conversation once, under its original title and short ID.
+The model, provider icon and activity time in the session picker change
+when the new agent responds. You can still use an earlier provider session
+ID with `--from` or `/resume`. sand also recognizes older handoffs when the
+generated message identifies a session in the same directory.
 
-The new session is a fresh conversation that starts from the transcript,
-not the old one resumed: the agent has the record of what was said and done,
-and the files as they are now. `--from` works in the terminal UI and on Tern's
-native surface. It does not go with `--acp`, `--no-attach`, `--shell` or agent
-arguments. A harness sand has no profile for takes the prompt only natively,
-unless you tell sand how its command line takes one with `prompt_args` (for
-example `prompt_args = ["--prompt"]`, or `[]` for a positional prompt).
-On Tern's native surface, `--from` with the harness's own session in the
-sandbox that holds it resumes that session instead, falling back to the
-transcript when the agent cannot resume it.
+In Tern's native interface, choose a model from the composer's model menu
+to switch between Claude Code and Codex in place. If the other sandbox
+hasn't been set up yet, choose **Load Claude Code models…** or **Load Codex
+models…** in that menu first. During a response, the switch waits until the
+turn ends and takes effect before the next queued message. Your draft,
+attachments and conversation stay in the pane. Each agent works in the
+same project with its own sandbox, tools, extra mounts and network approvals.
+
+sand reads the transcripts it keeps for each sandbox and those in
+`~/.claude/projects` and `~/.codex/sessions` on the host. A directory's
+sessions include those in its subdirectories. The native interface replays
+the conversation and resumes the agent's own session when possible.
+To carry history between agents, sand gives the new agent a background
+reference to a read-only Markdown file in `~/.sand/transcripts/`. The agent
+waits for your next message and may read the file as part of answering it.
+The file includes messages and shortened tool inputs and outputs, and omits
+private reasoning. Each provider keeps its own original transcripts, so its
+own session list can still show individual sessions.
+
+`--from` works in the terminal UI and on Tern's native surface. It does
+not go with `--acp`, `--no-attach`, `--shell` or agent arguments. For a
+custom terminal harness, set `prompt_args` to tell sand how to pass the
+history reference as a prompt (for example `["--prompt"]` or `[]` for a
+positional prompt).
 
 ## What sand sets up
 
@@ -749,7 +758,7 @@ ACP server in the sandbox and becomes its client:
 Typing `/` completes commands under the caret (↑↓ choose, Tab completes,
 Enter runs, Esc hides): the agent's own (`/init`, `/review`, …), sent to it
 as a prompt, and sand's, which ACP offers as methods rather than commands:
-`/sessions` (or `/resume` without an id) lists the agent's sessions for this
+`/sessions` (or `/resume` without an id) lists the sessions for this
 project in a picker, and resumes the one you choose, replaying its
 conversation when the agent can; `/resume <id>` resumes one directly; `/new`
 (or `/clear`) starts a new session; `/fork` goes on in a copy of the current
@@ -758,13 +767,13 @@ sandbox, like `sand mount`, with no further question since you typed it; and
 `/help` lists them all. Resuming and forking need an agent that supports ACP's
 session listing, loading and forking.
 
-The session picker also lists the Claude Code and Codex sessions of the other
-harness in this project, marked with its name. Each row leads with the logo of
-the model the session last used, which the Model column names. On another
-harness's session, Enter (Continue in …) continues it here from its transcript,
-as `--from` does, and Tab (Switch to …) ends this session and starts sand again
-in the same pane with that harness, in the sandbox that holds the session,
-resuming it there.
+The picker combines Claude Code and Codex conversations for the project.
+The logo and Model column show the last model that responded. **Resume**
+(Enter) opens the conversation with that model: one from the other harness
+opens in that harness's sandbox, in the same pane. **Switch to Claude Code**
+or **Switch to Codex** (Tab) continues it in the current one instead.
+To change agents while keeping the current conversation open, use the
+composer's [model menu](#continuing-a-session-in-another-harness).
 
 Click the gear in the composer or type `/settings` to change sand’s defaults
 for future runs. Choose the default harness, start in a shell, toggle the
