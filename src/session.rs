@@ -1800,8 +1800,9 @@ fn native_spec(
                     });
                 }
                 // While this session is the sandbox's primary, it looks for newer images.
+                // Its UI is made when it first looks, and again until the surface takes it.
                 let updater = Primary::start(&link, move || {
-                    watch.clone().zip(native::update_ui()).and_then(|(watch, ui)| update::start(watch, ui))
+                    watch.clone().and_then(|watch| update::start_with(watch, Box::new(native::update_ui)))
                 });
                 // The requests of this session's agent, which the daemon hands it, asked about in this pane.
                 let bridge = answers.then(|| {

@@ -124,11 +124,15 @@ impl Link {
     }
 
     /// Runs `f` with whether this session is primary, now and whenever that changes.
+    /// Calls `f` as this session becomes the primary or stops being it, and
+    /// at once if it is. Read and registered under the handlers' lock, so a
+    /// change that comes meanwhile is not missed (it may be told twice).
     pub fn on_primary(&self, f: impl Fn(bool) + Send + 'static) {
+        let mut handlers = lock(&self.shared.handlers);
         if self.shared.primary.load(Ordering::SeqCst) {
             f(true);
         }
-        lock(&self.shared.handlers).primary.push(Box::new(f));
+        handlers.primary.push(Box::new(f));
     }
 
     /// What the agent of this session does, as its mod reports it.

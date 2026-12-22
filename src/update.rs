@@ -128,24 +128,67 @@ impl Drop for Updater {
     }
 }
 
+/// Makes the updater's [`Ui`]; `None` while there is no way to ask yet.
+pub type MakeUi = Box<dyn FnMut() -> Option<Ui> + Send>;
+
 /// Starts looking for newer builds of `watch.image`; `None` when the config turns it off.
 pub fn start(watch: Watch, ui: Ui) -> Option<Updater> {
+    let mut ui = Some(ui);
+    start_with(watch, Box::new(move || ui.take()))
+}
+
+/// Like [`start`], with a UI made on the updater's thread when it first
+/// looks, and made again a little later for as long as it cannot be: the
+/// native surface may not be ready when the session becomes primary.
+pub fn start_with(watch: Watch, make_ui: MakeUi) -> Option<Updater> {
     if watch.mode == NightlyUpdates::Off {
         return None;
     }
     let stop = Arc::new(AtomicBool::new(false));
     let stopped = Arc::clone(&stop);
-    thread::Builder::new().name("sand-update".into()).spawn(move || run(&watch, &ui, &stopped)).ok()?;
+    thread::Builder::new().name("sand-update".into()).spawn(move || run(&watch, make_ui, &stopped)).ok()?;
     Some(Updater { stop })
 }
 
-fn run(watch: &Watch, ui: &Ui, stop: &AtomicBool) {
+/// How soon the updater tries again to make its UI.
+const UI_RETRY: Duration = Duration::from_secs(5);
+
+/// Waits until `until`, then makes the UI, trying again every `retry` while
+/// it cannot be made (said once with `waiting`); `None` once the session ends.
+fn make(
+    make_ui: &mut MakeUi,
+    mut until: Instant,
+    retry: Duration,
+    stop: &AtomicBool,
+    waiting: &dyn Fn(),
+) -> Option<Ui> {
+    let mut said = false;
+    loop {
+        if sleep(until, stop) == Woke::Stopped {
+            return None;
+        }
+        if let Some(ui) = make_ui() {
+            return Some(ui);
+        }
+        if !said {
+            said = true;
+            waiting();
+        }
+        until = Instant::now() + retry;
+    }
+}
+
+fn run(watch: &Watch, mut make_ui: MakeUi, stop: &AtomicBool) {
     let mut offered = None;
     // The build downloaded and loaded, which the person may ask to be offered again.
     let mut ready = None;
     // `$SAND_UPDATE_DELAY`: seconds before the first look.
     let first = env::var("SAND_UPDATE_DELAY").ok().and_then(|s| s.parse().ok()).map_or(FIRST_LOOK, Duration::from_secs);
-    let mut until = Instant::now() + first;
+    let waiting = || note(watch, "nowhere to ask yet; trying again shortly");
+    let Some(ui) = make(&mut make_ui, Instant::now() + first, UI_RETRY, stop, &waiting) else { return };
+    let ui = &ui;
+    // Made: the first look is due.
+    let mut until = Instant::now();
     loop {
         let looked = match sleep(until, stop) {
             Woke::Stopped => return,
@@ -431,6 +474,26 @@ mod tests {
     fn the_restart_does_not_recreate_twice() {
         let args = ["--recreate", "--name", "x", "--force-recreate", "-v"].map(OsString::from);
         assert_eq!(restart_args(args.into_iter()), ["--name", "x", "-v"].map(OsString::from));
+    }
+
+    #[test]
+    fn the_updater_makes_its_ui_again_until_it_can() {
+        let tries = Arc::new(Mutex::new(0));
+        let counted = Arc::clone(&tries);
+        let mut make_ui: MakeUi = Box::new(move || {
+            let mut n = counted.lock().unwrap();
+            *n += 1;
+            (*n >= 3).then(|| Ui { ask: Box::new(|_, _, _| None), status: Box::new(|_| {}), end: Box::new(|| {}) })
+        });
+        let (stop, said) = (AtomicBool::new(false), std::cell::Cell::new(0));
+        let waiting = || said.set(said.get() + 1);
+        let ui = make(&mut make_ui, Instant::now(), Duration::from_millis(1), &stop, &waiting);
+        assert!(ui.is_some());
+        assert_eq!((*tries.lock().unwrap(), said.get()), (3, 1), "tried until made, said once");
+
+        let mut never: MakeUi = Box::new(|| None);
+        stop.store(true, Ordering::Relaxed);
+        assert!(make(&mut never, Instant::now(), Duration::from_millis(1), &stop, &waiting).is_none(), "ended");
     }
 
     #[test]
