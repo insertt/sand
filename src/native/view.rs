@@ -5057,7 +5057,7 @@ mod tests {
         };
         let limits = |used: f64, banked: Option<Banked>, age: u64| {
             let windows = vec![Window { seconds: 18_000, used, resets_at: Some(4102444800) }];
-            proto::Limits::new(Quota { windows, banked }, now - age)
+            proto::Limits::new(Quota { windows, banked, ..Default::default() }, now - age)
         };
         let stale = Some("read while a Codex sandbox runs".to_string());
         let mut t = Transcript::default();

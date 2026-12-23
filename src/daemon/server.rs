@@ -72,9 +72,11 @@ const LOOK_EVERY: Duration = Duration::from_secs(3);
 
 /// How `usage.json` is written; what others wrote was read with the host's logins.
 const USAGE_FORMAT: u64 = 2;
-/// All sessions sharing a login share this cooldown, even on panel opens.
-const USAGE_COOLDOWN: Duration = Duration::from_secs(2 * 60);
-const USAGE_EVERY: Duration = Duration::from_secs(5 * 60);
+/// How often a login's limits are read, for all the sessions sharing it,
+/// unless the provider names another wait or the person asks.
+const USAGE_EVERY: Duration = Duration::from_secs(3 * 60);
+/// How often banked resets are asked for: they seldom change.
+const USAGE_BANKED: Duration = Duration::from_secs(30 * 60);
 /// How soon running sandboxes are looked for again when there was none to ask.
 const USAGE_IDLE: Duration = Duration::from_secs(20);
 /// How many sandboxes are tried for one that is signed in.
@@ -82,8 +84,6 @@ const USAGE_TRIES: usize = 3;
 /// How long a stopped sandbox may take to start before its quotas are given up.
 const USAGE_START: Duration = Duration::from_secs(60);
 const USAGE_STALE: Duration = Duration::from_secs(10 * 60);
-const BACKOFF_MIN: Duration = USAGE_COOLDOWN;
-const BACKOFF_MAX: Duration = Duration::from_secs(15 * 60);
 
 /// How many days of activity a session is sent: a year of whole weeks, and today's.
 const ACTIVITY_DAYS: i32 = 53 * 7;
@@ -248,9 +248,11 @@ struct Usage {
     attempts: HashMap<Source, Attempt>,
     /// Why they are out of date, when the last ask did not get them.
     trouble: HashMap<Source, String>,
+    /// When their banked resets were last asked for.
+    banked: HashMap<Source, u64>,
     poked: HashSet<Source>,
-    /// When the person last asked for them: a stopped sandbox may be started.
-    wanted: HashMap<Source, u64>,
+    /// The person asked for them: at once, and a stopped sandbox may be started.
+    wanted: HashSet<Source>,
     /// Being asked from a sandbox that has to start first.
     waking: HashSet<Source>,
     /// The logins and keys sbx has, once listed.
@@ -265,7 +267,15 @@ struct Usage {
 #[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
 struct Attempt {
     finished_at: u64,
-    backoff: Option<Duration>,
+    /// How long the provider asked to wait, in place of [`USAGE_EVERY`].
+    #[serde(default)]
+    retry_after: Option<Duration>,
+}
+
+impl Attempt {
+    fn over(&self, at: u64) -> bool {
+        at.saturating_sub(self.finished_at) >= self.retry_after.unwrap_or(USAGE_EVERY).as_secs()
+    }
 }
 
 /// Those of one login.
@@ -276,27 +286,26 @@ struct Sandboxes {
 }
 
 impl Usage {
-    /// A burst of turns and panel opens leaves one pending refresh. Consume
+    /// The person's own request is always due. A burst of turns leaves one pending refresh. Consume
     /// it only when the request starts so a poke during the fetch is retained.
     fn take_due(&mut self, source: &Source, at: u64) -> bool {
         if self.waking.contains(source) {
             return false;
         }
-        if let Some(last) = self.attempts.get(source) {
-            let elapsed = Duration::from_secs(at.saturating_sub(last.finished_at));
-            let interval = if self.poked.contains(source) { USAGE_COOLDOWN } else { USAGE_EVERY };
-            if elapsed < interval.max(last.backoff.unwrap_or_default()) {
-                return false;
-            }
+        if !self.wanted.contains(source) && self.attempts.get(source).is_some_and(|last| !last.over(at)) {
+            return false;
         }
         self.poked.remove(source);
         true
     }
 
-    /// Whether the person asked for these limits, and not so long ago that
-    /// starting a sandbox would come as a surprise.
-    fn take_wanted(&mut self, source: &Source, at: u64) -> bool {
-        self.wanted.remove(source).is_some_and(|asked| at.saturating_sub(asked) <= USAGE_COOLDOWN.as_secs())
+    /// Whether it is time to ask for the banked resets too.
+    fn take_banked(&mut self, source: &Source, at: u64) -> bool {
+        let due = self.banked.get(source).is_none_or(|last| at.saturating_sub(*last) >= USAGE_BANKED.as_secs());
+        if due {
+            self.banked.insert(source.clone(), at);
+        }
+        due
     }
 }
 
@@ -915,7 +924,7 @@ impl Daemon {
         let age = Duration::from_secs(now.saturating_sub(limits.fetched_at));
         limits.stale = match usage.trouble.get(source) {
             Some(why) => Some(why.clone()),
-            None if usage.attempts.get(source).is_some_and(|last| last.backoff.is_some()) => {
+            None if usage.attempts.get(source).is_some_and(|last| last.retry_after.is_some()) => {
                 Some("waiting to retry the quota check".into())
             }
             None if age > USAGE_STALE => Some("not read for a while".into()),
@@ -967,7 +976,7 @@ impl Daemon {
                 {
                     let mut usage = lock(&self.usage);
                     if refresh {
-                        usage.wanted.extend(sources.iter().map(|source| (source.clone(), now())));
+                        usage.wanted.extend(sources.iter().cloned());
                     }
                     usage.poked.extend(sources);
                 }
@@ -980,11 +989,8 @@ impl Daemon {
                 if !due {
                     continue;
                 }
-                let stopped = if lock(&self.usage).take_wanted(&source, now()) {
-                    self.sandboxes_of(&source).stopped
-                } else {
-                    vec![]
-                };
+                let stopped =
+                    if lock(&self.usage).wanted.remove(&source) { self.sandboxes_of(&source).stopped } else { vec![] };
                 if stopped.is_empty() {
                     self.note_usage(&source, self.fetch(&source));
                 } else {
@@ -1102,7 +1108,8 @@ impl Daemon {
                     continue;
                 }
             };
-            return Some(source.fetch(&self.sbx, sandbox, self.managed(source)));
+            let banked = lock(&self.usage).take_banked(source, now());
+            return Some(source.fetch(&self.sbx, sandbox, self.managed(source), banked));
         }
         last
     }
@@ -1116,8 +1123,10 @@ impl Daemon {
     fn fetch(&self, source: &Source) -> Option<Fetched> {
         let mut last = None;
         let managed = self.managed(source);
-        for sandbox in self.sandboxes_of(source).running.iter().take(USAGE_TRIES) {
-            let fetched = source.fetch(&self.sbx, sandbox, managed);
+        let running = self.sandboxes_of(source).running;
+        let banked = !running.is_empty() && lock(&self.usage).take_banked(source, now());
+        for sandbox in running.iter().take(USAGE_TRIES) {
+            let fetched = source.fetch(&self.sbx, sandbox, managed, banked);
             // One made before the sign-in stays signed out: another may not be.
             if !matches!(fetched, Fetched::Expired | Fetched::NoLogin | Fetched::Failed(_)) {
                 return Some(fetched);
@@ -1133,17 +1142,21 @@ impl Daemon {
         let mut cleared = false;
         {
             let mut usage = lock(&self.usage);
-            let last = usage.attempts.get(source).and_then(|a| a.backoff);
-            let mut attempt = Attempt { finished_at: now(), backoff: None };
+            let mut attempt = Attempt { finished_at: now(), retry_after: None };
             let trouble = match fetched {
-                Some(Fetched::Quota(quota)) => {
+                Some(Fetched::Quota(mut quota)) => {
+                    if quota.banked_unknown {
+                        // Those read before stand until they run out.
+                        let before = usage.cached.get(source).and_then(|limits| limits.banked.clone());
+                        quota.banked = before.filter(|b| b.expires_at.is_none_or(|at| at > now()));
+                    }
                     usage.cached.insert(source.clone(), Limits::new(quota, now()));
                     None
                 }
                 None => {
                     // Nothing was asked: a provider's wait stands, or else a sandbox started soon is asked soon.
-                    match last {
-                        Some(_) => attempt.backoff = last,
+                    match usage.attempts.get(source).filter(|last| last.retry_after.is_some() && !last.over(now())) {
+                        Some(last) => attempt = *last,
                         None => attempt.finished_at -= (USAGE_EVERY - USAGE_IDLE).as_secs(),
                     }
                     Some(format!("no {agent} sandbox runs with this login"))
@@ -1154,15 +1167,14 @@ impl Daemon {
                     None
                 }
                 Some(Fetched::Expired) => {
-                    let wait = backoff(last, None);
-                    note(format!("usage endpoint: {agent}'s login was turned down; waiting {}s", wait.as_secs()));
-                    attempt.backoff = Some(wait);
+                    note(format!("usage endpoint: {agent}'s login was turned down"));
                     Some(format!("{agent}'s login was turned down; sign in again in a sandbox"))
                 }
                 Some(Fetched::RateLimited(retry)) => {
-                    let wait = backoff(last, retry);
-                    note(format!("usage endpoint: asked too often; waiting {}s", wait.as_secs()));
-                    attempt.backoff = Some(wait);
+                    // Anthropic says 0 while it keeps refusing: that names no wait.
+                    attempt.retry_after = retry.filter(|wait| !wait.is_zero());
+                    let wait = attempt.retry_after.unwrap_or(USAGE_EVERY);
+                    note(format!("usage endpoint: {agent} asked too often; waiting {}s", wait.as_secs()));
                     Some("the provider asked sand to ask for the limits less often".to_string())
                 }
                 Some(Fetched::Failed(err)) => {
@@ -1188,14 +1200,6 @@ impl Daemon {
             conn.send(&ToClient::Limits { limits: limits.clone() });
         }
     }
-}
-
-/// How long to wait after the endpoint said "too many requests": what it
-/// asks, and twice as long as the last wait each time it says so again.
-fn backoff(last: Option<Duration>, retry: Option<Duration>) -> Duration {
-    // Cap our own exponential delay, never a longer wait from the provider.
-    let doubled = last.unwrap_or_default().saturating_mul(2);
-    doubled.clamp(BACKOFF_MIN, BACKOFF_MAX).max(retry.unwrap_or_default())
 }
 
 /// Checks a session's hello: everything in it becomes a path or a log line.
@@ -1645,22 +1649,59 @@ mod tests {
         let source = Source::of("codex").unwrap();
         let other = Source::of("claude").unwrap();
         assert!(usage.take_due(&source, 1000));
-        usage.attempts.insert(source.clone(), Attempt { finished_at: 1000, backoff: None });
-        for at in [1001, 1002, 1119] {
+        usage.attempts.insert(source.clone(), Attempt { finished_at: 1000, retry_after: None });
+        for at in [1001, 1002, 1179] {
             usage.poked.insert(source.clone());
             assert!(!usage.take_due(&source, at));
         }
-        assert!(usage.take_due(&other, 1119));
-        assert!(usage.take_due(&source, 1120));
-        usage.attempts.insert(source.clone(), Attempt { finished_at: 1120, backoff: None });
-        assert!(!usage.take_due(&source, 1419));
-        assert!(usage.take_due(&source, 1420));
-        // Nor is it asked twice at once, or a sandbox started long after the person looked.
+        assert!(usage.take_due(&other, 1179));
+        assert!(usage.take_due(&source, 1180));
+        usage.attempts.insert(source.clone(), Attempt { finished_at: 1180, retry_after: None });
+        assert!(!usage.take_due(&source, 1359));
+        assert!(usage.take_due(&source, 1360));
+        // Nor is it asked twice at once, even for the person.
         usage.waking.insert(source.clone());
+        usage.wanted.insert(source.clone());
         assert!(!usage.take_due(&source, 9000));
-        usage.wanted.extend([(source.clone(), 1000), (other.clone(), 1000)]);
-        assert!(usage.take_wanted(&source, 1120) && !usage.take_wanted(&source, 1120));
-        assert!(!usage.take_wanted(&other, 1121));
+    }
+
+    #[test]
+    fn a_refresh_is_due_at_once_whatever_the_wait() {
+        let mut usage = Usage::default();
+        let source = Source::of("claude").unwrap();
+        let wait = Some(Duration::from_secs(3600));
+        usage.attempts.insert(source.clone(), Attempt { finished_at: 1000, retry_after: wait });
+        usage.poked.insert(source.clone());
+        assert!(!usage.take_due(&source, 1000));
+        usage.wanted.insert(source.clone());
+        assert!(usage.take_due(&source, 1000));
+    }
+
+    #[test]
+    fn banked_resets_are_asked_for_seldom_and_kept_in_between() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dirs = Dirs { home: tmp.path().into(), data: tmp.path().join("data"), config_file: tmp.path().join("c") };
+        let (daemon, main) = daemon(&dirs);
+        let source = Source::of("claude").unwrap();
+        {
+            let mut usage = lock(&daemon.usage);
+            assert!(usage.take_banked(&source, 1000) && !usage.take_banked(&source, 2799));
+            assert!(usage.take_banked(&source, 2800));
+        }
+        let read = |used, count: Option<u64>, banked_unknown, expires_at| {
+            let windows = vec![crate::usage::Window { seconds: 18_000, used, resets_at: None }];
+            let banked = count.map(|count| crate::usage::Banked { count, expires_at });
+            daemon.note_usage(&source, Some(Fetched::Quota(Quota { windows, banked, banked_unknown })));
+            let limits = daemon.limits_of(&source).unwrap();
+            (limits.windows[0].used, limits.banked.map(|b| b.count))
+        };
+        assert_eq!(read(10.0, Some(1), false, None), (10.0, Some(1)));
+        assert_eq!(read(20.0, None, true, None), (20.0, Some(1)));
+        assert_eq!(read(30.0, None, false, None), (30.0, None));
+        assert_eq!(read(40.0, Some(1), false, Some(now() - 1)), (40.0, Some(1)));
+        assert_eq!(read(50.0, None, true, None), (50.0, None), "they ran out");
+        daemon.stop("done");
+        main.join().unwrap();
     }
 
     /// A daemon with a stand-in for sbx: OAuth logins for both providers, a
@@ -1786,7 +1827,9 @@ esac"#;
         let later = now() + 9000;
         let windows = vec![window(18_000, Some(now() - 10)), window(604_800, Some(later))];
         let banked = Some(crate::usage::Banked { count: 1, expires_at: Some(now() - 10) });
-        lock(&daemon.usage).cached.insert(source.clone(), Limits::new(Quota { windows, banked }, now() - 7200));
+        lock(&daemon.usage)
+            .cached
+            .insert(source.clone(), Limits::new(Quota { windows, banked, ..Default::default() }, now() - 7200));
         let limits = daemon.limits_of(&source).unwrap();
         assert!(limits.stale.is_some() && limits.banked.is_none());
         let left: Vec<_> = limits.windows.iter().map(|w| (w.used, w.resets_at)).collect();
@@ -1802,9 +1845,7 @@ esac"#;
         let (daemon, main) = daemon(&dirs);
         let source = Source::of("codex").unwrap();
         let retry = Duration::from_secs(3600);
-        let wait = backoff(None, Some(retry));
-        assert_eq!(wait, retry);
-        lock(&daemon.usage).attempts.insert(source.clone(), Attempt { finished_at: 1000, backoff: Some(wait) });
+        lock(&daemon.usage).attempts.insert(source.clone(), Attempt { finished_at: 1000, retry_after: Some(retry) });
         daemon.save_usage();
         *lock(&daemon.usage) = Usage::default();
         daemon.load_usage();
@@ -1819,11 +1860,31 @@ esac"#;
     }
 
     #[test]
-    fn asked_too_often_the_limits_wait_longer_each_time() {
-        assert_eq!(backoff(None, None), BACKOFF_MIN);
-        assert_eq!(backoff(None, Some(Duration::from_secs(300))), Duration::from_secs(300));
-        assert_eq!(backoff(Some(Duration::from_secs(120)), None), Duration::from_secs(240));
-        assert_eq!(backoff(Some(BACKOFF_MAX), Some(Duration::from_secs(5))), BACKOFF_MAX);
+    fn asked_too_often_the_limits_wait_as_long_as_the_provider_says() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dirs = Dirs { home: tmp.path().into(), data: tmp.path().join("data"), config_file: tmp.path().join("c") };
+        let (daemon, main) = daemon(&dirs);
+        let source = Source::of("claude").unwrap();
+        let waited = |fetched| {
+            daemon.note_usage(&source, fetched);
+            let last = lock(&daemon.usage).attempts[&source];
+            (0..).find(|after| last.over(last.finished_at + after)).unwrap()
+        };
+        let limited = |seconds: Option<u64>| Some(Fetched::RateLimited(seconds.map(Duration::from_secs)));
+        // Refused again and again, it waits no longer.
+        for _ in 0..3 {
+            assert_eq!(waited(limited(None)), 180);
+        }
+        assert_eq!(waited(limited(Some(0))), 180);
+        assert_eq!(waited(limited(Some(60))), 60);
+        assert_eq!(waited(limited(Some(900))), 900);
+        assert_eq!(waited(None), 900, "nothing was asked: the wait stands");
+        assert_eq!(waited(Some(Fetched::Expired)), 180);
+        // The waits an older sandd made up are not kept.
+        let old: Attempt = serde_json::from_str(r#"{"finished_at":1,"backoff":{"secs":900,"nanos":0}}"#).unwrap();
+        assert!(old.over(181));
+        daemon.stop("done");
+        main.join().unwrap();
     }
 
     #[test]

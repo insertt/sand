@@ -71,14 +71,15 @@ impl Source {
     }
 
     /// Asks for the quotas from inside `sandbox`. `sbx exec` starts a stopped
-    /// one, so whether it may is the caller's to decide.
-    pub fn fetch(&self, sbx: &Sbx, sandbox: &str, managed: bool) -> Fetched {
+    /// one, so whether it may is the caller's to decide. `banked` asks for the
+    /// banked resets too, where that is a request of its own.
+    pub fn fetch(&self, sbx: &Sbx, sandbox: &str, managed: bool, banked: bool) -> Fetched {
         let (script, parse): (&str, fn(&Value) -> Quota) = match self.provider {
             Provider::Claude => (claude::SCRIPT, claude::parse),
             Provider::Codex => (codex::SCRIPT, codex::parse),
         };
         let login = if managed { "sbx" } else { "local" };
-        let args = args!["exec", sandbox, "sh", "-c", script, "sand", login];
+        let args = args!["exec", sandbox, "sh", "-c", script, "sand", login, if banked { "banked" } else { "windows" }];
         match sbx.capture_bounded(args, MAX_ANSWER, TIMEOUT) {
             Ok(out) => fetched(&String::from_utf8_lossy(&out), parse),
             Err(err) => Fetched::Failed(err.context(format!("asking from '{sandbox}'"))),
@@ -88,7 +89,7 @@ impl Source {
 
 /// What the script prints in place of an answer without a subscription login.
 const NO_LOGIN: &str = "no-login";
-/// The scripts give curl 10 seconds; the rest is sbx's and Claude Code's.
+/// The scripts give curl 16 seconds at most; the rest is sbx's and Claude Code's.
 const TIMEOUT: Duration = Duration::from_secs(25);
 const MAX_ANSWER: usize = 1 << 20;
 
@@ -123,6 +124,8 @@ pub struct Banked {
 pub struct Quota {
     pub windows: Windows,
     pub banked: Option<Banked>,
+    /// The answer does not say whether resets are banked.
+    pub banked_unknown: bool,
 }
 
 /// What asking for the limits came to.
@@ -215,11 +218,11 @@ mod tests {
     /// Runs a provider's script with a stand-in for curl that prints its arguments.
     #[cfg(unix)]
     fn script(script: &str, home: &std::path::Path, mode: Option<&str>) -> String {
-        run_script(script, home, mode, "local")
+        run_script(script, home, mode, &["local"])
     }
 
     #[cfg(unix)]
-    fn run_script(script: &str, home: &std::path::Path, mode: Option<&str>, login: &str) -> String {
+    fn run_script(script: &str, home: &std::path::Path, mode: Option<&str>, args: &[&str]) -> String {
         use std::os::unix::fs::PermissionsExt;
         let bin = home.join(".local/bin");
         std::fs::create_dir_all(&bin).unwrap();
@@ -229,7 +232,8 @@ mod tests {
         }
         let mut command = std::process::Command::new("sh");
         command
-            .args(["-c", script, "sand", login])
+            .args(["-c", script, "sand"])
+            .args(args)
             .env("HOME", home)
             .env_remove("CLAUDE_CONFIG_DIR")
             .env_remove("CODEX_HOME");
@@ -255,10 +259,49 @@ mod tests {
         .unwrap();
         let asked = script(claude::SCRIPT, tmp.path(), None);
         assert!(asked.contains("|Authorization: Bearer placeholder|"), "{asked}");
-        let managed = run_script(claude::SCRIPT, tmp.path(), None, "sbx");
+        let managed = run_script(claude::SCRIPT, tmp.path(), None, &["sbx", "windows"]);
         assert!(managed.contains("|Authorization: Bearer sk-ant-oat01-proxy-managed|"), "{managed}");
         assert!(asked.contains("|claude-cli/2.1.348 (external, cli)|"), "{asked}");
-        assert!(asked.contains("/api/oauth/usage?cedar_ember=1&skip_spend=1|"), "{asked}");
+        assert!(asked.contains("/api/oauth/usage?skip_spend=1|"), "{asked}");
+        assert!(!managed.contains("cedar_ember"), "{managed}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_windows_are_read_when_asking_for_banked_resets_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = tmp.path().join(".local/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let ask = |refused: &str| {
+            // The URL is the last argument.
+            let curl = format!(
+                r#"#!/bin/sh
+for url; do :; done
+case "$url" in
+  *cedar_ember*) printf '%s' '{refused}' ;;
+  *) printf '%s\n200 \n' '{{"five_hour": {{"utilization": 7}}, "cedar_ember": null}}' ;;
+esac"#
+            );
+            for (name, text) in [("curl", curl.as_str()), ("claude", "#!/bin/sh\necho 2.1.348")] {
+                std::fs::write(bin.join(name), text).unwrap();
+                std::fs::set_permissions(bin.join(name), PermissionsExt::from_mode(0o755)).unwrap();
+            }
+            let out = std::process::Command::new("sh")
+                .args(["-c", claude::SCRIPT, "sand", "sbx", "banked"])
+                .env("HOME", tmp.path())
+                .output()
+                .unwrap();
+            match fetched(&String::from_utf8(out.stdout).unwrap(), claude::parse) {
+                Fetched::Quota(quota) => quota,
+                other => panic!("{other:?}"),
+            }
+        };
+        let quota = ask("{\"error\": {}}\n429 0\n");
+        assert_eq!((quota.windows[0].used, quota.banked_unknown), (7.0, true));
+        let quota =
+            ask("{\"five_hour\": {\"utilization\": 9}, \"cedar_ember\": {\"grants\": [{\"resets_left\": 1}]}}\n200 \n");
+        assert_eq!((quota.windows[0].used, quota.banked.unwrap().count), (9.0, 1));
     }
 
     #[cfg(unix)]
@@ -274,7 +317,7 @@ mod tests {
         std::fs::write(tmp.path().join(".codex/auth.json"), r#"{"tokens": {"access_token": "inside"}}"#).unwrap();
         let asked = script(codex::SCRIPT, tmp.path(), Some("none"));
         assert!(asked.contains("|Authorization: Bearer inside|"), "{asked}");
-        let managed = run_script(codex::SCRIPT, tmp.path(), None, "sbx");
+        let managed = run_script(codex::SCRIPT, tmp.path(), None, &["sbx", "windows"]);
         assert!(managed.contains("|Authorization: Bearer proxy-managed|"), "{managed}");
     }
 }

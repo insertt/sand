@@ -179,7 +179,7 @@ pub struct Limits {
 
 impl Limits {
     pub fn new(quota: crate::usage::Quota, fetched_at: u64) -> Self {
-        let crate::usage::Quota { windows, banked } = quota;
+        let crate::usage::Quota { windows, banked, .. } = quota;
         Self {
             five_hour: windows.iter().find(|w| w.seconds == 18_000).map(|w| w.used),
             seven_day: windows.iter().find(|w| w.seconds == 604_800).map(|w| w.used),
