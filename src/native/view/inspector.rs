@@ -93,12 +93,11 @@ pub(super) fn sheet(t: &Transcript, info: &Info, panel: &Inspector) -> Node<Msg>
     sheet = sheet.child(network);
 
     let mut mounts = ui::card().key("mounts").head("Mounts").icon("folder").collapsible(true);
-    for (i, mount) in info.mounts.iter().enumerate() {
-        mounts = mounts.child(ui::text(mount.clone()).key(i).wrap("word"));
-    }
-    if info.mounts.is_empty() {
+    let rows = mount_rows(info);
+    if rows.is_empty() {
         mounts = mounts.child(ui::text("No mounts").key("none").tone("muted"));
     }
+    mounts = mounts.children(rows);
     let mut servers = ui::card().key("servers").head("MCP servers").icon("plug").collapsible(true);
     for item in mcp_items(info) {
         servers = servers.child(line(

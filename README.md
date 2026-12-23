@@ -432,7 +432,8 @@ The basics:
 - Pick the model, reasoning effort and permission mode under the input. You can
   switch between Claude Code and Codex there without losing the conversation;
   each still runs in its own sandbox.
-- Choose **Open shell** from the sandbox menu (box icon) to open a login
+- The box icon opens the sandbox's panel: its state, MCP servers and mounts,
+  each marked read-write or read-only. Choose **Open shell** there to open a login
   shell beside the chat in its sandbox and working directory. Exit the
   shell to close the split. **Inspect sandbox** shows the directory, Git,
   host access, mounts, MCP, pending approvals and recent network activity.

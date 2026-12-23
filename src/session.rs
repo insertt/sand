@@ -1516,7 +1516,7 @@ fn run_inner(
 
     if let Some(checks) = checks {
         if native::active() {
-            native::update(native::Update::Mounts(state.mounts.describe()));
+            native::update(native::Update::Mounts(state.mounts.clone()));
             if let Some(send) = native::updates() {
                 checks.deliver(send);
             }
@@ -1559,7 +1559,7 @@ fn run_inner(
     let workdir = worktree.as_ref().map(|wt| wt.path.as_path());
     if let Some(target) = target {
         let mut info = native_info(&req, dirs);
-        info.mounts = state.mounts.describe();
+        info.mounts = state.mounts.clone();
         let spec = native_spec(&sbx, dirs, config, profile, &state, workdir, keep_alive, session, &description, None);
         *target = Some((info, spec));
         return Ok(0);
@@ -1724,7 +1724,7 @@ fn native_info(req: &Request, dirs: &Dirs) -> native::Info {
         sandbox: req.name.clone(),
         workspace: req.mounts.primary.as_ref().map(|m| tilde(&m.path, &dirs.home)),
         workspace_dir: req.mounts.primary.as_ref().map(|m| m.path.clone()),
-        mounts: req.mounts.describe(),
+        mounts: req.mounts.clone(),
         mcp: req.mcp.iter().map(|name| mcp::McpStatus { name: name.clone(), state: mcp::McpState::Unknown }).collect(),
         agent_mcp: Vec::new(),
         mcp_awaited: false,

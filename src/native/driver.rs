@@ -2397,6 +2397,10 @@ impl Driver {
         ) {
             self.open_model_menu(false);
         }
+        // So does the sandbox's panel; its own buttons close it too.
+        if self.t.sandbox_open && !matches!(msg, Msg::SandboxMenu(_) | Msg::Edit { .. } | Msg::Focus) {
+            self.t.sandbox_open = false;
+        }
         // So does the efforts' panel; a pick in it closes it too.
         if self.t.effort_menu && !matches!(msg, Msg::EffortMenu(_) | Msg::Edit { .. } | Msg::Focus) {
             self.t.effort_menu = false;
@@ -2571,6 +2575,7 @@ impl Driver {
             Msg::ShowChanges => self.show_changes(),
             Msg::CloseChanges => self.t.changes = None,
             Msg::AccessMenu(open) => self.t.access = open,
+            Msg::SandboxMenu(open) => self.t.sandbox_open = open,
             Msg::EffortMenu(open) => self.t.effort_menu = open,
             Msg::ModelTab(tab) => self.show_model_tab(tab),
             Msg::Favourite(model) => self.toggle_favourite(model),
@@ -2646,6 +2651,11 @@ impl Driver {
         // The permissions' panel takes only Esc: the keys still type.
         if self.t.access && key.is("escape") {
             self.t.access = false;
+            return;
+        }
+        // So does the sandbox's panel.
+        if self.t.sandbox_open && key.is("escape") {
+            self.t.sandbox_open = false;
             return;
         }
         // So does the efforts' panel.
@@ -3735,6 +3745,22 @@ mod tests {
         assert!(!d.t.effort_menu && d.t.access, "one panel at a time");
         d.msg(Msg::EffortMenu(true));
         assert!(d.t.effort_menu && !d.t.access);
+    }
+
+    #[test]
+    fn the_sandbox_panel_closes_on_esc_its_buttons_or_another_control() {
+        let mut d = working();
+        d.msg(Msg::SandboxMenu(true));
+        d.key(&Key { text: Some("x".into()), ..Key::named("x") });
+        assert_eq!((d.t.sandbox_open, d.composer.draft.as_str()), (true, "x"), "the keys still type");
+        d.key(&Key::named("escape"));
+        assert!(!d.t.sandbox_open);
+        for other in [Msg::Inspect, Msg::SandboxShell, Msg::AccessMenu(true), Msg::EffortMenu(true)] {
+            d.msg(Msg::SandboxMenu(true));
+            assert!(d.t.sandbox_open && !d.t.access && !d.t.effort_menu, "one panel at a time");
+            d.msg(other);
+            assert!(!d.t.sandbox_open);
+        }
     }
 
     #[test]

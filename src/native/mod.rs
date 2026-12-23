@@ -130,7 +130,7 @@ pub enum Update {
     Context(String, Option<context::Breakdown>),
     /// The changes' diffs the changes sheet asked for.
     Diffs(Vec<git::FileDiff>),
-    Mounts(Vec<String>),
+    Mounts(crate::mounts::MountSet),
     /// The network approvals sbx has pending for the sandbox.
     Pending(Vec<crate::network::Approval>),
     /// How a newer image's download goes, or that it is ready; `None` once there is nothing to show.
