@@ -218,3 +218,27 @@ fn a_daemon_of_an_older_build_stays_when_the_person_declines() {
     session.ready();
     assert!(!old.is_finished());
 }
+
+#[test]
+fn a_command_described_over_several_lines_takes_one_row_and_has_it_whole_in_its_tooltip() {
+    let env = Env::new();
+    let claude = env.agent(Kind::Claude, CLAUDE, &["opus"]);
+    claude.offer_commands(serde_json::json!([
+        {"name": "lookup", "description": "Look it up.\nTRIGGER: always\n\n  SKIP: never", "input": {"hint": "a\nword"}},
+        {"name": "bare"}]));
+    let session = Session::start(&env, &["claude"], &env.proj);
+
+    session.type_text("/");
+    session.wait("the agent's commands under the input", |s| {
+        let row = s.row("/lookup")?;
+        assert_eq!(row.prop("detail"), "Look it up. TRIGGER: always SKIP: never");
+        assert_eq!(row.prop("title"), "Look it up.\nTRIGGER: always\nSKIP: never");
+        assert_eq!(row.prop("value"), "a word");
+        // Without a description there is nothing to show on hover.
+        assert_eq!(s.row("/bare")?.prop("title"), "");
+        // sand's own have a tooltip too.
+        let own = s.row("/new")?;
+        assert_eq!((own.prop("detail"), own.prop("title")), ("Start a new session", "Start a new session"));
+        Some(())
+    });
+}

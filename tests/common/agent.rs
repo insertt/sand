@@ -42,6 +42,8 @@ struct State {
     held: bool,
     /// Why new sessions are refused, if they are.
     refuses: Option<String>,
+    /// The slash commands it offers in a new session.
+    commands: Value,
     /// How many connections ended.
     ended: usize,
 }
@@ -118,6 +120,11 @@ impl Agent {
         self.inner.state().held = false;
     }
 
+    /// Offers slash commands (ACP's `availableCommands`) in the sessions started from now on.
+    pub fn offer_commands(&self, commands: Value) {
+        self.inner.state().commands = commands;
+    }
+
     /// Answers every new session with an error.
     pub fn refuse_sessions(&self, why: &str) {
         self.inner.state().refuses = Some(why.into());
@@ -150,6 +157,15 @@ impl Inner {
             }
             if writeln!(out, "{reply}").is_err() {
                 break;
+            }
+            // Once the session is known, as the real ones do.
+            let commands = self.state().commands.clone();
+            if method == "session/new" && commands.is_array() {
+                let update = json!({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": session,
+                    "update": {"sessionUpdate": "available_commands_update", "availableCommands": commands}}});
+                if writeln!(out, "{update}").is_err() {
+                    break;
+                }
             }
         }
         self.state().ended += 1;

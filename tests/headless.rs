@@ -250,3 +250,37 @@ fn every_panel_opens_inside_the_window_and_closes_with_escape() {
         tern.gone(&panel);
     }
 }
+
+#[test]
+#[ignore = "needs Tern (SAND_E2E_TERN)"]
+fn a_long_command_description_keeps_to_its_row_and_shows_whole_on_hover() {
+    let env = Env::new();
+    let (claude, _codex) = agents(&env);
+    let long = "and goes on for much longer than a row of the picker is wide ".repeat(4);
+    claude.offer_commands(serde_json::json!([
+        {"name": "zap", "description": "Short"},
+        {"name": "zlookup", "description": format!("Look it up {long}\nTRIGGER: {long}\nSKIP: {long}the end")},
+        {"name": "zoom", "description": "Short too"}]));
+    let mut tern = Tern::start(&env, "commands");
+
+    tern.click("[data-role='sand.composer'] .sf-editor");
+    tern.ctl("type \"/z\"");
+    let row = "[data-role='omp.autocomplete'] .sf-item";
+    tern.see(row, "/zoom");
+    tern.shot("picker");
+    let details = tern.nodes(&format!("{row} .sf-item-detail"));
+    let heights: Vec<f64> = details.iter().map(|n| n["rect"][3].as_f64().expect("a rectangle")).collect();
+    assert_eq!(heights.len(), 3, "{details:?}");
+    assert!(heights.iter().all(|h| *h > 0.0 && *h == heights[0]), "every description is one line high: {heights:?}");
+
+    tern.ctl(&format!("hover {row}[title^='Look it up']"));
+    // Tern reports only the start of a long text, so each line is looked for by its own.
+    for line in ["Look it up", "TRIGGER: ", "SKIP: "] {
+        tern.see(".tooltip .tt-row", line);
+    }
+    let tip = tern.see(".tooltip", "Look it up");
+    tern.shot("tooltip");
+    let side = |i: usize| tip["rect"][i].as_f64().expect("a rectangle");
+    assert!(side(0) >= 0.0 && side(1) >= 0.0, "the tooltip is cut off: {tip}");
+    assert!(side(0) + side(2) <= SIZE.0 && side(1) + side(3) <= SIZE.1, "the tooltip is cut off: {tip}");
+}

@@ -52,6 +52,13 @@ pub struct Node {
     children: Vec<String>,
 }
 
+impl Node {
+    /// A property sent as text; empty if there is none.
+    pub fn prop(&self, name: &str) -> &str {
+        self.props.get(name).and_then(Value::as_str).unwrap_or_default()
+    }
+}
+
 impl Screen {
     /// The nodes with this role, in no particular order.
     pub fn role(&self, role: &str) -> impl Iterator<Item = &Node> {
@@ -62,6 +69,14 @@ impl Screen {
     /// The node with this role whose text has `text` in it.
     pub fn find(&self, role: &str, text: &str) -> Option<&Node> {
         self.role(role).find(|n| self.text(&n.id).contains(text))
+    }
+
+    /// The row of a list labelled `label`, however the label is split into spans.
+    pub fn row(&self, label: &str) -> Option<&Node> {
+        self.nodes.values().find(|n| {
+            let spans = n.props.get("label").and_then(Value::as_array).into_iter().flatten();
+            n.kind == "item" && spans.filter_map(|s| s["t"].as_str()).collect::<String>() == label
+        })
     }
 
     /// The button `label` on a question about `about`.
@@ -365,9 +380,21 @@ impl Session {
         self.event(json!({"ev": "select", "id": list, "item": item}));
     }
 
+    fn editor(&self) -> String {
+        self.wait("the input", |s| s.nodes.values().find(|n| n.kind == "editor").map(|n| n.id.clone()))
+    }
+
+    /// Types into the empty input, without sending it.
+    pub fn type_text(&self, text: &str) {
+        let end = text.encode_utf16().count();
+        self.event(
+            json!({"ev": "edit", "id": self.editor(), "from": 0, "to": 0, "text": text, "cursor": end, "len": 0}),
+        );
+    }
+
     /// Sends a message from the input.
     pub fn send(&self, text: &str) {
-        let editor = self.wait("the input", |s| s.nodes.values().find(|n| n.kind == "editor").map(|n| n.id.clone()));
+        let editor = self.editor();
         self.event(json!({"ev": "send", "id": editor, "text": text}));
     }
 

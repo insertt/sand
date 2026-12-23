@@ -1041,7 +1041,12 @@ fn floating(t: &Transcript, composer: &Composer, info: &Info) -> Vec<Node<Msg>> 
     let items = completions.iter().enumerate().map(|(i, completion)| match completion {
         Completion::Command(command) => {
             let label = marked(&format!("/{}", command.name), composer.draft.trim_start());
-            let mut item = ui::item(label).key(format!("c{i}")).detail(command.description.clone());
+            let mut item = ui::item(label).key(format!("c{i}"));
+            if !command.description.is_empty() {
+                // A row is one line high: a line break would run over its
+                // neighbours, not end in an ellipsis. The tooltip has it whole.
+                item = item.detail(command.description.replace('\n', " ")).title(command.description.clone());
+            }
             if let Some(hint) = &command.hint {
                 item = item.value(hint.clone());
             }
@@ -5942,7 +5947,7 @@ mod tests {
         t.turn = Turn::Idle;
         t.commands = vec![commands::SlashCommand {
             name: "review".into(),
-            description: "Review a PR".into(),
+            description: "Review a PR\nor a branch".into(),
             hint: Some("PR number".into()),
             builtin: false,
         }];
@@ -5963,7 +5968,8 @@ mod tests {
         assert_eq!(labels, ["/resume", "/review"]);
         // What was typed is marked, as omp's popup marks it.
         assert_eq!(list.child_nodes()[1].props()["label"][0], json!({"t": "/re", "s": "mark"}));
-        assert_eq!(list.child_nodes()[1].props()["detail"], "Review a PR");
+        assert_eq!(list.child_nodes()[1].props()["detail"], "Review a PR or a branch");
+        assert_eq!(list.child_nodes()[1].props()["title"], "Review a PR\nor a branch");
         assert_eq!(list.child_nodes()[1].props()["value"], "PR number");
         composer.dismissed = true;
         assert!(region(&view(&t, &composer, &info()), 2).is_empty());
