@@ -1,4 +1,4 @@
-//! Embeds the commit sand was built from in `sand --version`.
+//! Embeds the commit sand was built from in `sand --version`, and its time.
 
 use std::process::Command;
 
@@ -10,6 +10,10 @@ fn main() {
         None => version.to_owned(),
     };
     println!("cargo:rustc-env=SAND_VERSION={version}");
+    // Orders builds of one version.
+    if let Some(time) = git(&["log", "-1", "--format=%ct"]) {
+        println!("cargo:rustc-env=SAND_COMMIT_TIME={time}");
+    }
 
     // Rebuild when HEAD moves: on checkout (HEAD) and on commit (the branch
     // ref, or packed-refs once git packs it).

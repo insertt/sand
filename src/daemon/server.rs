@@ -749,6 +749,7 @@ impl Daemon {
             sessions,
             outdated: self.outdated.load(Ordering::Relaxed),
             requests,
+            commit_time: super::commit_time(),
         }
     }
 

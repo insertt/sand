@@ -36,6 +36,12 @@ use transport::{Endpoint, Stream};
 /// This build's version, as `sand --version` shows it.
 pub const VERSION: &str = env!("SAND_VERSION");
 
+/// When the commit this build is from was made; `None` when it was built
+/// outside a checkout.
+pub fn commit_time() -> Option<u64> {
+    option_env!("SAND_COMMIT_TIME")?.parse().ok()
+}
+
 /// Where the newest sand seen is noted, in the daemon's directory.
 const LATEST_FILE: &str = "latest.json";
 
@@ -217,8 +223,7 @@ pub fn command(action: DaemonCommand, dirs: &Dirs) -> Result<i32> {
             Ok(0)
         }
         DaemonCommand::Restart => {
-            stop(dirs, "sand daemon restart")?;
-            let status = start(dirs)?;
+            let status = restart(dirs, "sand daemon restart")?;
             log::ok(format!("sandd {} runs again (pid {})", status.version, status.pid));
             Ok(0)
         }
@@ -254,6 +259,31 @@ fn ask_status(dirs: &Dirs, start: bool) -> Result<Option<DaemonStatus>> {
 
 fn start(dirs: &Dirs) -> Result<DaemonStatus> {
     ask_status(dirs, true)?.context("sandd did not start")
+}
+
+/// Replaces the daemon with this sand's (or the newest seen).
+pub fn restart(dirs: &Dirs, reason: &str) -> Result<DaemonStatus> {
+    if ask_status(dirs, false)?.is_some() {
+        // It waits for the old one to end: a session of an older sand that
+        // reconnects sooner would start a daemon of its own again.
+        spawn_exe(&daemon_exe(dirs)?, dirs, true)?;
+        stop(dirs, reason)?;
+    }
+    start(dirs)
+}
+
+/// The daemon that runs, when it is of an older build than this sand. One of
+/// an older version steps aside by itself; this is for builds of the same.
+pub fn older(dirs: &Dirs) -> Result<Option<DaemonStatus>> {
+    Ok(ask_status(dirs, false)?.filter(|status| !status.outdated && is_older(status, VERSION, commit_time())))
+}
+
+fn is_older(daemon: &DaemonStatus, version: &str, commit_time: Option<u64>) -> bool {
+    if daemon.version == version || proto::newer(&daemon.version, version) == Some(true) {
+        return false;
+    }
+    // One that does not say is from before daemons did.
+    commit_time.is_some_and(|own| daemon.commit_time.is_none_or(|its| its < own))
 }
 
 /// Asks the daemon to end and waits until it has; the number of sessions it
@@ -350,6 +380,28 @@ mod tests {
         assert_eq!(uptime(7 * 60 + 3), "7m");
         assert_eq!(uptime(2 * 3600 + 5 * 60), "2h 5m");
         assert_eq!(uptime(3 * 86_400 + 4 * 3600 + 59), "3d 4h");
+    }
+
+    #[test]
+    fn a_daemon_of_an_older_build_is_told_by_its_commit() {
+        let daemon = |version: &str, commit_time| DaemonStatus {
+            pid: 1,
+            version: version.into(),
+            protocol: PROTOCOL,
+            started: 0,
+            endpoint: String::new(),
+            sessions: vec![],
+            outdated: false,
+            requests: vec![],
+            commit_time,
+        };
+        let own = |daemon: DaemonStatus| is_older(&daemon, "0.1.1 (bbb)", Some(200));
+        assert!(own(daemon("0.1.1 (aaa)", Some(100))));
+        assert!(own(daemon("0.1.1 (aaa)", None)), "from before daemons said");
+        assert!(!own(daemon("0.1.1 (bbb)", Some(200))));
+        assert!(!own(daemon("0.1.1 (ccc)", Some(300))), "an older sand leaves a newer daemon alone");
+        assert!(!own(daemon("0.2.0 (ccc)", None)));
+        assert!(!is_older(&daemon("0.1.1 (aaa)", Some(100)), "0.1.1", None), "it cannot tell");
     }
 
     #[test]

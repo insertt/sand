@@ -3077,6 +3077,7 @@ fn question_card(t: &Transcript, question: &Question) -> Node<Msg> {
         Some("Keep") => ("save", "aborts"),
         Some(label) if label.contains("signing in") || label.starts_with("Sign in") => ("key", "skips sign-in"),
         Some(label) if label.starts_with("Recreate it now") => ("revert", "keeps this sandbox"),
+        Some(label) if label.starts_with("Restart it —") => ("revert", "keeps the older daemon"),
         _ => ("help", "aborts"),
     };
     let mut card =

@@ -21,6 +21,7 @@ use crate::args;
 use crate::attention;
 use crate::cli::{ConflictChoice, MountArgs, RunArgs, WorktreeCommand};
 use crate::config::{Attach, Config, StatuslineKind};
+use crate::daemon;
 use crate::daemon::client::{Link, Primary};
 use crate::daemon::proto::SessionInfo;
 use crate::harness::{self, AgentMod, Profile};
@@ -184,6 +185,27 @@ fn select(question: &str, labels: &[&str]) -> Result<Option<usize>> {
         return Ok(answer);
     }
     Ok(Select::new().with_prompt(question).items(labels).default(0).interact_on_opt(&Term::stderr())?)
+}
+
+/// Offers to replace a daemon of an older build, which would serve this
+/// session without what changed since. The session goes on either way.
+fn offer_daemon_restart(dirs: &Dirs) -> Result<()> {
+    let Ok(Some(old)) = daemon::older(dirs) else { return Ok(()) };
+    let what = format!("sand's daemon is an older build ({}) than this sand ({})", old.version, daemon::VERSION);
+    if !native::active() && (!std::io::stdin().is_terminal() || !std::io::stderr().is_terminal()) {
+        log::warn(format!("{what}; `sand daemon restart` switches to this one"));
+        return Ok(());
+    }
+    let labels = ["Restart it — open sessions reconnect by themselves", "Not now"];
+    if select(&what, &labels)? != Some(0) {
+        log::info("keeping the older daemon; `sand daemon restart` replaces it later");
+        return Ok(());
+    }
+    match daemon::restart(dirs, "replaced by a newer build") {
+        Ok(status) => log::ok(format!("sandd {} runs now", status.version)),
+        Err(err) => log::warn(format!("could not restart sand's daemon: {err:#}; try `sand daemon restart`")),
+    }
+    Ok(())
 }
 
 fn show_set(title: &str, set: &MountSet) {
@@ -1226,6 +1248,9 @@ fn run_inner(
     // In ACP mode nobody reads it before the agent starts.
     if !args.acp {
         log::info(format!("using {}", sbx.version()?));
+        if target.is_none() {
+            offer_daemon_restart(dirs)?;
+        }
     }
     let attached = lock::sessions(dirs, &req.name);
     if !attached.is_empty() {

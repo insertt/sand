@@ -470,8 +470,9 @@ other choices, use the list above the input.
 
 Sessions share `sandd`, a small host process that routes agent requests to the
 right session and fetches limits and MCP status. It starts when needed, exits
-five minutes after the last session and upgrades itself. `sand daemon status`
-shows its socket and log.
+five minutes after the last session and upgrades itself. When a new session
+finds a daemon of an older build, sand asks whether to restart it; open sessions
+reconnect. `sand daemon status` shows its socket and log.
 
 ## Configuration
 
