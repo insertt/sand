@@ -25,7 +25,13 @@ pub fn describe(command: &str) -> Option<String> {
         }
     }
     if actions.is_empty() {
-        let program = base(commands.first()?.first()?);
+        // Name what the command is about, not the `sleep` or the test beside it.
+        let programs: Vec<String> = commands.iter().filter_map(|words| words.first()).map(|w| base(w)).collect();
+        let program = programs
+            .iter()
+            .find(|p| !quiet(p))
+            .or_else(|| programs.iter().find(|p| matches!(p.as_str(), "echo" | "printf")))
+            .or(programs.first())?;
         if matches!(program.as_str(), "echo" | "printf") {
             return Some("Print text".to_string());
         }
@@ -33,7 +39,7 @@ pub fn describe(command: &str) -> Option<String> {
         return program
             .chars()
             .all(|c| c.is_alphanumeric() || "._+-".contains(c))
-            .then(|| format!("Run {}", clip(&program, 40)));
+            .then(|| format!("Run {}", clip(program, 40)));
     }
     let more = actions.len().saturating_sub(3);
     let mut parts: Vec<String> = actions.iter().take(3).map(Action::phrase).collect();
@@ -70,6 +76,8 @@ impl Action {
 
     fn phrase(&self) -> String {
         let objects = match self.objects.as_slice() {
+            // Its files are only known when it runs: `rm "$f"`.
+            [] if self.merges => "files".to_string(),
             [] => return self.verb.clone(),
             [one] => one.clone(),
             [first, second] => format!("{first} and {second}"),
@@ -159,6 +167,16 @@ fn segments(line: &str, single: bool) -> Vec<Vec<String>> {
                 end(&mut words, &mut word, piped);
                 piped = pipe;
             }
+            // Arithmetic, `for ((i = 0; i < 3; i++))`, runs nothing.
+            '(' if word.is_empty() && chars.peek() == Some(&'(') => {
+                let mut last = ' ';
+                for c in chars.by_ref() {
+                    if last == ')' && c == ')' {
+                        break;
+                    }
+                    last = c;
+                }
+            }
             '(' | ')' | '{' | '}' if word.is_empty() => {}
             c if c.is_whitespace() => {
                 if !word.is_empty() {
@@ -172,8 +190,9 @@ fn segments(line: &str, single: bool) -> Vec<Vec<String>> {
     segments
 }
 
-/// `words` without assignments, `sudo`/`env`/`time` and redirections; empty
-/// for a `cd`.
+/// `words` without assignments, `sudo`/`env`/`time`, redirections and the
+/// keywords before a command (`do`, `if`); empty for a `cd` and for the parts
+/// of a loop or condition that run nothing (`for f in *`, `done`).
 fn simple(words: Vec<String>) -> Vec<String> {
     let mut out = Vec::new();
     let mut words = words.into_iter().map(|w| w.replace('\0', "")).peekable();
@@ -181,7 +200,10 @@ fn simple(words: Vec<String>) -> Vec<String> {
         let assignment = w
             .split_once('=')
             .is_some_and(|(name, _)| !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'));
-        if assignment || matches!(w.as_str(), "sudo" | "env" | "time" | "nohup" | "exec" | "command") {
+        if assignment
+            || matches!(w.as_str(), "sudo" | "env" | "time" | "nohup" | "exec" | "command")
+            || matches!(w.as_str(), "do" | "then" | "else" | "elif" | "if" | "while" | "until" | "!")
+        {
             words.next();
         } else {
             break;
@@ -198,10 +220,20 @@ fn simple(words: Vec<String>) -> Vec<String> {
         }
         out.push(w);
     }
-    if out.first().is_some_and(|w| matches!(w.as_str(), "cd" | "pushd" | "popd" | "set" | "export" | "source" | ".")) {
+    let nothing = |w: &String| {
+        matches!(w.as_str(), "cd" | "pushd" | "popd" | "set" | "export" | "source" | ".")
+            || matches!(w.as_str(), "for" | "select" | "case" | "done" | "fi" | "esac")
+    };
+    if out.first().is_some_and(nothing) {
         return Vec::new();
     }
     out
+}
+
+/// A command that says little of what a script does.
+fn quiet(program: &str) -> bool {
+    matches!(program, "echo" | "printf" | "true" | "false" | "sleep" | "wait" | "clear")
+        || matches!(program, "read" | "test" | "[" | "[[" | ":" | "break" | "continue" | "exit" | "return")
 }
 
 /// A command that only shapes what is piped into it.
@@ -289,7 +321,7 @@ fn action(words: &[String]) -> Option<Action> {
             let mut files = files(0);
             // `head -50 f`, `tail -n 20 f`: the count is not a file.
             files.retain(|f| f.parse::<u64>().is_err());
-            if files.is_empty() {
+            if files.is_empty() && !operands(words, 0).iter().any(|w| w.starts_with('$')) {
                 return None;
             }
             Action::new("read", files)
@@ -302,10 +334,10 @@ fn action(words: &[String]) -> Option<Action> {
             if !ops.is_empty() && !words.iter().any(|w| w == "-e") {
                 ops.remove(0);
             }
-            let files: Vec<String> = ops.into_iter().map(base).collect();
-            if files.is_empty() {
+            if ops.is_empty() {
                 return None;
             }
+            let files: Vec<String> = ops.into_iter().filter(|w| !w.starts_with('$')).map(base).collect();
             if edit {
                 Action::new("edit", files)
             } else if printing {
@@ -448,7 +480,7 @@ fn action(words: &[String]) -> Option<Action> {
         "kill" | "pkill" | "killall" => Action::alone("stop processes"),
         "which" | "type" | "whereis" => Action::new("locate", files(0)),
         "diff" | "cmp" => Action::new("compare", files(0)),
-        "echo" | "printf" | "true" | "false" | "sleep" | "wait" | "clear" => return None,
+        program if quiet(program) => return None,
         "pwd" => Action::alone("show the working directory"),
         "env" | "printenv" => Action::alone("show the environment"),
         "uname" | "sw_vers" | "hostname" | "whoami" | "id" => Action::alone("check the system"),
@@ -580,8 +612,30 @@ mod tests {
     }
 
     #[test]
+    fn loops_and_conditions_read_as_what_they_run() {
+        let cases = [
+            (r#"for i in $(seq 1 14); do echo "step $i"; sleep 1; done"#, "Print text"),
+            ("for t in a b; do cargo test --test $t; done", "Run the tests"),
+            ("for f in *.rs; do\n  rm \"$f\"\ndone", "Delete files"),
+            ("for f in a b; do cat $f; done | head", "Read files"),
+            ("for f in a b; do sed -n 1,5p $f; done", "Read files"),
+            ("for ((i = 0; i < 3; i++)); do frobnicate $i; done", "Run frobnicate"),
+            ("while true; do git status; sleep 5; done", "Check git status"),
+            ("until curl -s localhost.test; do sleep 1; done", "Fetch localhost.test"),
+            ("ls | while read -r f; do wc -l \"$f\"; done", "List files, count lines in files"),
+            ("if [ -f Cargo.toml ]; then cargo build; else make; fi", "Build the project, build"),
+            ("if ! git diff --quiet; then git commit -am x; fi", "Show the diff, commit"),
+            ("sleep 5", "Run sleep"),
+            ("echo done", "Print text"),
+        ];
+        for (command, label) in cases {
+            assert_eq!(describe(command).as_deref(), Some(label), "{command}");
+        }
+    }
+
+    #[test]
     fn missing_programs_have_no_label() {
-        for command in ["", "cd /tmp", "$COMMAND --all"] {
+        for command in ["", "cd /tmp", "$COMMAND --all", "for f in a b; do", "[ -f a ]"] {
             assert_eq!(describe(command), None, "{command}");
         }
     }
