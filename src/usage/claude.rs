@@ -9,6 +9,9 @@ use super::{Banked, Quota, Window, Windows};
 /// Asks as Claude Code does, by its name: Anthropic tells other clients that
 /// they are not eligible for banked resets (`cedar_ember`). The version is
 /// the sandbox's own Claude Code's.
+///
+/// The banked resets are asked for only when `$2` says so, and the windows by
+/// themselves when that is refused: the one must not cost the other.
 pub(super) const SCRIPT: &str = r#"PATH="$HOME/.local/bin:$PATH"
 if [ "$1" = sbx ]; then
   token=sk-ant-oat01-proxy-managed
@@ -19,11 +22,20 @@ else
   [ -n "$token" ] || { echo no-login; exit 0; }
 fi
 version=$(claude --version 2>/dev/null | sed -nE 's/^([0-9]+\.[0-9]+\.[0-9]+).*/\1/p' | head -n 1)
-curl -s -m 10 -w '\n%{http_code} %header{retry-after}\n' \
-  -A "claude-cli/${version:-2.1.336} (external, cli)" \
-  -H "Authorization: Bearer $token" -H 'anthropic-beta: oauth-2025-04-20' \
-  -H 'Accept: application/json' -H 'Content-Type: application/json' \
-  'https://api.anthropic.com/api/oauth/usage?cedar_ember=1&skip_spend=1'
+ask() {
+  curl -s -m 8 -w '\n%{http_code} %header{retry-after}\n' \
+    -A "claude-cli/${version:-2.1.336} (external, cli)" \
+    -H "Authorization: Bearer $token" -H 'anthropic-beta: oauth-2025-04-20' \
+    -H 'Accept: application/json' -H 'Content-Type: application/json' \
+    "https://api.anthropic.com/api/oauth/usage?$1"
+}
+if [ "$2" = banked ]; then
+  answer=$(ask 'cedar_ember=1&skip_spend=1')
+  case "$(printf '%s\n' "$answer" | tail -n 1)" in
+    200*) printf '%s\n' "$answer"; exit 0 ;;
+  esac
+fi
+ask 'skip_spend=1'
 exit 0"#;
 
 /// The 5-hour and weekly windows' utilization, which the endpoint gives in
@@ -36,7 +48,8 @@ pub(super) fn parse(body: &Value) -> Quota {
             Window::new(seconds, window["utilization"].as_f64()?, time(&window["resets_at"]))
         })
         .collect();
-    Quota { windows, banked: banked(&body["cedar_ember"], crate::state::now()) }
+    let program = &body["cedar_ember"];
+    Quota { windows, banked: banked(program, crate::state::now()), banked_unknown: program.is_null() }
 }
 
 fn time(value: &Value) -> Option<u64> {
@@ -89,6 +102,14 @@ mod tests {
         let body = json!({"five_hour": null, "seven_day": {"utilization": 120, "resets_at": null}});
         assert_eq!(parse(&body).windows, [Window { seconds: 604_800, used: 100.0, resets_at: None }]);
         assert!(parse(&json!({"five_hour": null, "seven_day": null})).windows.is_empty());
+    }
+
+    #[test]
+    fn an_answer_without_the_program_does_not_say_there_are_no_banked_resets() {
+        let answer = |program: Value| parse(&json!({"five_hour": {"utilization": 1}, "cedar_ember": program}));
+        assert!(answer(json!(null)).banked_unknown);
+        let none = answer(json!({"eligible": true, "grants": []}));
+        assert!(!none.banked_unknown && none.banked.is_none());
     }
 
     #[test]

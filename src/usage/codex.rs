@@ -32,7 +32,7 @@ pub(super) fn parse(body: &Value) -> Quota {
         })
         .collect();
     let banked = body["rate_limit_reset_credits"]["available_count"].as_u64().filter(|count| *count > 0);
-    Quota { windows, banked: banked.map(|count| Banked { count, expires_at: None }) }
+    Quota { windows, banked: banked.map(|count| Banked { count, expires_at: None }), banked_unknown: false }
 }
 
 #[cfg(test)]
