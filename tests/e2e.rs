@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use common::terminal::{DOWN, ENTER, ESCAPE, Terminal};
 use common::{Env, script};
 
 fn has(log: &[String], needle: &str) -> bool {
@@ -741,6 +742,44 @@ fn mcp_servers_needing_auth_are_not_authorized_without_a_terminal() {
     .unwrap();
     let out = env.ok(&["claude", "--mcp", "atlassian,gitlab"]);
     assert!(!stderr(&out).contains("Authorizing MCP servers"));
+}
+
+#[test]
+fn a_terminal_asks_whether_to_restart_an_older_daemon() {
+    let env = Env::new();
+    let old = common::old_daemon(&env);
+    let mut sand = Terminal::start(&env, &["claude"]);
+    sand.see("older build");
+    sand.see("Not now");
+    assert!(!old.is_finished() && !sand.printed().contains("AGENT-STARTED"), "sand waits for the person");
+    sand.press(ENTER);
+    sand.see("runs now");
+    old.join().unwrap();
+    sand.see("AGENT-STARTED");
+    assert!(sand.wait().success());
+
+    // The next session finds the new daemon, and is not asked.
+    let mut next = Terminal::start(&env, &["claude"]);
+    next.see("AGENT-STARTED");
+    assert!(next.wait().success());
+    assert!(!next.printed().contains("older build"));
+}
+
+#[test]
+fn an_older_daemon_stays_when_the_person_declines_in_the_terminal() {
+    for keys in [&[DOWN, ENTER][..], &[ESCAPE]] {
+        let env = Env::new();
+        let old = common::old_daemon(&env);
+        let mut sand = Terminal::start(&env, &["claude"]);
+        sand.see("Not now");
+        for key in keys {
+            sand.press(key);
+        }
+        sand.see("keeping the older daemon");
+        sand.see("AGENT-STARTED");
+        assert!(sand.wait().success());
+        assert!(!old.is_finished(), "{keys:?}");
+    }
 }
 
 #[test]

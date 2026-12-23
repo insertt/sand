@@ -1,9 +1,10 @@
 //! What the end-to-end tests share: an environment of the test's own with a
-//! fake `sbx`, the agents behind it, and a terminal that speaks Tern's
-//! Surface Protocol.
+//! fake `sbx`, the agents behind it, a plain terminal, and one that speaks
+//! Tern's Surface Protocol.
 #![allow(dead_code, reason = "each test program uses a part of it")]
 
 pub mod agent;
+pub mod terminal;
 pub mod tern;
 
 use std::fs;

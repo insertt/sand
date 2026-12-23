@@ -3,19 +3,18 @@
 //! nothing: `tests/headless.rs` has the real Tern do that.
 
 use std::collections::HashMap;
+use std::fs;
 use std::fs::File;
 use std::io::{Read, Write};
-use std::os::fd::{FromRawFd, OwnedFd};
-use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::Child;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::Instant;
-use std::{fs, io, ptr};
 
 use serde_json::{Map, Value, json};
 
+use super::terminal::spawn;
 use super::{Env, LIMIT, until};
 
 /// A sand session drawn natively.
@@ -267,24 +266,6 @@ fn packet(verb: &str, body: &Value) -> Vec<u8> {
     format!("\x1b_tsp;{verb};{body}\x1b\\").into_bytes()
 }
 
-/// A new terminal: the side the test holds, and the program's.
-fn open_terminal() -> (File, OwnedFd) {
-    let (mut ours, mut theirs) = (0, 0);
-    let size = libc::winsize { ws_row: 40, ws_col: 120, ws_xpixel: 0, ws_ypixel: 0 };
-    // SAFETY: both descriptors are written before it returns 0, and the unused
-    // arguments may be null. macOS declares the pointers mutable.
-    let opened = unsafe {
-        libc::openpty(&mut ours, &mut theirs, ptr::null_mut(), ptr::null_mut(), &raw const size as *mut libc::winsize)
-    };
-    assert_eq!(opened, 0, "{}", io::Error::last_os_error());
-    for fd in [ours, theirs] {
-        // SAFETY: a descriptor just opened; no other process is to inherit it.
-        unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
-    }
-    // SAFETY: both were just opened, and nothing else owns them.
-    unsafe { (File::from_raw_fd(ours), OwnedFd::from_raw_fd(theirs)) }
-}
-
 impl Session {
     /// Starts `sand <args> --native` in `dir` and waits until it can be typed to.
     pub fn start(env: &Env, args: &[&str], dir: &std::path::Path) -> Self {
@@ -295,22 +276,9 @@ impl Session {
 
     /// The same, without waiting for the agent: setup may ask something first.
     pub fn open(env: &Env, args: &[&str], dir: &std::path::Path) -> Self {
-        let (terminal, theirs) = open_terminal();
-        let mut command: Command = env.command(args);
-        let stdio = || Stdio::from(theirs.try_clone().unwrap());
-        command.arg("--native").current_dir(dir).stdin(stdio()).stdout(stdio()).stderr(stdio());
-        // SAFETY: only async-signal-safe calls between fork and exec.
-        unsafe {
-            command.pre_exec(|| {
-                // The terminal becomes the program's own, as in a pane.
-                if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
-        let child = command.spawn().unwrap();
-        drop((command, theirs));
+        let mut command = env.command(args);
+        command.arg("--native").current_dir(dir);
+        let (child, terminal) = spawn(command);
         let shared = Arc::new(Shared::default());
         let (reader, copy) = (Arc::clone(&shared), terminal.try_clone().unwrap());
         thread::spawn(move || reader.read(copy));
