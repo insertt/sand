@@ -765,6 +765,8 @@ pub struct Transcript {
     pub settings: Option<super::settings::Dialog>,
     /// The permissions' panel the shield opens, while open.
     pub access: bool,
+    /// The sandbox's panel the box opens, while open.
+    pub sandbox_open: bool,
     /// The efforts' panel the effort's ring opens, while open.
     pub effort_menu: bool,
     /// A session being resumed: the working line says so until the agent answers.
@@ -846,6 +848,7 @@ impl Default for Transcript {
             context_open: false,
             settings: None,
             access: false,
+            sandbox_open: false,
             effort_menu: false,
             resuming: None,
             exit_armed: None,

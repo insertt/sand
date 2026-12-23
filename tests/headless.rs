@@ -233,6 +233,7 @@ fn every_panel_opens_inside_the_window_and_closes_with_escape() {
         ("models", "sand.composer.model.pick", "sand.models"),
         ("effort", "sand.composer.effort", "sand.effort"),
         ("access", "sand.composer.access", "sand.access"),
+        ("sandbox", "sand.composer.sandbox", "sand.sandbox"),
         ("usage", "sand.composer.usage", "omp.overlay.usage"),
         ("context", "omp.composer.context", "omp.overlay.context"),
     ] {
@@ -283,4 +284,38 @@ fn a_long_command_description_keeps_to_its_row_and_shows_whole_on_hover() {
     let side = |i: usize| tip["rect"][i].as_f64().expect("a rectangle");
     assert!(side(0) >= 0.0 && side(1) >= 0.0, "the tooltip is cut off: {tip}");
     assert!(side(0) + side(2) <= SIZE.0 && side(1) + side(3) <= SIZE.1, "the tooltip is cut off: {tip}");
+}
+
+#[test]
+#[ignore = "needs Tern (SAND_E2E_TERN)"]
+fn the_sandbox_panel_has_its_buttons_at_the_top_right_and_explains_a_mount_on_hover() {
+    let env = Env::new();
+    let _agents = agents(&env);
+    let mut tern = Tern::start(&env, "sandbox");
+    tern.click("[data-role='sand.composer.sandbox']");
+    let card = tern.see("[data-role='sand.sandbox'] .sf-ov-card", "");
+    let shell = tern.see("[data-role='sand.sandbox.shell']", "Open shell");
+    let mount = "[data-role='sand.sandbox.mount']";
+    let row = tern.see(mount, "read-write");
+    let edges = |node: &Value| {
+        let side = |i: usize| node["rect"][i].as_f64().expect("a rectangle");
+        (side(0), side(1), side(0) + side(2), side(1) + side(3))
+    };
+    let (card, shell, row) = (edges(&card), edges(&shell), edges(&row));
+    assert!(card.2 - shell.2 < 30.0 && shell.1 - card.1 < 30.0, "the buttons are at the top right");
+    assert!(row.0 >= card.0 && row.2 <= card.2, "the mount keeps inside the panel");
+    for chip in tern.nodes("[data-role='sand.sandbox.chip']") {
+        assert!(edges(&chip).2 <= row.2, "a chip is cut off: {chip}");
+    }
+
+    tern.ctl(&format!("hover {mount}"));
+    for line in ["Primary workspace", "The sandbox can change the files here"] {
+        tern.see(".tooltip", line);
+    }
+    tern.shot("mount");
+
+    tern.click("[data-role='sand.sandbox.inspect']");
+    tern.see("[data-role='sand.inspector'] [data-role='sand.sandbox.mount']", "read-write");
+    tern.gone("[data-role='sand.sandbox'] .sf-ov-card");
+    tern.shot("inspector");
 }

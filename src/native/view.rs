@@ -7,7 +7,7 @@
 //! closing its last reply), and in the dock the plan, a working line that
 //! stops the turn, what waits its turn, a context bar, and a floating composer
 //! with the tool waiting for permission over its editor and the status line's
-//! facts: sandbox (its menu has the API, the MCP servers and the mounts) and
+//! facts: sandbox (its panel has the API, the MCP servers and the mounts) and
 //! branch, then limits on a second line with sand's notifications at its right
 //! end, mode, model and cost. A function of the state alone: the SDK sends only
 //! what changed.
@@ -33,6 +33,7 @@ use super::models::{DefaultModel, Tab};
 use super::servers::{Server, ServerState};
 use crate::activity::{self, Activity};
 use crate::mcp::{McpState, McpStatus};
+use crate::mounts::{Mode, MountSet};
 use crate::runtime::ApiState;
 
 mod agents;
@@ -598,8 +599,9 @@ pub const STYLE: &str = r#"
 	font-variant-numeric: tabular-nums;
 	color: var(--warn-ink, var(--tc));
 }
-/* The sandbox and the bell: menus whose triggers sit in the bar as its chips do. */
-.sf-menu.sf:is([data-role='sand.composer.sandbox'], [data-role='sand.notices']) > .sf-menu-trigger {
+/* The sandbox and the bell: a button and a menu's trigger that sit in the bar as its chips do. */
+.sf-button.sf[data-role='sand.composer.sandbox'],
+.sf-menu.sf[data-role='sand.notices'] > .sf-menu-trigger {
 	display: inline-flex;
 	align-items: center;
 	gap: 4px;
@@ -614,15 +616,45 @@ pub const STYLE: &str = r#"
 	color: var(--tc, var(--t3));
 	transition: background-color 0.15s var(--ease);
 }
-.sf-menu.sf:is([data-role='sand.composer.sandbox'], [data-role='sand.notices']) > .sf-menu-trigger:hover,
-.sf-menu.sf:is([data-role='sand.composer.sandbox'], [data-role='sand.notices']).open > .sf-menu-trigger {
+.sf-button.sf[data-role='sand.composer.sandbox']:is(:hover, [aria-pressed='true'], .on),
+.sf-menu.sf[data-role='sand.notices'] > .sf-menu-trigger:hover,
+.sf-menu.sf[data-role='sand.notices'].open > .sf-menu-trigger {
 	background: var(--fill-2);
 	transition-duration: 0s;
 }
-.sf-menu.sf[data-role='sand.composer.sandbox'] > .sf-menu-trigger :is(.ico, .sf-btn-ic) { flex: none; width: 12px; height: 12px; margin: 0; }
-.sf-menu.sf[data-role='sand.composer.sandbox'] > .sf-menu-trigger .sf-btn-label { font: inherit; color: inherit; }
+.sf-button.sf[data-role='sand.composer.sandbox'] { flex: none; }
+.sf-button.sf[data-role='sand.composer.sandbox'] :is(.ico, .sf-btn-ic) { flex: none; width: 12px; height: 12px; margin: 0; }
+.sf-button.sf[data-role='sand.composer.sandbox'] .sf-btn-label { font: inherit; color: inherit; }
 /* The sandbox alone is its icon; while it is not ready, what it is doing too. */
-.sf-menu.sf[data-role='sand.composer.sandbox'] > .sf-menu-trigger.only-ic { justify-content: center; gap: 0; width: 28px; padding: 0; }
+.sf-button.sf[data-role='sand.composer.sandbox'].only-ic { justify-content: center; gap: 0; width: 28px; padding: 0; }
+/* Its panel: what it can do at the head's right, then a list under each small head. */
+.sf-row[data-role='sand.sandbox.actions'] { gap: 6px; }
+.sf-col[data-role='sand.sandbox.list'] { gap: 1px; min-width: 0; }
+.sf[data-role='sand.sandbox.head'] { padding: 8px 8px 4px; font: 500 11.5px/1 var(--sans); color: var(--t3); }
+.sf-row.sf:is([data-role='sand.sandbox.row'], [data-role='sand.sandbox.mount']) {
+	gap: 10px;
+	min-width: 0;
+	padding: 6px 8px;
+	border-radius: 6px;
+	color: var(--t2);
+}
+.sf-row.sf:is([data-role='sand.sandbox.row'], [data-role='sand.sandbox.mount']) > .sf-icon.sf { flex: none; }
+.sf-col[data-role='sand.sandbox.what'] { flex: 1 1 0; gap: 2px; min-width: 0; }
+.sf-col[data-role='sand.sandbox.what'] > .sf-text.sf { font: 13px/1.3 var(--sans); overflow-wrap: anywhere; }
+.sf-col[data-role='sand.sandbox.what'] > .sf-text.sf + .sf-text.sf { font-size: 12px; }
+/* A mount lights up under the pointer. Its chips keep their size; a path too
+   long for the rest ends in an ellipsis, whole in the tooltip. */
+.sf-row.sf[data-role='sand.sandbox.mount'] { transition: background-color 0.15s var(--ease), color 0.15s var(--ease); }
+.sf-row.sf[data-role='sand.sandbox.mount']:hover { background: var(--fill-2); color: var(--t1); transition-duration: 0s; }
+.sf-row.sf[data-role='sand.sandbox.mount'] > .sf-text.sf {
+	flex: 1 1 0;
+	min-width: 0;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+	font: 13px/1.3 var(--sans);
+}
+.sf-row.sf[data-role='sand.sandbox.mount'] > .sf-badge { flex: none; }
 /* sand's notifications: a bell just left of the cost, in the tone of the most
    pressing one; one waiting on you pulses until it is seen to. */
 .sf-menu.sf[data-role='sand.notices'] > .sf-menu-trigger {
@@ -742,6 +774,8 @@ pub const EDITOR: &str = "dock.composer.input";
 const COMPOSER: &str = "dock.composer";
 /// The permissions' shield, which its panel floats over.
 const ACCESS: &str = "dock.composer.bar.access";
+/// The sandbox's icon, which its panel floats over.
+const SANDBOX: &str = "dock.composer.bar.where.sandbox";
 /// The effort's ring in the model's pill, which its panel floats over.
 const EFFORT: &str = "dock.composer.bar.model.effort";
 
@@ -860,6 +894,8 @@ pub enum Msg {
     Confirm(usize, super::ConfirmAnswer),
     /// The permissions' panel opened (`true`) or closed.
     AccessMenu(bool),
+    /// The sandbox's panel opened (`true`) or closed.
+    SandboxMenu(bool),
     /// The effort's panel opened (`true`) or closed.
     EffortMenu(bool),
     /// Host access picked in the permissions' panel: ask first (`None`), or
@@ -890,8 +926,8 @@ pub struct Info {
     /// The primary workspace's directory on this computer, which sand tells
     /// Tern the pane works in (OSC 7).
     pub workspace_dir: Option<std::path::PathBuf>,
-    /// The mounts, one line each.
-    pub mounts: Vec<String>,
+    /// What the sandbox mounts.
+    pub mounts: MountSet,
     /// The servers sbx puts behind the sandbox's gateway, as sbx sees them.
     pub mcp: Vec<McpStatus>,
     /// The servers the agent is connected to itself, as it reports them.
@@ -1017,6 +1053,9 @@ fn floating(t: &Transcript, composer: &Composer, info: &Info) -> Vec<Node<Msg>> 
     }
     if t.access {
         return vec![access_panel(t)];
+    }
+    if t.sandbox_open {
+        return vec![sandbox_panel(t, info)];
     }
     if let Some(menu) = &t.model_menu {
         return vec![model_panel(t, info, menu)];
@@ -3955,19 +3994,21 @@ fn api_status(info: &Info) -> (&'static str, &'static str) {
     }
 }
 
-/// The sandbox: its icon, with what it is doing while it is not ready; its
-/// menu names it, says how the agent signs in and whether the API answers,
-/// and lists the MCP servers with the state of each, and what it mounts.
-fn sandbox_menu(t: &Transcript, info: &Info) -> Node<Msg> {
-    let state = sandbox_state(t);
-    // Reported quotas identify a subscription login.
-    let kind = if info.vertex {
+/// How the agent signs in. Reported quotas identify a subscription login.
+fn sign_in(t: &Transcript, info: &Info) -> &'static str {
+    if info.vertex {
         "API (Vertex)"
     } else if t.limits.is_some() {
         "Subscription"
     } else {
         "API"
-    };
+    }
+}
+
+/// The sandbox: its icon, with what it is doing while it is not ready. A
+/// click opens its panel.
+fn sandbox_button(t: &Transcript, info: &Info) -> Node<Msg> {
+    let state = sandbox_state(t);
     let (api, api_tone) = api_status(info);
     let tone = match (state, api_tone) {
         (Some((_, tone)), _) => tone,
@@ -3976,44 +4017,146 @@ fn sandbox_menu(t: &Transcript, info: &Info) -> Node<Msg> {
         _ => "accent",
     };
     let status = state.map_or("running", |(text, _)| text);
-    let mut menu = ui::menu()
+    let button = ui::button(state.map_or("", |(text, _)| text))
         .key("sandbox")
         .role("sand.composer.sandbox")
         .tone(tone)
         .icon("box")
-        .trigger("quiet")
+        .variant("quiet")
         .size("sm")
-        .title(format!("Sandbox {} · {status} · {kind} {api}{}", info.sandbox, mcp_summary(info)))
-        .item(ui::MenuEntry::header("Sandbox"))
-        .item(ui::MenuItem::new("sandbox.name", info.sandbox.clone()).icon("box").detail(status))
-        .item(ui::MenuItem::new("sandbox.api", kind).icon("globe").detail(match &info.api_host {
-            Some(host) => format!("{api} · {host}"),
-            None => api.to_string(),
-        }))
-        // Opened, it closes the permissions' panel, as every chip of the bar does.
-        .on_toggle(|_| Msg::AccessMenu(false));
-    if let Some((text, _)) = state {
-        menu = menu.text(text.to_string());
+        .on(t.sandbox_open)
+        .on_click(Msg::SandboxMenu(!t.sandbox_open));
+    // The open panel says it all: a tooltip would only cover it.
+    let title = if t.sandbox_open {
+        "Close the sandbox's panel".to_string()
+    } else {
+        format!("Sandbox {} · {status} · {} {api}{}", info.sandbox, sign_in(t, info), mcp_summary(info))
+    };
+    button.title(title).into()
+}
+
+/// The sandbox's panel, over its icon: at the head's right what can be done
+/// with it once it runs, then its name, how the agent signs in and whether
+/// the API answers, the MCP servers with the state of each, and the mounts.
+fn sandbox_panel(t: &Transcript, info: &Info) -> Node<Msg> {
+    let state = sandbox_state(t);
+    let (api, _) = api_status(info);
+    let row = |key: String, icon: ui::Icon, label: &str, detail: Option<&str>, tone: Option<&str>| -> Node<Msg> {
+        let (mut icon, mut label) = (ui::icon(icon).key("i"), ui::text(label.to_string()).key("t"));
+        if let Some(tone) = tone {
+            (icon, label) = (icon.tone(tone), label.tone(tone));
+        }
+        let mut what = ui::col().key("what").role("sand.sandbox.what").child(label);
+        if let Some(detail) = detail {
+            what = what.child(ui::text(detail.to_string()).key("d").tone("muted"));
+        }
+        ui::row().key(key).role("sand.sandbox.row").align("center").child(icon).child(what).into()
+    };
+    let list = |key: &str, head: Option<&str>, rows: Vec<Node<Msg>>| {
+        let mut list = ui::col().key(key).role("sand.sandbox.list");
+        if let Some(head) = head {
+            list = list.child(ui::text(head.to_string()).key("head").role("sand.sandbox.head"));
+        }
+        list.children(rows)
+    };
+    let status = state.map_or("running", |(text, _)| text);
+    let api = match &info.api_host {
+        Some(host) => format!("{api} · {host}"),
+        None => api.to_string(),
+    };
+    let about = vec![
+        row("name".into(), "box".into(), &info.sandbox, Some(status), None),
+        row("api".into(), "globe".into(), sign_in(t, info), Some(&api), None),
+    ];
+    let servers = mcp_items(info)
+        .into_iter()
+        .map(|item| {
+            let tone = if item.danger == Some(true) {
+                Some("error")
+            } else if item.disabled.is_some() {
+                Some("muted")
+            } else {
+                None
+            };
+            let icon = item.icon.unwrap_or_else(|| "plug".into());
+            let label = item.label.as_deref().unwrap_or_default();
+            row(item.id.replace('.', "-"), icon, label, item.detail.as_deref(), tone)
+        })
+        .collect();
+    let mut mounts = mount_rows(info);
+    if mounts.is_empty() {
+        mounts.push(row("none".into(), "folder".into(), "No mounts", None, Some("muted")));
     }
+    let mut panel = ui::overlay()
+        .key("sandbox")
+        .role("sand.sandbox")
+        .anchor(ui::Anchor::Node { id: SANDBOX.to_string(), above: true })
+        .size("md")
+        .head("Sandbox")
+        .actions(ui::Actions::new().outside("close"))
+        .on_action("close", Msg::SandboxMenu(false));
     if state.is_none() {
-        menu = menu
-            .item(ui::MenuItem::new("sandbox.inspect", "Inspect sandbox").icon("box"))
-            .on_action("sandbox.inspect", Msg::Inspect)
-            .item(ui::MenuItem::new("sandbox.shell", "Open shell").icon("terminal").detail("Split right"))
-            .on_action("sandbox.shell", Msg::SandboxShell);
+        let action = |key: &str, role: &str, icon: &str, text: &str, title: &str, msg: Msg| {
+            ui::button(text).key(key).role(role).icon(icon).size("sm").title(title).on_click(msg)
+        };
+        panel = panel.end(
+            ui::row()
+                .key("actions")
+                .role("sand.sandbox.actions")
+                .align("center")
+                .child(action(
+                    "inspect",
+                    "sand.sandbox.inspect",
+                    "box",
+                    "Inspect sandbox",
+                    "Ports, network, mounts and the agent's log",
+                    Msg::Inspect,
+                ))
+                .child(action(
+                    "shell",
+                    "sand.sandbox.shell",
+                    "terminal",
+                    "Open shell",
+                    "A login shell in the sandbox, in a split at the right",
+                    Msg::SandboxShell,
+                )),
+        );
     }
-    menu = menu.item(ui::MenuEntry::header("MCP servers"));
-    for item in mcp_items(info) {
-        menu = menu.item(item);
-    }
-    menu = menu.item(ui::MenuEntry::header("Mounts"));
-    if info.mounts.is_empty() {
-        menu = menu.item(ui::MenuItem::new("mount.none", "No mounts").icon("folder").disabled(true));
-    }
-    for (i, mount) in info.mounts.iter().enumerate() {
-        menu = menu.item(ui::MenuItem::new(format!("mount.{i}"), mount.clone()).icon("folder"));
-    }
-    menu.into()
+    panel
+        .child(list("about", None, about))
+        .child(list("mcp", Some("MCP servers"), servers))
+        .child(list("mounts", Some("Mounts"), mounts))
+        .into()
+}
+
+/// A row for each mount, the primary workspace first: its path, and chips for
+/// what it is and whether the sandbox may write to it.
+fn mount_rows(info: &Info) -> Vec<Node<Msg>> {
+    let primary = info.mounts.primary.as_ref().map(|m| &m.path);
+    info.mounts
+        .all()
+        .enumerate()
+        .map(|(i, mount)| {
+            let primary = primary == Some(&mount.path);
+            let path = mount.path.display().to_string();
+            let (mode, may) = match mount.mode {
+                Mode::Rw => ("read-write", "The sandbox can change the files here"),
+                Mode::Ro => ("read-only", "The sandbox can read the files here, not change them"),
+            };
+            let what = if primary { "Primary workspace\n" } else { "" };
+            let mut row = ui::row()
+                .key(format!("mount{i}"))
+                .role("sand.sandbox.mount")
+                .align("center")
+                .title(format!("{path}\n{what}{may}"))
+                .child(ui::icon("folder").key("i"))
+                .child(ui::text(path).key("t").prop("wrap", "none"));
+            if primary {
+                row = row.child(ui::badge("primary").key("primary").role("sand.sandbox.chip").tone("accent"));
+            }
+            row.child(ui::badge(mode).key("mode").role("sand.sandbox.chip")).into()
+        })
+        .collect()
 }
 
 /// Whether an MCP server needs the person: one failed, or one of sbx's waits
@@ -4764,7 +4907,7 @@ fn bar(t: &Transcript, info: &Info) -> Node<Msg> {
     {
         extras = extras.child(chip);
     }
-    extras = extras.child(sandbox_menu(t, info));
+    extras = extras.child(sandbox_button(t, info));
     row = row.child(extras).child(
         ui::button("")
             .key("settings")
@@ -4807,6 +4950,7 @@ mod tests {
 
     use super::*;
     use crate::log::Line;
+    use crate::mounts::Mount;
 
     fn info() -> Info {
         Info {
@@ -4815,7 +4959,7 @@ mod tests {
             sandbox: "claude-app".into(),
             workspace: Some("~/src/app".into()),
             workspace_dir: None,
-            mounts: vec!["/src/app (rw)  [primary workspace]".into()],
+            mounts: MountSet::from_list(vec![Mount::rw("/src/app")]),
             mcp: vec![McpStatus { name: "github".into(), state: McpState::NeedsAuth }],
             agent_mcp: vec![Server { name: "sand".into(), state: ServerState::Connected }],
             mcp_awaited: false,
@@ -4835,6 +4979,23 @@ mod tests {
             dirs: None,
             prompts: None,
         }
+    }
+
+    /// The rows of the sandbox's panel but its mounts: the icon, label and detail of each.
+    fn sandbox_rows(t: &Transcript, info: &Info) -> Vec<(String, String, String)> {
+        fn gather(node: &Node<Msg>, rows: &mut Vec<(String, String, String)>) {
+            if node.props().get("role").is_some_and(|r| r == "sand.sandbox.row") {
+                let text = |n: Option<&Node<Msg>>, prop: &str| {
+                    n.and_then(|n| n.props()[prop].as_str()).unwrap_or_default().to_string()
+                };
+                let (icon, what) = (&node.child_nodes()[0], node.child_nodes()[1].child_nodes());
+                rows.push((text(Some(icon), "name"), text(what.first(), "text"), text(what.get(1), "text")));
+            }
+            node.child_nodes().iter().for_each(|child| gather(child, rows));
+        }
+        let mut rows = Vec::new();
+        gather(&sandbox_panel(t, info), &mut rows);
+        rows
     }
 
     /// A region's nodes; for the transcript, those under the header that always leads it.
@@ -4990,9 +5151,8 @@ mod tests {
         let usage = find(bar.child_nodes(), "sand.composer.usage").unwrap();
         assert_eq!(usage.props()["spend"], json!({"paid": 0.0, "subscription": 2.79}), "a subscription pays");
         assert!(find(bar.child_nodes(), "sand.composer.rate").is_none(), "the limits are in the panel");
-        // The sandbox's menu names the sign-in.
-        let sandbox = find(bar.child_nodes(), "sand.composer.sandbox").unwrap();
-        assert_eq!(sandbox.props()["items"][2]["label"], "Subscription");
+        // The sandbox's panel names the sign-in.
+        assert_eq!(sandbox_rows(&t, &info())[1].1, "Subscription");
 
         t.usage = true;
         assert_eq!(next_countdown_change(&t, 4102444700), Some(4102444740));
@@ -5402,11 +5562,7 @@ mod tests {
         let mut t = Transcript::default();
         t.turn = Turn::Idle;
         let mut info = info();
-        let api = |t: &Transcript, info: &Info| {
-            let v = view(t, &Composer::default(), info);
-            let sandbox = find(region(&v, 1), "sand.composer.sandbox").unwrap().clone();
-            sandbox.props()["items"][2]["label"].as_str().unwrap().to_string()
-        };
+        let api = |t: &Transcript, info: &Info| sandbox_rows(t, info)[1].1.clone();
         assert_eq!(api(&t, &info), "API");
         // Reported quotas identify a subscription login.
         let meta = json!({"_claude/rateLimit": {"rateLimitType": "five_hour", "utilization": 0.8}});
@@ -5559,27 +5715,21 @@ mod tests {
         let branch = at("sand.composer.branch");
         assert_eq!(branch.child_nodes()[1].props()["text"], "main");
         assert!(branch.child_nodes()[1].props().get("tone").is_none(), "the branch is neutral, as omp's");
-        // The sandbox: its icon alone, and in its menu its name, the API, the MCP servers and the mounts.
+        // The sandbox: its icon alone, and in its panel its name, the API and the MCP servers.
         let sandbox = at("sand.composer.sandbox").props();
-        assert_eq!((sandbox["icon"].as_str(), sandbox.get("text")), (Some("box"), None));
+        assert_eq!((sandbox["icon"].as_str(), sandbox["text"].as_str()), (Some("box"), Some("")));
         assert_eq!(sandbox["tone"], "warning", "github waits for its sign-in");
-        let labels: Vec<&str> =
-            sandbox["items"].as_array().unwrap().iter().filter_map(|i| i["label"].as_str()).collect();
+        let rows = sandbox_rows(&t, &info());
+        let rows: Vec<(&str, &str)> = rows.iter().map(|(_, label, detail)| (label.as_str(), detail.as_str())).collect();
         assert_eq!(
-            labels,
+            rows,
             [
-                "claude-app",
-                "API",
-                "Inspect sandbox",
-                "Open shell",
-                "github",
-                "sand",
-                "/src/app (rw)  [primary workspace]"
+                ("claude-app", "running"),
+                ("API", "reachable · api.anthropic.com"),
+                ("github", "needs authorization: sbx mcp auth github"),
+                ("sand", "connected"),
             ]
         );
-        assert_eq!(sandbox["items"][2]["detail"], "reachable · api.anthropic.com");
-        assert_eq!(sandbox["items"][6]["detail"], "needs authorization: sbx mcp auth github");
-        assert_eq!(sandbox["items"][7]["detail"], "connected");
         let usage = find(dock, "sand.composer.usage").unwrap().props();
         assert_eq!(usage["spans"][0]["t"], "$0.04");
         assert_eq!(usage["spend"], json!({"paid": 0.04, "subscription": 0.0}), "no limits: the API pays");
@@ -6330,7 +6480,8 @@ mod tests {
             "Allow once",
             "Allowed · github.com",
             "sbx mcp auth github",
-            "/src/app (rw)",
+            "/src/app",
+            "read-write",
             "Show last lines",
         ] {
             assert!(text.contains(label), "{label}");
@@ -6338,17 +6489,15 @@ mod tests {
     }
 
     #[test]
-    fn the_sandbox_menu_shows_each_mcp_server() {
+    fn the_sandbox_panel_shows_each_mcp_server() {
         let mut t = Transcript::default();
         t.turn = Turn::Idle;
         let t = t;
-        // The icon's tone, and the icon and detail of each MCP row.
+        // The button's tone, and the icon and detail of each MCP row, which follow the name and the API.
         let shown = |info: &Info| -> (String, Vec<(String, String)>) {
-            let props = sandbox_menu(&t, info).props().clone();
-            let items = props["items"].as_array().unwrap().iter();
-            let rows = items.filter(|i| i["id"].as_str().is_some_and(|id| id.contains("mcp.")));
-            let text = |v: &Value| v.as_str().unwrap_or_default().to_string();
-            (text(&props["tone"]), rows.map(|i| (text(&i["icon"]), text(&i["detail"]))).collect())
+            let tone = sandbox_button(&t, info).props()["tone"].as_str().unwrap().to_string();
+            let rows = sandbox_rows(&t, info).into_iter().skip(2);
+            (tone, rows.map(|(icon, _, detail)| (icon, detail)).collect())
         };
         let with =
             |state| Info { mcp: Vec::new(), agent_mcp: vec![Server { name: "gateway".into(), state }], ..info() };
@@ -6367,10 +6516,44 @@ mod tests {
             [(true, "The agent's servers show after your first message"), (false, "No MCP servers")]
         {
             let info = Info { mcp: Vec::new(), agent_mcp: Vec::new(), mcp_awaited, ..info() };
-            let menu = sandbox_menu(&t, &info);
-            let items = menu.props()["items"].as_array().unwrap();
-            assert!(items.iter().any(|i| i["label"] == label && i["id"] == "mcp.none"), "{items:?}");
+            let rows = sandbox_rows(&t, &info);
+            assert!(rows[2..].iter().any(|(_, shown, _)| shown == label), "{rows:?}");
         }
+    }
+
+    #[test]
+    fn the_sandbox_panel_has_its_actions_at_the_head_and_chips_on_the_mounts() {
+        let mut t = Transcript::default();
+        t.sandbox_open = true;
+        let mut info = info();
+        let docs = Mount { path: "/src/docs".into(), mode: Mode::Ro };
+        info.mounts = MountSet::from_list(vec![Mount::rw("/src/app"), docs]);
+        // Nothing to inspect, nor a shell to open, before it runs.
+        let v = view(&t, &Composer::default(), &info);
+        assert!(find(region(&v, 2), "sand.sandbox.actions").is_none());
+
+        t.turn = Turn::Idle;
+        let v = view(&t, &Composer::default(), &info);
+        let panel = &region(&v, 2)[0];
+        assert_eq!(panel.props()["role"], "sand.sandbox");
+        assert_eq!(panel.props()["anchor"], json!({"node": SANDBOX, "side": "above"}));
+        assert_eq!(panel.props()["actions"]["outside"], "close");
+        let actions = find(panel.child_nodes(), "sand.sandbox.actions").unwrap();
+        let labels: Vec<&str> = actions.child_nodes().iter().map(|n| n.props()["text"].as_str().unwrap()).collect();
+        assert_eq!(labels, ["Inspect sandbox", "Open shell"]);
+
+        let mounts = mount_rows(&info);
+        let texts = |row: &Node<Msg>| -> Vec<String> {
+            row.child_nodes()[1..].iter().map(|n| n.props()["text"].as_str().unwrap().to_string()).collect()
+        };
+        assert_eq!(texts(&mounts[0]), ["/src/app", "primary", "read-write"]);
+        assert_eq!(texts(&mounts[1]), ["/src/docs", "read-only"]);
+        let title = mounts[1].props()["title"].as_str().unwrap();
+        assert_eq!(title, "/src/docs\nThe sandbox can read the files here, not change them");
+
+        info.mounts = MountSet::default();
+        let rows = sandbox_rows(&t, &info);
+        assert_eq!(rows.last().unwrap().1, "No mounts");
     }
 
     #[test]

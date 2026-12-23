@@ -242,3 +242,34 @@ fn a_command_described_over_several_lines_takes_one_row_and_has_it_whole_in_its_
         Some(())
     });
 }
+
+#[test]
+fn the_sandbox_panel_marks_the_mounts_and_opens_the_inspector() {
+    let env = Env::new();
+    let _claude = env.agent(Kind::Claude, CLAUDE, &["opus"]);
+    let session = Session::start(&env, &["claude", ".", "../other:ro"], &env.proj);
+    let panel = |open: bool| {
+        session.wait("the sandbox's panel", |s| (s.role("sand.sandbox").next().is_some() == open).then_some(()));
+    };
+
+    session.click("sand.composer.sandbox", "");
+    session.see("sand.sandbox.mount", &format!("{} primary read-write", env.p(&env.proj)));
+    session.see("sand.sandbox.mount", &format!("{} read-only", env.p(&env.other)));
+    // The box closes it again.
+    session.click("sand.composer.sandbox", "");
+    panel(false);
+
+    session.click("sand.composer.sandbox", "");
+    session.click("sand.sandbox.inspect", "Inspect sandbox");
+    session.see("sand.inspector", "read-only");
+    panel(false);
+}
+
+#[test]
+fn open_shell_in_the_sandbox_panel_needs_a_tern_pane() {
+    let env = Env::new();
+    let (_claude, _codex, session) = start(&env);
+    session.click("sand.composer.sandbox", "");
+    session.click("sand.sandbox.shell", "Open shell");
+    session.see("agent.request", "Open a sandbox session in a Tern pane first");
+}
