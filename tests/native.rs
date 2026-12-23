@@ -4,9 +4,9 @@
 
 mod common;
 
-use common::Env;
 use common::agent::{Agent, Kind};
 use common::tern::Session;
+use common::{Env, old_daemon};
 
 const CLAUDE: &str = "claude-proj";
 const CODEX: &str = "codex-proj";
@@ -185,4 +185,36 @@ fn a_failed_switch_leaves_the_conversation_with_its_agent() {
     session.see("omp.assistant", "claude-proj heard: go on");
     assert_eq!(claude.prompts(), ["fix the login", "go on"]);
     assert!(codex.prompts().is_empty());
+}
+
+#[test]
+fn a_daemon_of_an_older_build_is_restarted_when_the_person_says_so() {
+    let env = Env::new();
+    let _claude = env.agent(Kind::Claude, CLAUDE, &["opus"]);
+    let old = old_daemon(&env);
+    let session = Session::open(&env, &["claude"], &env.proj);
+    session.answer("older build", "Restart it");
+    session.ready();
+    old.join().unwrap();
+
+    // The new one serves the session, and is not asked about again.
+    let status: serde_json::Value = serde_json::from_slice(&env.ok(&["daemon", "status", "--json"]).stdout).unwrap();
+    assert!(!status["version"].as_str().unwrap().contains("0000000000"), "{status}");
+    let asked = session.host_run(&env, CLAUDE, "touch served");
+    session.answer("touch served", "Run");
+    assert_eq!(asked.result()["allowed"], true);
+    let _agent = env.agent(Kind::Claude, "claude-other", &["opus"]);
+    Session::start(&env, &["claude"], &env.other);
+}
+
+#[test]
+fn a_daemon_of_an_older_build_stays_when_the_person_declines() {
+    let env = Env::new();
+    let _claude = env.agent(Kind::Claude, CLAUDE, &["opus"]);
+    let old = old_daemon(&env);
+    let session = Session::open(&env, &["claude"], &env.proj);
+    session.see("agent.request", "Esc keeps the older daemon");
+    session.answer("older build", "Not now");
+    session.ready();
+    assert!(!old.is_finished());
 }

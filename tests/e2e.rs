@@ -744,6 +744,15 @@ fn mcp_servers_needing_auth_are_not_authorized_without_a_terminal() {
 }
 
 #[test]
+fn without_a_terminal_an_older_daemon_is_only_pointed_out() {
+    let env = Env::new();
+    let old = common::old_daemon(&env);
+    let err = stderr(&env.ok(&["claude"]));
+    assert!(err.contains("older build") && err.contains("`sand daemon restart` switches"), "{err}");
+    assert!(!old.is_finished());
+}
+
+#[test]
 fn sbx_update_requires_explicit_restart_without_a_terminal() {
     let env = Env::new();
     fs::write(env.fake.join("restart-needed"), "").unwrap();

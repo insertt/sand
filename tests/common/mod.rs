@@ -7,8 +7,9 @@ pub mod agent;
 pub mod tern;
 
 use std::fs;
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::symlink;
+use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -171,4 +172,47 @@ impl Env {
     pub fn sandbox_dir(&self, name: &str) -> PathBuf {
         self.data.join("sandboxes").join(name)
     }
+}
+
+/// Plays the daemon of an older build of this version, until it is asked to
+/// stop. It holds the daemon's lock, as the real one does.
+pub fn old_daemon(env: &Env) -> std::thread::JoinHandle<()> {
+    // "sandd does not run; the next session starts it (<socket>)"
+    let status = String::from_utf8(env.sand(&["daemon", "status"]).stdout).unwrap();
+    let socket = PathBuf::from(status.trim().rsplit_once('(').unwrap().1.trim_end_matches(')'));
+    let locks = env.data.join("locks");
+    for dir in [socket.parent().unwrap(), &locks] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    let held = fs::File::create(locks.join("sandd.lock")).unwrap();
+    held.lock().unwrap();
+    let listener = UnixListener::bind(&socket).unwrap();
+    let version = concat!(env!("CARGO_PKG_VERSION"), " (0000000000)");
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let mut lines = BufReader::new(stream.try_clone().unwrap()).lines();
+            let mut protocol = serde_json::Value::Null;
+            while let Some(Ok(line)) = lines.next() {
+                let asked: serde_json::Value = serde_json::from_str(&line).unwrap();
+                let answer = match asked["op"].as_str().unwrap() {
+                    "hello" => {
+                        protocol = asked["protocol"].clone();
+                        serde_json::json!({"op": "welcome", "protocol": protocol, "version": version, "pid": 1, "primary": false})
+                    }
+                    "status" => serde_json::json!({"op": "status", "status": {"pid": 1, "version": version,
+                        "protocol": protocol, "started": 0, "endpoint": "", "sessions": []}}),
+                    "stop" => {
+                        let _ = fs::remove_file(&socket);
+                        drop(held);
+                        return;
+                    }
+                    _ => continue,
+                };
+                if writeln!(stream, "{answer}").is_err() {
+                    break;
+                }
+            }
+        }
+    })
 }

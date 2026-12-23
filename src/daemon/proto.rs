@@ -140,6 +140,10 @@ pub struct DaemonStatus {
     /// Requests the agents filed that wait for an outcome, oldest first.
     #[serde(default)]
     pub requests: Vec<Waiting>,
+    /// When the commit it was built from was made (unix seconds). Daemons
+    /// from before this was reported leave it out.
+    #[serde(default)]
+    pub commit_time: Option<u64>,
 }
 
 /// A request handed to a session that has not answered it yet, as `Status` lists it.

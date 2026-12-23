@@ -288,6 +288,13 @@ fn open_terminal() -> (File, OwnedFd) {
 impl Session {
     /// Starts `sand <args> --native` in `dir` and waits until it can be typed to.
     pub fn start(env: &Env, args: &[&str], dir: &std::path::Path) -> Self {
+        let session = Self::open(env, args, dir);
+        session.ready();
+        session
+    }
+
+    /// The same, without waiting for the agent: setup may ask something first.
+    pub fn open(env: &Env, args: &[&str], dir: &std::path::Path) -> Self {
         let (terminal, theirs) = open_terminal();
         let mut command: Command = env.command(args);
         let stdio = || Stdio::from(theirs.try_clone().unwrap());
@@ -307,10 +314,13 @@ impl Session {
         let shared = Arc::new(Shared::default());
         let (reader, copy) = (Arc::clone(&shared), terminal.try_clone().unwrap());
         thread::spawn(move || reader.read(copy));
-        let session = Self { child, terminal, shared };
+        Self { child, terminal, shared }
+    }
+
+    /// Waits for the agent.
+    pub fn ready(&self) {
         // The model's name shows once the agent's session is open.
-        session.wait("the agent's session", |s| s.role("sand.composer.model").next().map(|_| ()));
-        session
+        self.wait("the agent's session", |s| s.role("sand.composer.model").next().map(|_| ()));
     }
 
     /// Waits until `ready` answers something of the screen.
