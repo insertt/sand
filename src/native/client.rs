@@ -223,6 +223,8 @@ impl Client {
                     "terminal": false,
                     // Each subagent's work comes as a session of its own (`Transcript::route`).
                     "subagents": {},
+                    // A command's output as it runs, not only with its result.
+                    "_meta": {"terminal_output_delta": true},
                 },
                 "clientInfo": {"name": "sand", "version": env!("CARGO_PKG_VERSION")},
             }),
@@ -419,6 +421,7 @@ mod tests {
         assert_eq!(lines[0]["method"], "initialize");
         assert_eq!(lines[0]["params"]["clientCapabilities"]["terminal"], false);
         assert!(lines[0]["params"]["clientCapabilities"]["subagents"].is_object());
+        assert_eq!(lines[0]["params"]["clientCapabilities"]["_meta"]["terminal_output_delta"], true);
         assert_eq!((lines[1]["id"].clone(), lines[1]["params"]["cwd"].clone()), (json!(2), json!("/w")));
         assert_eq!(
             lines[2],
