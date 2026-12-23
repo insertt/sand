@@ -76,6 +76,22 @@ Paths are relative to `sdk/` in the Tern repository.
   Adapters can provide `mcp__<server>__<tool>` in metadata or `name`, or
   identify the server and tool in `rawInput`.
 
+## Tests
+
+Every feature that can be tested end to end (UI, prompts, commands, the
+daemon and so on) needs an end-to-end test in the same change. If it works both
+on the native surface and without it, test both:
+
+- Native surface: `tests/native.rs`, with `Session` from
+  `tests/common/tern.rs`. Use `tests/headless.rs` for what only the real Tern
+  can show, such as layout, clicks and keys.
+- Without it: `tests/e2e.rs`. Use `Terminal` from `tests/common/terminal.rs`
+  for what a person sees and types in a plain terminal, and `Env::ok` or
+  `Env::fails` for runs without a terminal.
+
+Cover each answer a person can give to a prompt, including declining it. If
+something cannot be tested end to end, say why in the pull request.
+
 ## Commits
 
 Use the [Conventional Commits](https://www.conventionalcommits.org/) convention for every commit message:
