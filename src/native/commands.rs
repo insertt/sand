@@ -6,6 +6,7 @@
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SlashCommand {
     pub name: String,
+    /// May take several lines.
     pub description: String,
     /// What it takes after its name (`[session id]`).
     pub hint: Option<String>,

@@ -1257,6 +1257,8 @@ impl Transcript {
                 }
             }
             "available_commands_update" => {
+                // Runs of spaces go: Tern's tooltips read two as a shortcut's start.
+                let one_line = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
                 self.commands = update["availableCommands"]
                     .as_array()
                     .map(|commands| {
@@ -1265,8 +1267,15 @@ impl Transcript {
                             .filter_map(|c| {
                                 Some(SlashCommand {
                                     name: c["name"].as_str()?.trim_start_matches('/').to_string(),
-                                    description: c["description"].as_str().unwrap_or_default().to_string(),
-                                    hint: c["input"]["hint"].as_str().map(str::to_string),
+                                    description: c["description"]
+                                        .as_str()
+                                        .unwrap_or_default()
+                                        .lines()
+                                        .map(one_line)
+                                        .filter(|line| !line.is_empty())
+                                        .collect::<Vec<_>>()
+                                        .join("\n"),
+                                    hint: c["input"]["hint"].as_str().map(one_line),
                                     builtin: false,
                                 })
                             })
@@ -2126,6 +2135,18 @@ mod tests {
         assert_eq!(t.commands.len(), 2);
         assert_eq!((t.commands[0].name.as_str(), t.commands[0].description.as_str()), ("init", "Write CLAUDE.md"));
         assert_eq!(t.commands[1].hint.as_deref(), Some("PR number"));
+    }
+
+    #[test]
+    fn a_commands_description_keeps_its_lines_without_blanks() {
+        let mut t = Transcript::default();
+        t.apply(
+            &json!({"sessionUpdate": "available_commands_update", "availableCommands": [
+                {"name": "api", "description": "Reference.\nTRIGGER: first\r\n\n  SKIP: never\n", "input": {"hint": "a\nb"}}]}),
+            Instant::now(),
+        );
+        assert_eq!(t.commands[0].description, "Reference.\nTRIGGER: first\nSKIP: never");
+        assert_eq!(t.commands[0].hint.as_deref(), Some("a b"));
     }
 
     #[test]
